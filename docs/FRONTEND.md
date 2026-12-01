@@ -119,11 +119,15 @@ Só aparece na navegação para `developer`/`owner`; identifica o responsável, 
 
 ## Loading, erros e feedback
 
-Cada secção mantém estados próprios de loading. Erros são exibidos em banners/placeholders ou feedback toast. A função `apiFailureMessage` tenta extrair `{error}` ou texto da resposta.
+Cada secção mantém estados próprios de loading. Erros são exibidos em banners/placeholders ou feedback toast. Os toasts ficam no canto inferior direito, incluem fecho manual, desaparecem após cinco segundos e fecham quando o utilizador interage com outra área. O resumo da viagem seleccionada fecha ao clicar fora; interagir com a viagem, controlos, rota ou marcador mantém-no aberto. A função `apiFailureMessage` tenta extrair `{error}` ou texto da resposta.
+
+## Testes end-to-end
+
+Os testes Playwright em `web/e2e/` cobrem login com sucesso/erro e navegação pelas secções não destrutivas em desktop e a 375 px. Supabase, API e tiles do mapa são simulados localmente; os testes bloqueiam métodos de escrita na API e não dependem de credenciais nem serviços externos. Executar com `npm run e2e` dentro de `web/`.
 
 ## Formulários
 
-Os formulários usam `FormData` e validação nativa/servidor. Campos principais têm `required`, limites de comprimento e tipos HTML. Zod no backend é a validação autoritativa.
+Os formulários usam `FormData` e validação nativa/servidor. Campos principais têm `required`, limites de comprimento e tipos HTML. As drawers de criação/edição só fecham após resposta de sucesso; erros mantêm o formulário aberto. A criação de utilizadores permite escolher preset, permissões e limite de reprodução. Zod no backend é a validação autoritativa.
 
 ## Design
 

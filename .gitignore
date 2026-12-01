@@ -6,4 +6,9 @@ dist/
 .next/
 web/.next/
 web/node_modules/
+web/.next-e2e/
+web/playwright-report/
+web/test-results/
+/deploy/api.env
+/deploy/backups/
 .DS_Store
