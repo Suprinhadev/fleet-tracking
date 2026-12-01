@@ -13,6 +13,15 @@ export type LivePositionStatus =
   | "moving"
   | "stationary";
 
+export type VehicleState =
+  | "moving"
+  | "parked"
+  | "idle"
+  | "offline"
+  | "stale"
+  | "unknown"
+  | "gps-invalid";
+
 export const MAX_POSITION_AGE_MS = 10 * 60 * 1000;
 export const MAX_STATIONARY_SPEED_KNOTS = 0.5;
 
@@ -55,6 +64,42 @@ export function getLivePositionStatus(
     return "moving";
   }
   return "stationary";
+}
+
+export function getVehicleState(
+  position: (LivePosition & {
+    latitude?: number;
+    longitude?: number;
+  }) | null | undefined,
+  now = Date.now(),
+  offlineAfterMs = 30 * 60 * 1000,
+): VehicleState {
+  if (!position) return "offline";
+
+  if (
+    position.latitude !== undefined ||
+    position.longitude !== undefined
+  ) {
+    if (!isValidCoordinates(position.latitude, position.longitude)) {
+      return "gps-invalid";
+    }
+  }
+
+  const fixTime = Date.parse(position.fixTime);
+  if (!Number.isFinite(fixTime) || now - fixTime < 0) return "stale";
+
+  const age = now - fixTime;
+  if (age > offlineAfterMs) return "offline";
+  if (age > MAX_POSITION_AGE_MS) return "stale";
+
+  const baseStatus = getLivePositionStatus(position, now);
+  if (baseStatus === "moving") return "moving";
+  if (baseStatus === "unknown" || baseStatus === "no-data") return "unknown";
+
+  const ignition = position.attributes?.ignition;
+  if (ignition === false || ignition === "false") return "parked";
+  if (ignition === true || ignition === "true") return "idle";
+  return "unknown";
 }
 
 export function mergeLatestPositions<T extends LivePosition>(

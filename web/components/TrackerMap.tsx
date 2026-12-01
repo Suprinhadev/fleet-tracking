@@ -1,10 +1,20 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Circle, CircleMarker, MapContainer, Marker, Polygon, Polyline, Popup, TileLayer, useMap, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { parseGeofenceArea } from "../lib/geofences";
+
+type MapVehicle = {
+  id: number;
+  latitude: number;
+  longitude: number;
+  label: string;
+  course?: number;
+  state?: "moving" | "parked" | "idle" | "offline" | "stale" | "unknown";
+  popup: ReactNode;
+};
 
 type Props = {
   latitude: number;
@@ -13,10 +23,16 @@ type Props = {
   course?: number;
   state?: "moving" | "static" | "offline";
   route?: Array<[number, number]>;
+  fitRoute?: boolean;
+  followPosition?: boolean;
   draftPoints?: Array<[number, number]>;
   geofenceAreas?: string[];
   showVehicleMarker?: boolean;
   onMapClick?: (latitude: number, longitude: number) => void;
+  vehicles?: MapVehicle[];
+  focusDeviceId?: number;
+  focusRequest?: number;
+  onVehicleMarkerClick?: (deviceId: number) => void;
 };
 
 function FocusPosition({ latitude, longitude }: Pick<Props, "latitude" | "longitude">) {
@@ -24,6 +40,27 @@ function FocusPosition({ latitude, longitude }: Pick<Props, "latitude" | "longit
   useEffect(() => {
     map.setView([latitude, longitude], map.getZoom(), { animate: true });
   }, [latitude, longitude, map]);
+  return null;
+}
+
+function FitRoute({
+  route,
+  enabled,
+}: {
+  route: Array<[number, number]>;
+  enabled: boolean;
+}) {
+  const map = useMap();
+  useEffect(() => {
+    if (!enabled || route.length === 0) return;
+    const bounds = L.latLngBounds(route);
+    if (!bounds.isValid()) return;
+    if (route.length === 1) {
+      map.setView(route[0], 16, { animate: true });
+      return;
+    }
+    map.fitBounds(bounds, { padding: [40, 40], maxZoom: 16, animate: true });
+  }, [enabled, map, route]);
   return null;
 }
 
@@ -36,6 +73,53 @@ function MapClickHandler({ onMapClick }: { onMapClick?: Props["onMapClick"] }) {
   return null;
 }
 
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character] || character);
+}
+
+function getVehicleIcon(state: MapVehicle["state"], label: string, course = 0) {
+  const markerState = state === "moving"
+    ? "moving"
+    : state === "offline" || state === "stale" || state === "unknown"
+      ? "offline"
+      : "static";
+  const safeCourse = Number.isFinite(course) ? course : 0;
+  return L.divIcon({
+    className: "vehicle-marker",
+    html: `<div class="vehicle-marker-inner ${markerState}" style="transform: rotate(${safeCourse}deg)">
+      <span></span>
+    </div><span class="vehicle-marker-label">${escapeHtml(label)}</span>`,
+    iconSize: [112, 62],
+    iconAnchor: [56, 31],
+  });
+}
+
+function FocusVehicle({
+  deviceId,
+  request,
+  markerRefs,
+}: {
+  deviceId?: number;
+  request?: number;
+  markerRefs: React.MutableRefObject<Map<number, L.Marker>>;
+}) {
+  const map = useMap();
+  useEffect(() => {
+    if (!deviceId || !request) return;
+    const marker = markerRefs.current.get(deviceId);
+    if (!marker) return;
+    map.flyTo(marker.getLatLng(), Math.max(map.getZoom(), 16), { animate: true });
+    marker.openPopup();
+  }, [deviceId, map, markerRefs, request]);
+  return null;
+}
+
 export default function TrackerMap({
   latitude,
   longitude,
@@ -43,19 +127,23 @@ export default function TrackerMap({
   course = 0,
   state = "static",
   route = [],
+  fitRoute = false,
+  followPosition = true,
   draftPoints = [],
   geofenceAreas = [],
   showVehicleMarker = true,
   onMapClick,
+  vehicles,
+  focusDeviceId,
+  focusRequest,
+  onVehicleMarkerClick,
 }: Props) {
-  const icon = L.divIcon({
-    className: "vehicle-marker",
-    html: `<div class="vehicle-marker-inner ${state}" style="transform: rotate(${course}deg)">
-      <span></span>
-    </div>`,
-    iconSize: [48, 48],
-    iconAnchor: [24, 24],
-  });
+  const markerRefs = useRef(new Map<number, L.Marker>());
+  const icon = getVehicleIcon(
+    state === "static" ? "parked" : state,
+    name,
+    course,
+  );
 
   return (
     <MapContainer
@@ -110,9 +198,33 @@ export default function TrackerMap({
           />
         );
       })}
-      <FocusPosition latitude={latitude} longitude={longitude} />
+      {fitRoute && <FitRoute route={route} enabled={fitRoute} />}
+      {followPosition && <FocusPosition latitude={latitude} longitude={longitude} />}
       <MapClickHandler onMapClick={onMapClick} />
-      {showVehicleMarker && (
+      {vehicles !== undefined && vehicles.map((vehicle) => (
+        <Marker
+          key={vehicle.id}
+          position={[vehicle.latitude, vehicle.longitude]}
+          icon={getVehicleIcon(vehicle.state, vehicle.label, vehicle.course)}
+          ref={(marker) => {
+            if (marker) markerRefs.current.set(vehicle.id, marker);
+            else markerRefs.current.delete(vehicle.id);
+          }}
+          eventHandlers={{
+            click: () => onVehicleMarkerClick?.(vehicle.id),
+          }}
+        >
+          <Popup>{vehicle.popup}</Popup>
+        </Marker>
+      ))}
+      {vehicles !== undefined && (
+        <FocusVehicle
+          deviceId={focusDeviceId}
+          request={focusRequest}
+          markerRefs={markerRefs}
+        />
+      )}
+      {vehicles === undefined && showVehicleMarker && (
         <Marker position={[latitude, longitude]} icon={icon}>
           <Popup>
             <strong>{name}</strong>

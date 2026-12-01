@@ -14,8 +14,116 @@ export type TripReport = {
   endPositionId?: number;
 };
 
+export type TripReportCsvOptions = {
+  deviceName: string;
+  plate?: string | null;
+  period: string;
+  trips: TripReport[];
+  selectedTrip?: TripReport | null;
+  stops?: Array<{
+    startTime: string;
+    endTime: string;
+    duration?: number;
+  }>;
+};
+
 function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function csvCell(value: string | number | null | undefined): string {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "";
+  }
+  if (value === null || value === undefined) return "";
+
+  const text = /^[\s\uFEFF]*[=+\-@]/.test(value) ? `'${value}` : value;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function getStopDurationMinutes(stop: {
+  startTime: string;
+  endTime: string;
+  duration?: number;
+}): number | null {
+  const duration = typeof stop.duration === "number" && Number.isFinite(stop.duration)
+    ? stop.duration
+    : Date.parse(stop.endTime) - Date.parse(stop.startTime);
+  return Number.isFinite(duration) && duration >= 0
+    ? Math.round(duration / 60_000)
+    : null;
+}
+
+export function buildTripReportCsv(options: TripReportCsvOptions): string {
+  const summary = summarizeTripReports(options.trips);
+  const rows: Array<Array<string | number | null | undefined>> = [
+    ["Relatório de viagens"],
+    ["Veículo", options.deviceName],
+    ["Matrícula", options.plate || "—"],
+    ["Período", options.period],
+    [],
+    ["Resumo"],
+    ["Viagens válidas", summary.validCount],
+    ["Viagens inválidas", summary.invalidCount],
+    ["Distância total (km)", Number(summary.distanceKm.toFixed(2))],
+    ["Velocidade média (km/h)", summary.averageSpeedKmh === null
+      ? "—"
+      : Number(summary.averageSpeedKmh.toFixed(1))],
+    ["Velocidade máxima (km/h)", summary.maxSpeedKmh === null
+      ? "—"
+      : Number(summary.maxSpeedKmh.toFixed(1))],
+    [],
+    ["Viagens"],
+    [
+      "Início (ISO)",
+      "Fim (ISO)",
+      "Duração (min)",
+      "Distância (km)",
+      "Velocidade média (km/h)",
+      "Velocidade máxima (km/h)",
+      "Estado",
+      "Observação",
+    ],
+    ...options.trips.map((trip) => [
+      trip.startTime,
+      trip.endTime,
+      trip.valid && trip.durationMs !== null
+        ? Number((trip.durationMs / 60_000).toFixed(1))
+        : null,
+      trip.valid && trip.distanceMeters !== null
+        ? Number((trip.distanceMeters / 1000).toFixed(2))
+        : null,
+      trip.valid && trip.averageSpeedKmh !== null
+        ? Number(trip.averageSpeedKmh.toFixed(1))
+        : null,
+      trip.valid && trip.maxSpeedKmh !== null
+        ? Number(trip.maxSpeedKmh.toFixed(1))
+        : null,
+      trip.valid ? "Válida" : "Inválida",
+      trip.issue,
+    ]),
+  ];
+
+  if (options.selectedTrip) {
+    rows.push(
+      [],
+      ["Paragens da viagem selecionada", options.selectedTrip.startTime],
+      ["Início (ISO)", "Fim (ISO)", "Duração (min)"],
+    );
+    if (options.stops?.length) {
+      rows.push(...options.stops.map((stop) => [
+        stop.startTime,
+        stop.endTime,
+        getStopDurationMinutes(stop),
+      ]));
+    } else {
+      rows.push(["Sem paragens"]);
+    }
+  }
+
+  return rows
+    .map((row) => row.map(csvCell).join(","))
+    .join("\r\n");
 }
 
 export function normalizeTripReports(value: unknown): TripReport[] {
@@ -23,10 +131,21 @@ export function normalizeTripReports(value: unknown): TripReport[] {
     throw new TypeError("Traccar returned an invalid trip report.");
   }
 
-  return value.map((item) => {
-    const raw = item && typeof item === "object"
-      ? item as Record<string, unknown>
-      : {};
+  const uniqueTrips = new Map<string, Record<string, unknown>>();
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const key = [
+      raw.deviceId,
+      raw.startTime,
+      raw.endTime,
+      raw.startPositionId,
+      raw.endPositionId,
+    ].join("|");
+    if (!uniqueTrips.has(key)) uniqueTrips.set(key, raw);
+  }
+
+  return Array.from(uniqueTrips.values()).map((raw) => {
     const deviceId = finiteNumber(raw.deviceId);
     const startTime = typeof raw.startTime === "string" ? raw.startTime : "";
     const endTime = typeof raw.endTime === "string" ? raw.endTime : "";
@@ -41,13 +160,15 @@ export function normalizeTripReports(value: unknown): TripReport[] {
         !Number.isFinite(Date.parse(endTime)) ||
         Date.parse(endTime) <= Date.parse(startTime)) {
       issue = "O relatório contém um veículo ou intervalo de tempo inválido.";
-    } else if (distanceMeters === null || durationMs === null ||
-        averageSpeedKnots === null || maxSpeedKnots === null) {
+    } else if (distanceMeters === null || durationMs === null) {
       issue = "O relatório contém campos numéricos em falta ou inválidos.";
     } else if (distanceMeters < 0 || durationMs <= 0 ||
-        averageSpeedKnots < 0 || maxSpeedKnots < 0) {
+        (averageSpeedKnots !== null && averageSpeedKnots < 0) ||
+        (maxSpeedKnots !== null && maxSpeedKnots < 0)) {
       issue = "O relatório contém distância, duração ou velocidade negativa.";
-    } else if (maxSpeedKnots + 0.5 < averageSpeedKnots) {
+    } else if (maxSpeedKnots !== null && maxSpeedKnots > 0 &&
+        averageSpeedKnots !== null &&
+        maxSpeedKnots + 0.5 < averageSpeedKnots) {
       issue = "A velocidade média excede a velocidade máxima.";
     }
 
@@ -60,7 +181,7 @@ export function normalizeTripReports(value: unknown): TripReport[] {
       averageSpeedKmh: averageSpeedKnots === null
         ? null
         : knotsToKilometersPerHour(averageSpeedKnots),
-      maxSpeedKmh: maxSpeedKnots === null
+      maxSpeedKmh: maxSpeedKnots === null || maxSpeedKnots === 0
         ? null
         : knotsToKilometersPerHour(maxSpeedKnots),
       valid: issue === null,
@@ -81,10 +202,12 @@ export function summarizeTripReports(trips: TripReport[]) {
     (total, trip) => total + (trip.durationMs ?? 0),
     0,
   );
-  const maxSpeedKmh = validTrips.reduce(
-    (maximum, trip) => Math.max(maximum, trip.maxSpeedKmh ?? 0),
-    0,
-  );
+  const maxSpeeds = validTrips
+    .map((trip) => trip.maxSpeedKmh)
+    .filter((speed): speed is number => speed !== null);
+  const maxSpeedKmh = maxSpeeds.length
+    ? Math.max(...maxSpeeds)
+    : null;
 
   return {
     validCount: validTrips.length,
