@@ -129,6 +129,8 @@ Os formulários usam `FormData` e validação nativa/servidor. Campos principais
 
 CSS global com layout responsivo desktop/mobile, sidebar, topbar, cards e overlays. Não há design system externo. A UI está em português. Controlos interactivos recebem um indicador de foco por teclado consistente e animações respeitam `prefers-reduced-motion`.
 
+Em ecrãs móveis, campos de texto, selecção e áreas de texto usam pelo menos 16px para evitar zoom automático ao focar no Safari do iOS. Checkboxes, opções, sliders e botões mantêm o tamanho próprio.
+
 No mobile, a navegação lateral fechada fica fora do percurso de tabulação. Ao abrir, o foco vai para o botão de fechar; Escape fecha o menu e devolve o foco ao botão que o abriu.
 
 `DashboardUI.tsx` reúne os componentes reutilizáveis de cabeçalho, KPI, estado vazio, tabela com scroll horizontal, drawer e confirmação. O cabeçalho, pesquisa, notificações e utilizador são comuns às secções. Em ecrãs móveis, os cartões ficam numa coluna, as tabelas mantêm scroll próprio e o menu lateral também pode ser aberto/fechado por gesto horizontal.
