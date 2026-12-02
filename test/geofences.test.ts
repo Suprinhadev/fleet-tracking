@@ -4,6 +4,7 @@ import {
   parseGeofenceArea,
   polygonAreaWkt,
 } from "../web/lib/geofences.js";
+import { getGeofencesForUser } from "../src/geofences.js";
 
 test("closes a polygon and emits Traccar-compatible WKT", () => {
   const area = polygonAreaWkt([
@@ -34,4 +35,45 @@ test("parses existing circle geofences and rejects incomplete polygons", () => {
     radius: 500,
   });
   assert.equal(parseGeofenceArea("POLYGON ((-25 32, -26 33))"), null);
+});
+
+test("non-developers query only geofences associated with their allowed devices", async () => {
+  const requestedDeviceIds: number[] = [];
+  const result = await getGeofencesForUser(
+    "manager",
+    [2, 2, 0, -1, 7],
+    async (query) => {
+      assert.ok(query);
+      requestedDeviceIds.push(query.deviceId);
+      return [{ id: query.deviceId, name: `Fence ${query.deviceId}` }];
+    },
+  );
+
+  assert.deepEqual(requestedDeviceIds, [2, 7]);
+  assert.deepEqual(result.map((geofence) => geofence.id), [2, 7]);
+});
+
+test("developer receives all geofences without device filtering", async () => {
+  let unfilteredRequest = false;
+  const result = await getGeofencesForUser(
+    "developer",
+    [],
+    async (query) => {
+      unfilteredRequest = query === undefined;
+      return [{ id: 1 }, { id: 2 }];
+    },
+  );
+
+  assert.equal(unfilteredRequest, true);
+  assert.deepEqual(result, [{ id: 1 }, { id: 2 }]);
+});
+
+test("geofence results are deduplicated across assigned devices", async () => {
+  const result = await getGeofencesForUser(
+    "viewer",
+    [1, 2],
+    async () => [{ id: 5, name: "Shared" }],
+  );
+
+  assert.deepEqual(result, [{ id: 5, name: "Shared" }]);
 });

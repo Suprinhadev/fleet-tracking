@@ -301,6 +301,9 @@ type FleetUser = {
   displayName: string | null;
   role: string;
   disabled: boolean;
+  blockedUntil?: string | null;
+  deletedAt?: string | null;
+  deletionReason?: string | null;
   createdAt: string;
   deviceIds: number[];
   organizationId?: string | null;
@@ -308,6 +311,11 @@ type FleetUser = {
   permissions?: string[];
   sensitivePermissions?: string[];
   playbackMaxDays?: number;
+};
+
+type AccountLifecycleDialog = {
+  action: "block" | "delete";
+  user: FleetUser;
 };
 
 const userPermissionOptions = [
@@ -351,6 +359,7 @@ type Organization = {
   name: string;
   kind: "platform" | "owner" | "customer" | "individual";
   status: "active" | "suspended";
+  archived_at?: string | null;
   contact_name?: string | null;
   email?: string | null;
   phone?: string | null;
@@ -434,8 +443,10 @@ const auditActionLabels: Record<string, string> = {
   geofence_created: "Geocerca criada",
   geofence_deleted: "Geocerca eliminada",
   organization_created: "Organização criada",
+  organization_archived: "Organização arquivada",
   organization_plan_assigned: "Plano atribuído à organização",
   organization_plan_updated: "Plano da organização alterado",
+  organization_restored: "Organização restaurada",
   organization_updated: "Organização atualizada",
   plan_updated: "Plano atualizado",
   remote_engine_resume: "Motor retomado remotamente",
@@ -689,9 +700,11 @@ export default function Dashboard() {
     kind: "success" | "error" | "info";
     message: string;
   } | null>(null);
+  const actionFeedbackRef = useRef<HTMLDivElement>(null);
   const [activeSection, setActiveSection] = useState<DashboardSection>("overview");
   const [accessRole, setAccessRole] = useState<string>("Carregando");
   const [accessRoleCode, setAccessRoleCode] = useState<string>("");
+  const [accessOrganizationId, setAccessOrganizationId] = useState<string | null>(null);
   const [accessLoaded, setAccessLoaded] = useState(false);
   const [accessDeviceIds, setAccessDeviceIds] = useState<number[]>([]);
   const [effectivePermissions, setEffectivePermissions] = useState<string[]>([]);
@@ -733,7 +746,10 @@ export default function Dashboard() {
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationsLoadError, setOrganizationsLoadError] = useState("");
   const [organizationRefreshVersion, setOrganizationRefreshVersion] = useState(0);
+  const [organizationActionId, setOrganizationActionId] = useState<string | null>(null);
   const [usersActiveTab, setUsersActiveTab] = useState<"users" | "organizations">("users");
+  const [userStatusTab, setUserStatusTab] =
+    useState<"active" | "blocked" | "deleted">("active");
   const [vehicleGroups, setVehicleGroups] = useState<VehicleGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupsLoadError, setGroupsLoadError] = useState("");
@@ -749,6 +765,8 @@ export default function Dashboard() {
   const [userCreateSaving, setUserCreateSaving] = useState(false);
   const [userCreateError, setUserCreateError] = useState("");
   const [userCreateDeviceIds, setUserCreateDeviceIds] = useState<number[]>([]);
+  const [userCreatePreset, setUserCreatePreset] = useState("consulta");
+  const [userCreatePlaybackMaxDays, setUserCreatePlaybackMaxDays] = useState(0);
   const [vehicleFormOpen, setVehicleFormOpen] = useState(false);
   const [vehicleFormSaving, setVehicleFormSaving] = useState(false);
   const [vehicleFormError, setVehicleFormError] = useState("");
@@ -809,6 +827,14 @@ export default function Dashboard() {
   });
   const [editingUser, setEditingUser] = useState<FleetUser | null>(null);
   const [userEditTab, setUserEditTab] = useState<"user" | "permissions">("user");
+  const [accountLifecycleDialog, setAccountLifecycleDialog] =
+    useState<AccountLifecycleDialog | null>(null);
+  const [accountLifecycleSaving, setAccountLifecycleSaving] = useState(false);
+  const [accountLifecycleError, setAccountLifecycleError] = useState("");
+  const [blockDurationDays, setBlockDurationDays] = useState("7");
+  const [blockIndefinite, setBlockIndefinite] = useState(false);
+  const [deletionReason, setDeletionReason] = useState("");
+  const [accountActionUserId, setAccountActionUserId] = useState<string | null>(null);
   const [editingVehicle, setEditingVehicle] = useState<Device | null>(null);
   const [viewingVehicle, setViewingVehicle] = useState<Device | null>(null);
   const [vehicleActionMenu, setVehicleActionMenu] =
@@ -1070,6 +1096,49 @@ export default function Dashboard() {
     setActionFeedback({ kind, message });
   }
 
+  function closeSelectedTrip() {
+    tripLoadRequestRef.current += 1;
+    setSelectedTrip(null);
+    setTripRoute([]);
+    setTripPlaybackIndex(0);
+    setTripPlaybackPlaying(false);
+    setTripStops([]);
+  }
+
+  useEffect(() => {
+    if (!actionFeedback) return;
+    const timeout = window.setTimeout(() => setActionFeedback(null), 5000);
+    const dismissOutside = (event: Event) => {
+      const toast = actionFeedbackRef.current;
+      if (toast && event.target instanceof Node && !toast.contains(event.target)) {
+        setActionFeedback(null);
+      }
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("keydown", dismissOutside);
+    return () => {
+      window.clearTimeout(timeout);
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("keydown", dismissOutside);
+    };
+  }, [actionFeedback]);
+
+  useEffect(() => {
+    if (activeSection !== "trips" || !selectedTrip) return;
+    const keepSummaryOpen = (event: Event) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest(
+          ".trip-item, .trip-playback-controls, .selected-trip-details, .trip-stops-list, .vehicle-marker, .leaflet-overlay-pane",
+        )
+      ) return;
+      closeSelectedTrip();
+    };
+    document.addEventListener("pointerdown", keepSummaryOpen);
+    return () => document.removeEventListener("pointerdown", keepSummaryOpen);
+  }, [activeSection, selectedTrip]);
+
   function requestConfirmation(request: ConfirmationRequest) {
     return new Promise<boolean>((resolve) => {
       confirmationResolverRef.current = resolve;
@@ -1092,6 +1161,8 @@ export default function Dashboard() {
   function openUserCreateDrawer() {
     setUserCreateError("");
     setUserCreateDeviceIds([]);
+    setUserCreatePreset("consulta");
+    setUserCreatePlaybackMaxDays(0);
     setUserCreateOpen(true);
   }
 
@@ -1175,6 +1246,7 @@ export default function Dashboard() {
     setSelectedDeviceId(undefined);
     setAccessRole("Não disponível");
     setAccessRoleCode("");
+    setAccessOrganizationId(null);
     setAccessLoaded(false);
     setAccessDeviceIds([]);
     setEffectivePermissions([]);
@@ -1303,6 +1375,7 @@ export default function Dashboard() {
         const access = (await response.json()) as {
           role: string;
           displayName: string | null;
+          organizationId?: string | null;
           deviceIds?: number[];
           effectivePermissions?: string[];
           planCode?: string | null;
@@ -1311,6 +1384,7 @@ export default function Dashboard() {
         };
         setAccessRole(access.displayName || access.role);
         setAccessRoleCode(access.role);
+        setAccessOrganizationId(access.organizationId || null);
         setAccessDeviceIds(access.deviceIds || []);
         setEffectivePermissions(access.effectivePermissions || []);
         setPlanCode(access.planCode || null);
@@ -1825,6 +1899,66 @@ export default function Dashboard() {
     }
   }
 
+  async function changeOrganizationArchiveState(organization: Organization) {
+    if (
+      !supabase ||
+      (accessRoleCode !== "developer" && accessRoleCode !== "owner") ||
+      organizationActionId === organization.id
+    ) return;
+
+    const shouldArchive = !organization.archived_at;
+    const confirmed = await requestConfirmation({
+      title: shouldArchive ? "Arquivar organização" : "Restaurar organização",
+      description: shouldArchive
+        ? `A organização ${organization.name} será arquivada. Os dados e as organizações-filhas serão mantidos, mas o acesso da árvore ficará bloqueado até restaurar esta organização.`
+        : `A organização ${organization.name} será restaurada e poderá voltar a permitir acesso à sua árvore.`,
+      confirmLabel: shouldArchive ? "Arquivar" : "Restaurar",
+    });
+    if (!confirmed) return;
+
+    setOrganizationActionId(organization.id);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        showFeedback("error", "A sessão ou a configuração da API está indisponível.");
+        return;
+      }
+
+      const action = shouldArchive ? "archive" : "restore";
+      const response = await fetch(
+        `${baseUrl}/api/organizations/${organization.id}/${action}`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      );
+      if (!response.ok) {
+        showFeedback(
+          "error",
+          await apiFailureMessage(response, "Não foi possível alterar o estado da organização."),
+        );
+        return;
+      }
+
+      const updatedOrganization = (await response.json()) as Organization;
+      setOrganizations((current) => current.map((item) =>
+        item.id === organization.id ? { ...item, ...updatedOrganization } : item,
+      ));
+      showFeedback(
+        "success",
+        shouldArchive
+          ? "Organização arquivada; os dados foram preservados."
+          : "Organização restaurada.",
+      );
+    } catch {
+      showFeedback("error", "Falha de comunicação ao alterar a organização.");
+    } finally {
+      setOrganizationActionId(null);
+    }
+  }
+
   async function createVehicleGroup(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase) return;
@@ -2207,11 +2341,24 @@ export default function Dashboard() {
       password,
       displayName: String(form.get("displayName") || "").trim(),
       role: String(form.get("role") || "viewer"),
-      organizationId: accessRoleCode === "developer"
-        ? String(form.get("organizationId") || "")
+      organizationId: accessRoleCode === "developer" || accessRoleCode === "owner"
+        ? String(form.get("organizationId") || "") || undefined
         : undefined,
       deviceIds,
+      preset: String(form.get("preset") || "") || null,
+      permissions: form.getAll("permissions").map(String),
+      sensitivePermissions: form.getAll("sensitivePermissions").map(String),
+      playbackMaxDays: Number(form.get("playbackMaxDays")),
     };
+    if (
+      !Number.isInteger(payload.playbackMaxDays) ||
+      payload.playbackMaxDays < 0 ||
+      payload.playbackMaxDays > 365
+    ) {
+      setUserCreateError("O limite de reprodução deve ser um número entre 0 e 365 dias.");
+      setUserCreateSaving(false);
+      return;
+    }
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -2242,6 +2389,10 @@ export default function Dashboard() {
         role: string;
         deviceIds: number[];
         organizationId: string;
+        preset: string | null;
+        permissions: string[];
+        sensitivePermissions: string[];
+        playbackMaxDays: number;
       };
       setFleetUsers((current) => [
         ...current,
@@ -2252,7 +2403,10 @@ export default function Dashboard() {
         },
       ]);
       setUserCreateOpen(false);
+      setUserStatusTab("active");
       setUserCreateDeviceIds([]);
+      setUserCreatePreset("consulta");
+      setUserCreatePlaybackMaxDays(0);
       showFeedback(
         "success",
         "Utilizador criado. A conta já está ativa; partilhe a senha inicial por um canal seguro.",
@@ -2279,7 +2433,6 @@ export default function Dashboard() {
     const payload = {
       displayName: String(form.get("displayName") || "").trim(),
       role: String(form.get("role") || "") as FleetUser["role"],
-      disabled: form.get("disabled") === "true",
       deviceIds: Array.from(new Set(deviceIds)),
     };
     try {
@@ -2311,7 +2464,6 @@ export default function Dashboard() {
                 ...user,
                 displayName: payload.displayName,
                 role: payload.role,
-                disabled: payload.disabled,
                 deviceIds: payload.deviceIds,
               }
             : user,
@@ -2322,6 +2474,170 @@ export default function Dashboard() {
       showFeedback("success", "Utilizador atualizado.");
     } catch {
       setUserEditError("Falha de comunicação ao atualizar o utilizador.");
+    }
+  }
+
+  async function postAccountLifecycleAction(
+    userId: string,
+    action: "block" | "unblock" | "delete" | "restore",
+    body: Record<string, unknown> = {},
+  ): Promise<{
+    blockedUntil?: string | null;
+    deletedAt?: string;
+    reason?: string;
+  }> {
+    if (!supabase) throw new Error("A sessão Supabase está indisponível.");
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+    if (!token || !baseUrl) {
+      throw new Error("A sessão ou a configuração da API está indisponível.");
+    }
+
+    const response = await fetch(
+      `${baseUrl}/api/access/users/${userId}/${action}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await apiFailureMessage(response, "Não foi possível alterar a conta"));
+    }
+    return await response.json() as {
+      blockedUntil?: string | null;
+      deletedAt?: string;
+      reason?: string;
+    };
+  }
+
+  async function submitAccountLifecycleAction() {
+    if (!accountLifecycleDialog) return;
+    if (
+      accountLifecycleDialog.action === "delete" &&
+      accessRoleCode !== "developer"
+    ) {
+      setAccountLifecycleError("A eliminação de contas é reservada ao Programador.");
+      return;
+    }
+
+    let durationDays: number | null = null;
+    if (accountLifecycleDialog.action === "block" && !blockIndefinite) {
+      durationDays = Number(blockDurationDays);
+      if (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > 365) {
+        setAccountLifecycleError("Escolha uma duração entre 1 e 365 dias.");
+        return;
+      }
+    }
+    if (accountLifecycleDialog.action === "delete" && deletionReason.trim().length < 3) {
+      setAccountLifecycleError("Indique um motivo com pelo menos 3 caracteres.");
+      return;
+    }
+
+    setAccountLifecycleSaving(true);
+    setAccountLifecycleError("");
+    try {
+      const { action, user } = accountLifecycleDialog;
+      if (action === "block") {
+        const result = await postAccountLifecycleAction(user.id, "block", {
+          durationDays,
+        });
+        setFleetUsers((current) => current.map((item) =>
+          item.id === user.id
+            ? { ...item, disabled: true, blockedUntil: result.blockedUntil ?? null }
+            : item,
+        ));
+        setUserStatusTab("blocked");
+        showFeedback(
+          "success",
+          durationDays === null
+            ? "Conta bloqueada por tempo indeterminado."
+            : `Conta bloqueada por ${durationDays} dias.`,
+        );
+      } else {
+        const result = await postAccountLifecycleAction(user.id, "delete", {
+          reason: deletionReason.trim(),
+        });
+        setFleetUsers((current) => current.map((item) =>
+          item.id === user.id
+            ? {
+                ...item,
+                disabled: true,
+                blockedUntil: null,
+                deletedAt: result.deletedAt || new Date().toISOString(),
+                deletionReason: result.reason || deletionReason.trim(),
+              }
+            : item,
+        ));
+        setUserStatusTab("deleted");
+        showFeedback("success", "Conta eliminada logicamente. O email continua reservado.");
+      }
+      setAccountLifecycleDialog(null);
+      setDeletionReason("");
+      setBlockDurationDays("7");
+      setBlockIndefinite(false);
+    } catch (error) {
+      setAccountLifecycleError(
+        error instanceof Error ? error.message : "Não foi possível alterar a conta.",
+      );
+    } finally {
+      setAccountLifecycleSaving(false);
+    }
+  }
+
+  async function unblockUser(user: FleetUser) {
+    setAccountActionUserId(user.id);
+    try {
+      await postAccountLifecycleAction(user.id, "unblock");
+      setFleetUsers((current) => current.map((item) =>
+        item.id === user.id
+          ? { ...item, disabled: false, blockedUntil: null }
+          : item,
+      ));
+      setUserStatusTab("active");
+      showFeedback("success", "Conta desbloqueada.");
+    } catch (error) {
+      showFeedback(
+        "error",
+        error instanceof Error ? error.message : "Não foi possível desbloquear a conta.",
+      );
+    } finally {
+      setAccountActionUserId(null);
+    }
+  }
+
+  async function restoreUser(user: FleetUser) {
+    if (accessRoleCode !== "developer") {
+      showFeedback("error", "A restauração é reservada ao Programador.");
+      return;
+    }
+    setAccountActionUserId(user.id);
+    try {
+      await postAccountLifecycleAction(user.id, "restore");
+      setFleetUsers((current) => current.map((item) =>
+        item.id === user.id
+          ? {
+              ...item,
+              disabled: false,
+              blockedUntil: null,
+              deletedAt: null,
+              deletionReason: null,
+            }
+          : item,
+      ));
+      setUserStatusTab("active");
+      showFeedback("success", "Conta restaurada.");
+    } catch (error) {
+      showFeedback(
+        "error",
+        error instanceof Error ? error.message : "Não foi possível restaurar a conta.",
+      );
+    } finally {
+      setAccountActionUserId(null);
     }
   }
 
@@ -2384,11 +2700,7 @@ export default function Dashboard() {
           user.id === editingUser.id ? { ...user, ...updatedFields } : user,
         ),
       );
-      setEditingUser((current) =>
-        current?.id === editingUser.id
-          ? { ...current, ...updatedFields }
-          : current,
-      );
+      setEditingUser(null);
       setUserPermissionsError("");
       showFeedback("success", "Permissões do utilizador atualizadas.");
     } catch {
@@ -3066,6 +3378,24 @@ export default function Dashboard() {
     sessionReady,
     supabase,
   ]);
+
+  useEffect(() => {
+    if (activeSection !== "users") return;
+    const now = Date.now();
+    const nextExpiry = fleetUsers
+      .filter((user): user is FleetUser & { blockedUntil: string } =>
+        user.disabled && !user.deletedAt && typeof user.blockedUntil === "string")
+      .map((user) => Date.parse(user.blockedUntil))
+      .filter((expiresAt) => Number.isFinite(expiresAt) && expiresAt > now)
+      .sort((a, b) => a - b)[0];
+    if (nextExpiry === undefined) return;
+
+    const timer = window.setTimeout(
+      () => setOrganizationRefreshVersion((version) => version + 1),
+      Math.max(0, nextExpiry - now + 250),
+    );
+    return () => window.clearTimeout(timer);
+  }, [activeSection, fleetUsers]);
 
   useEffect(() => {
     if (!supabase ||
@@ -4119,6 +4449,20 @@ export default function Dashboard() {
                 : activeSection === "audit"
                   ? "Histórico de acções dentro do seu âmbito de acesso."
                   : "Estado dos serviços da plataforma.";
+  const activeFleetUserCount = fleetUsers.filter(
+    (user) => !user.disabled && !user.deletedAt,
+  ).length;
+  const blockedFleetUserCount = fleetUsers.filter(
+    (user) => user.disabled && !user.deletedAt,
+  ).length;
+  const deletedFleetUserCount = fleetUsers.filter(
+    (user) => Boolean(user.deletedAt),
+  ).length;
+  const usersForStatus = fleetUsers.filter((user) => {
+    if (userStatusTab === "deleted") return Boolean(user.deletedAt);
+    if (userStatusTab === "blocked") return user.disabled && !user.deletedAt;
+    return !user.disabled && !user.deletedAt;
+  });
   return (
     <div
       className="app-shell"
@@ -4402,6 +4746,7 @@ export default function Dashboard() {
 
           {actionFeedback && (
             <div
+              ref={actionFeedbackRef}
               className={`action-feedback ${actionFeedback.kind}`}
               role={actionFeedback.kind === "error" ? "alert" : "status"}
               aria-live={actionFeedback.kind === "error" ? "assertive" : "polite"}
@@ -4421,7 +4766,7 @@ export default function Dashboard() {
             <div className="metrics">
               <KpiCard
                 icon={<Activity size={18} />}
-                tone="green"
+                tone="red"
                 label="Em movimento"
                 value={devices.filter((device) =>
                   getVehicleDisplayState(positionsByDevice.get(device.id)) === "moving",
@@ -4429,7 +4774,7 @@ export default function Dashboard() {
               />
               <KpiCard
                 icon={<CircleGauge size={18} />}
-                tone="navy"
+                tone="green"
                 label="Parados"
                 value={devices.filter((device) =>
                   getVehicleDisplayState(positionsByDevice.get(device.id)) === "parked",
@@ -4529,9 +4874,9 @@ export default function Dashboard() {
             </div>
           ) : activeSection === "users" ? (
             <div className="metrics">
-              <KpiCard icon={<Users size={18} />} label="Utilizadores ativos" value={usersLoading ? "Carregando" : fleetUsers.filter((user) => !user.disabled).length || (accessLoaded ? 1 : 0)} />
+              <KpiCard icon={<Users size={18} />} label="Utilizadores ativos" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.filter((user) => !user.disabled).length} />
               <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Perfis disponíveis" value="5" />
-              <KpiCard icon={<Navigation size={18} />} tone="amber" label="Veículos atribuídos" value={fleetUsers.length ? new Set(fleetUsers.flatMap((user) => user.deviceIds)).size : (accessLoaded ? accessDeviceIds.length : "Carregando")} />
+              <KpiCard icon={<Navigation size={18} />} tone="amber" label="Veículos atribuídos" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.length ? new Set(fleetUsers.flatMap((user) => user.deviceIds)).size : (accessLoaded ? accessDeviceIds.length : "Carregando")} />
               <KpiCard icon={<Users size={18} />} tone="navy" label="Papel atual" value={profileRole} />
             </div>
           ) : activeSection === "geofences" ? (
@@ -5242,7 +5587,9 @@ export default function Dashboard() {
                         Organização
                         <select name="groupOrganization" required defaultValue="">
                           <option value="" disabled>Escolha uma organização</option>
-                          {organizations.map((organization) => (
+                          {organizations
+                            .filter((organization) => !organization.archived_at)
+                            .map((organization) => (
                             <option key={organization.id} value={organization.id}>
                               {organization.name}
                             </option>
@@ -5912,6 +6259,37 @@ export default function Dashboard() {
                   </div>
                 </div>
               )}
+              {hasAccess("users.manage") && usersActiveTab === "users" && (
+                <div className="section-tabs user-status-tabs" role="tablist" aria-label="Estado das contas">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={userStatusTab === "active"}
+                    className={userStatusTab === "active" ? "active" : ""}
+                    onClick={() => setUserStatusTab("active")}
+                  >
+                    Ativos ({activeFleetUserCount})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={userStatusTab === "blocked"}
+                    className={userStatusTab === "blocked" ? "active" : ""}
+                    onClick={() => setUserStatusTab("blocked")}
+                  >
+                    Bloqueados ({blockedFleetUserCount})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={userStatusTab === "deleted"}
+                    className={userStatusTab === "deleted" ? "active" : ""}
+                    onClick={() => setUserStatusTab("deleted")}
+                  >
+                    Eliminados ({deletedFleetUserCount})
+                  </button>
+                </div>
+              )}
               {hasAccess("users.manage") && usersActiveTab === "organizations" && (
                 <div className="organization-group-layout">
                   <div className="organizations-list">
@@ -5960,7 +6338,11 @@ export default function Dashboard() {
                                 ? "Cliente individual"
                                 : "Cliente empresa"}
                           {" · "}
-                          {organization.status === "active" ? "Activa" : "Suspensa"}
+                          {organization.archived_at
+                            ? "Arquivada"
+                            : organization.status === "active"
+                              ? "Activa"
+                              : "Suspensa"}
                           {" · Plano "}
                           {organization.planCode || "não atribuído"}
                         </span>
@@ -5969,7 +6351,11 @@ export default function Dashboard() {
                             Plano
                             <select
                               value={organization.planId || ""}
-                              disabled={planOptionsLoading || Boolean(planOptionsError)}
+                              disabled={
+                                Boolean(organization.archived_at) ||
+                                planOptionsLoading ||
+                                Boolean(planOptionsError)
+                              }
                               onChange={(event) =>
                                 void changeOrganizationPlan(organization, event.target.value)
                               }
@@ -5987,6 +6373,24 @@ export default function Dashboard() {
                             </select>
                           </label>
                         )}
+                        {(accessRoleCode === "developer" ||
+                          (accessRoleCode === "owner" &&
+                            organization.id !== accessOrganizationId)) && (
+                          <button
+                            type="button"
+                            className="account-action-button"
+                            disabled={organizationActionId === organization.id}
+                            onClick={() => void changeOrganizationArchiveState(organization)}
+                          >
+                            {organizationActionId === organization.id
+                              ? organization.archived_at
+                                ? "A restaurar…"
+                                : "A arquivar…"
+                              : organization.archived_at
+                                ? "Restaurar"
+                                : "Arquivar"}
+                          </button>
+                        )}
                       </article>
                     ))}
                   </div>
@@ -5994,12 +6398,39 @@ export default function Dashboard() {
               )}
               {usersActiveTab === "users" && (usersLoading ? (
                 <div className="section-placeholder"><p>Carregando utilizadores…</p></div>
-              ) : fleetUsers.length === 0 ? (
+              ) : usersLoadError ? (
                 <EmptyState
                   icon={<Users size={28} />}
-                  title="Sem utilizadores"
-                  description="Ainda não existem contas para apresentar."
-                  action={hasAccess("users.manage") ? (
+                  title="Não foi possível carregar utilizadores"
+                  description={usersLoadError}
+                  action={(
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => setOrganizationRefreshVersion((version) => version + 1)}
+                    >
+                      Tentar novamente
+                    </button>
+                  )}
+                />
+              ) : usersForStatus.length === 0 ? (
+                <EmptyState
+                  icon={<Users size={28} />}
+                  title={
+                    userStatusTab === "deleted"
+                      ? "Sem contas eliminadas"
+                      : userStatusTab === "blocked"
+                        ? "Sem contas bloqueadas"
+                        : "Sem utilizadores ativos"
+                  }
+                  description={
+                    userStatusTab === "deleted"
+                      ? "As contas eliminadas logicamente aparecerão aqui."
+                      : userStatusTab === "blocked"
+                        ? "As contas bloqueadas aparecerão aqui até serem desbloqueadas."
+                        : "Ainda não existem contas ativas para apresentar."
+                  }
+                  action={hasAccess("users.manage") && userStatusTab === "active" ? (
                     <button
                       type="button"
                       className="primary-button"
@@ -6011,7 +6442,7 @@ export default function Dashboard() {
                 />
               ) : (
                 <div className="user-list">
-                  {fleetUsers.map((user) => (
+                  {usersForStatus.map((user) => (
                     <article className="user-card" key={user.id}>
                       <div className="user-avatar">
                         {(user.displayName || user.email || "U").charAt(0).toUpperCase()}
@@ -6022,26 +6453,106 @@ export default function Dashboard() {
                       </div>
                       <span className="user-role">{getRoleLabel(user.role)}</span>
                       <span className="user-device-count">
-                        {user.role === "developer" || user.role === "owner"
-                          ? "Frota completa"
-                          : `${user.deviceIds.length} veículo${user.deviceIds.length === 1 ? "" : "s"}`}
+                        {user.role === "developer"
+                          ? "Global"
+                          : user.role === "owner"
+                            ? "Organização + descendentes"
+                            : `${user.deviceIds.length} veículo${user.deviceIds.length === 1 ? "" : "s"}`}
                       </span>
-                      <span className={user.disabled ? "user-state disabled" : "user-state"}>
-                        {user.disabled ? "Desativado" : "Ativo"}
+                      <span className={`user-state${user.deletedAt ? " deleted" : user.disabled ? " disabled" : ""}`}>
+                        <span>{user.deletedAt ? "Eliminado" : user.disabled ? "Bloqueado" : "Ativo"}</span>
+                        {user.disabled && !user.deletedAt && (
+                          <small>
+                            {user.blockedUntil
+                              ? `Até ${new Date(user.blockedUntil).toLocaleString("pt-PT")}`
+                              : "Indeterminado"}
+                          </small>
+                        )}
                       </span>
                       {hasAccess("users.manage") && (
-                        <button
-                          type="button"
-                          className="edit-user-button"
-                          onClick={() => {
-                            setUserEditError("");
-                            setUserPermissionsError("");
-                            setUserEditTab("user");
-                            setEditingUser(user);
-                          }}
-                        >
-                          Editar
-                        </button>
+                        <div className="user-actions">
+                          {userStatusTab !== "deleted" && (
+                            <>
+                              <button
+                                type="button"
+                                className="edit-user-button"
+                                onClick={() => {
+                                  setUserEditError("");
+                                  setUserPermissionsError("");
+                                  setUserEditTab("user");
+                                  setEditingUser(user);
+                                }}
+                              >
+                                Editar
+                              </button>
+                              {user.role !== "developer" && (
+                                userStatusTab === "blocked" ? (
+                                  <button
+                                    type="button"
+                                    className="account-action-button"
+                                    disabled={accountActionUserId === user.id}
+                                    onClick={() => void unblockUser(user)}
+                                  >
+                                    {accountActionUserId === user.id ? "A desbloquear…" : "Desbloquear"}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="account-action-button"
+                                    onClick={() => {
+                                      setBlockDurationDays("7");
+                                      setBlockIndefinite(false);
+                                      setAccountLifecycleError("");
+                                      setAccountLifecycleDialog({ action: "block", user });
+                                    }}
+                                  >
+                                    Bloquear
+                                  </button>
+                                )
+                              )}
+                              {user.role !== "developer" && (
+                                <button
+                                  type="button"
+                                  className="account-action-button danger"
+                                  onClick={() => {
+                                    if (accessRoleCode !== "developer") {
+                                      showFeedback(
+                                        "error",
+                                        "A eliminação de contas é reservada ao Programador. Contacte o Programador.",
+                                      );
+                                      return;
+                                    }
+                                    setDeletionReason("");
+                                    setAccountLifecycleError("");
+                                    setAccountLifecycleDialog({ action: "delete", user });
+                                  }}
+                                >
+                                  Eliminar
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {userStatusTab === "deleted" && user.role !== "developer" && (
+                            <button
+                              type="button"
+                              className="account-action-button"
+                              disabled={accountActionUserId === user.id}
+                              onClick={() => void restoreUser(user)}
+                            >
+                              {accessRoleCode !== "developer"
+                                ? "Contactar Programador"
+                                : accountActionUserId === user.id
+                                  ? "A restaurar…"
+                                  : "Restaurar"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {user.deletedAt && (
+                        <details className="user-deletion-history">
+                          <summary>Ver motivo da eliminação</summary>
+                          <p>{user.deletionReason || "Motivo não registado."}</p>
+                        </details>
                       )}
                     </article>
                   ))}
@@ -6996,7 +7507,9 @@ export default function Dashboard() {
                 Organização responsável
                 <select name="organizationId" defaultValue="">
                   <option value="">Não atribuída</option>
-                  {organizations.map((organization) => (
+                  {organizations
+                    .filter((organization) => !organization.archived_at)
+                    .map((organization) => (
                     <option key={organization.id} value={organization.id}>{organization.name}</option>
                   ))}
                 </select>
@@ -7112,13 +7625,6 @@ export default function Dashboard() {
                   <option value="viewer">Visualizador</option>
                 </select>
               </label>
-              <label>
-                Estado
-                <select name="disabled" defaultValue={editingUser.disabled ? "true" : "false"}>
-                  <option value="false">Ativo</option>
-                  <option value="true">Desativado</option>
-                </select>
-              </label>
               <fieldset className="user-password-actions">
                 <legend>Segurança da conta</legend>
                 <label>
@@ -7157,7 +7663,7 @@ export default function Dashboard() {
                 <legend>
                   Veículos atribuídos
                   <InfoTip label="Sobre veículos atribuídos">
-                    Sem veículos selecionados, o utilizador não terá acesso a veículos. O papel Dono tem acesso à frota completa, independentemente desta seleção.
+                    Sem veículos selecionados, o utilizador não terá acesso a veículos atribuídos. Dono vê a frota activa da própria organização e das descendentes.
                   </InfoTip>
                 </legend>
                 {devices.length === 0 ? (
@@ -7406,23 +7912,41 @@ export default function Dashboard() {
               <label>
                 Papel
                 <span className="user-role-control">
-                  <select name="role" defaultValue="viewer">
+                  <select
+                    name="role"
+                    defaultValue="viewer"
+                    onChange={(event) => {
+                      const role = event.target.value;
+                      const preset = role === "owner"
+                        ? "completo"
+                        : role === "viewer"
+                          ? "consulta"
+                          : "operacional";
+                      setUserCreatePreset(preset);
+                      setUserCreatePlaybackMaxDays(
+                        preset === "completo" ? 30 : preset === "operacional" ? 7 : 0,
+                      );
+                    }}
+                  >
                     <option value="owner">Dono</option>
                     <option value="manager">Gestor</option>
                     <option value="dispatcher">Operador</option>
                     <option value="viewer">Visualizador</option>
                   </select>
                   <InfoTip label="Sobre os papéis">
-                    Dono pode gerir toda a frota. Gestor, operador e visualizador só veem os veículos atribuídos; as permissões são verificadas também no servidor.
+                    Programador tem acesso global. Dono fica limitado à própria organização e descendentes; os outros papéis só veem veículos atribuídos dentro da organização autorizada.
                   </InfoTip>
                 </span>
               </label>
-              {accessRoleCode === "developer" && (
+              {(accessRoleCode === "developer" ||
+                (accessRoleCode === "owner" && organizations.length > 1)) && (
                 <label>
                   Organização
                   <select name="organizationId" required defaultValue="">
                     <option value="" disabled>Escolha uma organização</option>
-                    {organizations.map((organization) => (
+                    {organizations
+                      .filter((organization) => !organization.archived_at)
+                      .map((organization) => (
                       <option key={organization.id} value={organization.id}>
                         {organization.name}
                       </option>
@@ -7453,10 +7977,75 @@ export default function Dashboard() {
                 />
               </label>
               <fieldset className="user-device-picker">
+                <legend>Preset e permissões</legend>
+                <label>
+                  Preset
+                  <select
+                    name="preset"
+                    value={userCreatePreset}
+                    onChange={(event) => {
+                      const preset = event.target.value;
+                      setUserCreatePreset(preset);
+                      setUserCreatePlaybackMaxDays(
+                        preset === "completo" ? 30 : preset === "operacional" ? 7 : 0,
+                      );
+                    }}
+                  >
+                    <option value="">Personalizado</option>
+                    <option value="consulta">Consulta</option>
+                    <option value="operacional">Operacional</option>
+                    <option value="completo">Completo</option>
+                  </select>
+                </label>
+                <p className="section-note">
+                  O preset define as permissões gerais; em Personalizado, escolha-as manualmente. O plano da organização continua a prevalecer.
+                </p>
+                <div className="user-device-options">
+                  {userPermissionOptions.map(([permission, label]) => (
+                    <label className="user-device-option" key={permission}>
+                      <input
+                        type="checkbox"
+                        name="permissions"
+                        value={permission}
+                        disabled={Boolean(userCreatePreset)}
+                      />
+                      <span><strong>{label}</strong></span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <fieldset className="user-device-picker">
+                <legend>Dados sensíveis</legend>
+                <div className="user-device-options">
+                  {sensitivePermissionOptions.map(([permission, label]) => (
+                    <label className="user-device-option" key={permission}>
+                      <input
+                        type="checkbox"
+                        name="sensitivePermissions"
+                        value={permission}
+                      />
+                      <span><strong>{label}</strong></span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <label>
+                Dias de reprodução histórica (0 = apenas hoje)
+                <input
+                  name="playbackMaxDays"
+                  type="number"
+                  min={0}
+                  max={365}
+                  step={1}
+                  value={userCreatePlaybackMaxDays}
+                  onChange={(event) => setUserCreatePlaybackMaxDays(Number(event.target.value))}
+                />
+              </label>
+              <fieldset className="user-device-picker">
                 <legend>
                   Veículos atribuídos
                   <InfoTip label="Sobre veículos atribuídos">
-                    Sem veículos selecionados, o utilizador não terá acesso a veículos. O papel Dono tem acesso à frota completa, independentemente desta seleção.
+                    Sem veículos selecionados, o utilizador não terá acesso a veículos atribuídos. Dono vê a frota activa da própria organização e das descendentes.
                   </InfoTip>
                 </legend>
                 {devices.length === 0 ? (
@@ -7511,6 +8100,68 @@ export default function Dashboard() {
             </form>
         </Drawer>
       )}
+      <ConfirmDialog
+        open={Boolean(accountLifecycleDialog)}
+        title={accountLifecycleDialog?.action === "delete"
+          ? "Eliminar conta"
+          : "Bloquear conta"}
+        description={accountLifecycleDialog?.action === "delete"
+          ? "A eliminação é lógica: o perfil e o histórico ficam preservados, e o email continua reservado. Só o Programador pode restaurar a conta."
+          : "O utilizador perde acesso e as sessões atuais são invalidadas. O bloqueio expira automaticamente após o período escolhido."}
+        confirmLabel={accountLifecycleDialog?.action === "delete" ? "Eliminar conta" : "Bloquear conta"}
+        destructive={accountLifecycleDialog?.action === "delete"}
+        confirmDisabled={accountLifecycleSaving}
+        onConfirm={() => void submitAccountLifecycleAction()}
+        onCancel={() => {
+          if (!accountLifecycleSaving) {
+            setAccountLifecycleDialog(null);
+            setAccountLifecycleError("");
+          }
+        }}
+      >
+        {accountLifecycleDialog?.action === "block" ? (
+          <>
+            <label className="account-lifecycle-field">
+              Duração do bloqueio (dias)
+              <input
+                type="number"
+                min={1}
+                max={365}
+                required={!blockIndefinite}
+                value={blockDurationDays}
+                disabled={blockIndefinite || accountLifecycleSaving}
+                onChange={(event) => setBlockDurationDays(event.target.value)}
+              />
+            </label>
+            <label className="account-lifecycle-checkbox">
+              <input
+                type="checkbox"
+                checked={blockIndefinite}
+                disabled={accountLifecycleSaving}
+                onChange={(event) => setBlockIndefinite(event.target.checked)}
+              />
+              Bloqueio por tempo indeterminado
+            </label>
+            <p className="section-note">A duração máxima é 365 dias.</p>
+          </>
+        ) : accountLifecycleDialog?.action === "delete" ? (
+          <label className="account-lifecycle-field">
+            Motivo da eliminação
+            <textarea
+              value={deletionReason}
+              minLength={3}
+              maxLength={500}
+              rows={3}
+              required
+              disabled={accountLifecycleSaving}
+              onChange={(event) => setDeletionReason(event.target.value)}
+            />
+          </label>
+        ) : null}
+        {accountLifecycleError && (
+          <p className="form-error" role="alert">{accountLifecycleError}</p>
+        )}
+      </ConfirmDialog>
       <ConfirmDialog
         open={Boolean(remoteCommandRequest)}
         title={remoteCommandRequest?.type === "engineStop"

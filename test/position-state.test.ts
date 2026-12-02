@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  getVehicleState,
   getLivePositionStatus,
   isValidCoordinates,
   mergeLatestPositions,
@@ -106,4 +107,31 @@ test("position status matches the engine safety threshold and rejects stale data
     "stale",
   );
   assert.equal(getLivePositionStatus(null, NOW), "no-data");
+});
+
+test("vehicle state distinguishes parked, idle, stale, offline, unknown ignition and invalid GPS", () => {
+  assert.equal(getVehicleState({
+    ...position(1, 1, "2026-03-01T11:59:00.000Z"),
+    attributes: { ignition: false },
+  }, NOW), "parked");
+  assert.equal(getVehicleState({
+    ...position(1, 1, "2026-03-01T11:59:00.000Z"),
+    attributes: { ignition: true },
+  }, NOW), "idle");
+  assert.equal(getVehicleState({
+    ...position(1, 1, "2026-03-01T11:59:00.000Z"),
+    latitude: 91,
+  }, NOW), "gps-invalid");
+  assert.equal(getVehicleState(
+    position(1, 1, "2026-03-01T11:59:00.000Z"),
+    NOW,
+  ), "unknown");
+  assert.equal(getVehicleState(
+    position(1, 1, "2026-03-01T11:31:00.000Z"),
+    NOW,
+  ), "stale");
+  assert.equal(getVehicleState(
+    position(1, 1, "2026-03-01T11:20:00.000Z"),
+    NOW,
+  ), "offline");
 });

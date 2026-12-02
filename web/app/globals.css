@@ -639,11 +639,16 @@ button { cursor: pointer; }
 }
 
 .action-feedback {
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  z-index: 3000;
+  width: min(440px, calc(100vw - 32px));
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  margin: -6px 0 14px;
+  margin: 0;
   border: 1px solid var(--line);
   border-radius: 11px;
   padding: 11px 13px;
@@ -673,6 +678,10 @@ button { cursor: pointer; }
 
 .action-feedback button {
   flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
   border: 0;
   padding: 0;
   background: transparent;
@@ -1382,9 +1391,9 @@ button { cursor: pointer; }
   font-weight: 800;
 }
 
-.status.moving,
-.status.idle { color: #15704a; background: #eaf7f1; }
-.status.parked { color: #777986; background: #f0f0f2; }
+.status.moving { color: #9f111b; background: #fbeaec; }
+.status.idle { color: #9a6a11; background: #fff5dd; }
+.status.parked { color: #15704a; background: #eaf7f1; }
 .status.offline,
 .status.stale,
 .status.unknown { color: #8b1d26; background: #fbeaec; }
@@ -1423,13 +1432,13 @@ button { cursor: pointer; }
 }
 
 .vehicle-marker-inner.moving {
-  background: #168454;
-  box-shadow: 0 8px 20px rgba(22,132,84,.28);
+  background: #c51d29;
+  box-shadow: 0 8px 20px rgba(197,29,41,.28);
 }
 
 .vehicle-marker-inner.static {
-  background: #777986;
-  box-shadow: 0 8px 20px rgba(119,121,134,.22);
+  background: #168454;
+  box-shadow: 0 8px 20px rgba(22,132,84,.28);
 }
 
 .vehicle-marker-inner.offline {
@@ -1629,21 +1638,19 @@ button { cursor: pointer; }
 
 .device-card.selected { border-color: #efbfc3; background: #fff7f7; }
 
-.device-card.moving,
-.device-card.idle {
+.device-card.moving { border-color: #efbfc3; background: #fff7f7; }
+.device-card.moving .device-icon { color: #c51d29; background: #fdebec; }
+.device-card.idle { border-color: #f0dfb8; background: #fffbf2; }
+.device-card.idle .device-icon { color: #9a6a11; background: #fff5dd; }
+
+.device-card.parked {
   border-color: #bfe3d1;
   background: #f3fbf7;
 }
 
-.device-card.moving .device-icon,
-.device-card.idle .device-icon {
+.device-card.parked .device-icon {
   color: #168454;
   background: #e1f3ea;
-}
-
-.device-card.parked {
-  border-color: #dedfe5;
-  background: #fafafa;
 }
 
 .device-card.offline,
@@ -1721,8 +1728,9 @@ button { cursor: pointer; }
   background: #888c96;
 }
 
-.device-state-label.moving i,
-.device-state-label.idle i { background: #168454; }
+.device-state-label.moving i { background: #c51d29; }
+.device-state-label.parked i { background: #168454; }
+.device-state-label.idle i { background: #d29a22; }
 .device-state-label.offline i,
 .device-state-label.stale i,
 .device-state-label.unknown i { background: #bc7b10; }
@@ -1848,8 +1856,9 @@ button { cursor: pointer; }
   font-weight: 800;
 }
 
-.vehicle-quick-state.moving,
-.vehicle-quick-state.idle { background: #eaf7f1; color: #15704a; }
+.vehicle-quick-state.moving { background: #fbeaec; color: #9f111b; }
+.vehicle-quick-state.parked { background: #eaf7f1; color: #15704a; }
+.vehicle-quick-state.idle { background: #fff5dd; color: #9a6a11; }
 .vehicle-quick-state.offline,
 .vehicle-quick-state.stale,
 .vehicle-quick-state.unknown { background: #fff4e5; color: #75500f; }
@@ -2492,6 +2501,16 @@ button { cursor: pointer; }
   margin-bottom: 2px;
 }
 
+.user-status-tabs {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.user-status-tabs button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .vehicles-layout {
   display: grid;
   gap: 14px;
@@ -2609,7 +2628,7 @@ button { cursor: pointer; }
 }
 
 .user-card {
-  grid-template-columns: 44px minmax(180px, 1fr) auto auto auto;
+  grid-template-columns: 44px minmax(180px, 1fr) auto auto auto minmax(190px, auto);
   gap: 12px;
 }
 
@@ -2633,15 +2652,117 @@ button { cursor: pointer; }
 }
 
 .user-state {
+  display: grid;
+  justify-items: center;
   border-radius: 999px;
   padding: 7px 9px;
   background: #eaf7f1;
   color: #15704a;
 }
 
+.user-state small {
+  font-size: 10px;
+  font-weight: 600;
+}
+
 .user-state.disabled {
   background: #f0f0f2;
   color: #777986;
+}
+
+.user-state.deleted {
+  background: #fbeaec;
+  color: #9f111b;
+}
+
+.user-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.user-actions button {
+  min-height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0 9px;
+  background: white;
+  color: var(--navy);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.user-actions button:disabled {
+  cursor: wait;
+  opacity: .65;
+}
+
+.user-actions .account-action-button.danger {
+  border-color: #efc7cb;
+  background: #fff7f7;
+  color: #9f111b;
+}
+
+.user-deletion-history {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--line);
+  padding-top: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.user-deletion-history summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--navy);
+  font-weight: 700;
+}
+
+.user-deletion-history p {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.account-lifecycle-field {
+  display: grid;
+  gap: 6px;
+  color: var(--navy);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.account-lifecycle-field input,
+.account-lifecycle-field textarea {
+  width: 100%;
+  min-height: 42px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: white;
+  color: var(--ink);
+  font: inherit;
+}
+
+.account-lifecycle-field textarea {
+  resize: vertical;
+}
+
+.account-lifecycle-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--navy);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.account-lifecycle-checkbox input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--red);
 }
 
 .fleet-actions {
@@ -3130,8 +3251,18 @@ button { cursor: pointer; }
 }
 
 .vehicle-profile-status.moving {
+  background: #fbeaec;
+  color: #9f111b;
+}
+
+.vehicle-profile-status.parked {
   background: #eaf7f1;
   color: #15704a;
+}
+
+.vehicle-profile-status.idle {
+  background: #fff5dd;
+  color: #9a6a11;
 }
 
 .vehicle-profile-status.stale,
@@ -4083,6 +4214,9 @@ button { cursor: pointer; }
   .user-password-notice { grid-column: 1; }
   .user-card { grid-template-columns: 44px minmax(0, 1fr) auto; }
   .user-device-count { display: none; }
+  .user-actions,
+  .user-deletion-history { grid-column: 1 / -1; }
+  .user-actions { justify-content: flex-start; }
   .alert-card { grid-template-columns: 1fr auto; }
   .alert-actions { grid-column: 1 / -1; }
   .geofence-layout { grid-template-columns: 1fr; }

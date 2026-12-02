@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  auditQuerySchema,
   positionQuerySchema,
   reportRangeQuerySchema,
   summaryQuerySchema,
@@ -65,4 +66,39 @@ test("parses the summary daily query as an explicit boolean", () => {
 
   assert.equal(parsedFalse.success && parsedFalse.data.daily, false);
   assert.equal(parsedTrue.success && parsedTrue.data.daily, true);
+});
+
+test("validates audit date filters and bounded server pagination", () => {
+  const parsed = auditQuerySchema.safeParse({
+    from: "2026-11-24T00:00:00+02:00",
+    to: "2026-11-25T00:00:00+02:00",
+    page: "2",
+    pageSize: "25",
+    entity: "vehicle",
+  });
+
+  assert.equal(parsed.success, true);
+  if (parsed.success) {
+    assert.equal(parsed.data.page, 2);
+    assert.equal(parsed.data.pageSize, 25);
+    assert.equal(parsed.data.entity, "vehicle");
+  }
+  assert.equal(auditQuerySchema.safeParse({ page: "0" }).success, false);
+  assert.equal(auditQuerySchema.safeParse({ pageSize: "101" }).success, false);
+  assert.equal(auditQuerySchema.safeParse({
+    entity: "vehicle",
+    entityId: "27",
+  }).success, true);
+  assert.equal(auditQuerySchema.safeParse({
+    entity: "user",
+    entityId: "27",
+  }).success, false);
+  assert.equal(auditQuerySchema.safeParse({
+    entity: "vehicle",
+    entityId: "0",
+  }).success, false);
+  assert.equal(auditQuerySchema.safeParse({
+    from: "2026-11-25T00:00:00Z",
+    to: "2026-11-24T00:00:00Z",
+  }).success, false);
 });
