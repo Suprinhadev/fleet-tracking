@@ -78,7 +78,7 @@ Copiar `web/.env.example` para `web/.env.local`. Configurar apenas URL/anon key 
 
 ### Base de dados
 
-Numa base nova, aplicar `supabase/migrations/001_*.sql` a `016_*.sql` pela ordem numérica. Numa base existente, não reaplicar migrations: confirmar primeiro o schema e o ledger. No projecto actual, os efeitos de segurança de 014 estão presentes no catálogo, mas o ledger não mostra 014; as colunas de 015/016 existem, mas o ledger também não mostra essas versões. Reconciliar o histórico antes de qualquer migration ou deployment.
+Numa base nova, aplicar `supabase/migrations/001_*.sql` a `016_*.sql` pela ordem numérica. Numa base existente, não reaplicar migrations: confirmar primeiro o schema e o ledger. No projecto actual, o ledger contém apenas 001–007; há efeitos de 014 no catálogo e colunas de 015/016 no schema. Reconciliar o histórico antes de qualquer migration ou deployment; não inserir versões manualmente.
 
 Antes de activar o novo isolamento organizacional, mapear os dados legados: uma consulta de leitura encontrou um Owner activo sem organização e duas atribuições `user_devices` sem organização. Não atribuir organizações automaticamente sem confirmar a relação correcta.
 

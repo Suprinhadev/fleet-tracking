@@ -193,6 +193,19 @@ test("login error keeps the form available", async ({ page }) => {
   await expect(page.getByLabel("Email")).toBeEnabled();
 });
 
+test("user creation is blocked when no active organization is available", async ({ page }) => {
+  await mockBackend(page);
+  await signIn(page);
+  await visitSection(page, "Utilizadores");
+  await page.getByRole("button", { name: "Novo utilizador", exact: true }).first().click();
+
+  await expect(page.getByText(
+    "Não há organizações activas disponíveis. Crie ou restaure uma antes de criar utilizadores.",
+    { exact: true },
+  )).toBeVisible();
+  await expect(page.getByRole("button", { name: "Criar utilizador" })).toBeDisabled();
+});
+
 test("desktop can navigate every non-destructive dashboard section", async ({ page }) => {
   await mockBackend(page);
   await page.setViewportSize({ width: 1280, height: 900 });

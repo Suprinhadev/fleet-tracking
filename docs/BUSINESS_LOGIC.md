@@ -12,7 +12,7 @@
 - A eliminação de utilizadores é lógica, exclusiva de Developer e exige motivo. Mantém o utilizador Auth, email, perfil e relações; a conta eliminada não pode iniciar sessão até ser restaurada por Developer. O próprio utilizador e contas `developer` não podem ser eliminados.
 - `deleted_at` prevalece sobre bloqueio e expiração. Restaurar limpa os campos de eliminação/bloqueio, invalida sessões e mantém os dados relacionados.
 - Alterar atribuições também envia uma invalidação SSE com `accessChanged`, e o frontend recarrega.
-- As colunas da migration `015_account_lifecycle.sql` foram confirmadas no schema remoto, mas a consulta ao ledger não mostrou a versão 015. A aplicação de `014` não foi confirmada independentemente. Não reaplicar migrations nem alterar o ledger manualmente.
+- O ledger remoto consultado contém apenas 001–007. Os efeitos de segurança de 014 e as colunas de 015/016 existem no schema, mas as versões não estão registadas. Não reaplicar migrations nem alterar o ledger manualmente.
 - Permissões efectivas são limitadas pelo role, ajustes individuais e planos activos de todos os antepassados. Sem plano activo, módulos são bloqueados; Developer ignora os limites do plano.
 - O plano da organização-mãe limita módulos e quotas de toda a árvore. Suspender uma organização suspende o acesso das filhas.
 - Owner cria organizações-filhas com o plano da organização-mãe; só Developer escolhe ou altera planos.

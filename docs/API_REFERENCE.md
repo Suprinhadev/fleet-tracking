@@ -382,6 +382,7 @@ Developer ou owner.
   "password": "REPLACE_WITH_SECRET",
   "displayName": "Utilizador",
   "role": "manager",
+  "organizationId": "uuid",
   "deviceIds": [10, 11],
   "preset": "operacional",
   "permissions": [],
@@ -390,7 +391,7 @@ Developer ou owner.
 }
 ```
 
-Senha mínima 12 caracteres. Roles permitidas na criação: `owner`, `manager`, `dispatcher`, `viewer`; não permite criar `developer`. Owner pode escolher a própria organização ou uma descendente; os veículos atribuídos têm de pertencer à organização escolhida. O preset é opcional (`consulta`, `operacional`, `completo`); as listas de permissões e o limite de playback também podem ser definidos no pedido.
+Senha mínima 12 caracteres. Roles permitidas na criação: `owner`, `manager`, `dispatcher`, `viewer`; não permite criar `developer`. A API sempre associa o utilizador a uma organização: Developer deve enviar `organizationId`; Owner pode omiti-lo para usar a organização principal da sessão ou indicar uma descendente autorizada. Sem organização válida a API responde `400` antes de criar a conta. Os veículos atribuídos têm de pertencer à organização escolhida. O preset é opcional (`consulta`, `operacional`, `completo`); as listas de permissões e o limite de playback também podem ser definidos no pedido.
 
 ### `PUT /api/access/users/:userId`
 

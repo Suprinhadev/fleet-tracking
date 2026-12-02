@@ -44,7 +44,7 @@ Após o deployment, `/api/plans`, `/api/organizations` e `/api/audit` deixaram d
 
 ### Histórico de migrations divergente
 
-Consultas somente de leitura confirmaram no schema remoto os campos de ciclo de vida da migration 015 e de arquivo da 016; uma consulta ao ledger não encontrou as versões 014–016. Para 014, os efeitos de segurança estão presentes: RLS activo em 16 tabelas, sem policies/grants para os papéis de browser e sem privilégios de sequência. Não reaplicar migrations nem alterar o ledger para reconciliá-lo. O código local que usa os campos da 015/016 não foi publicado.
+Consultas somente de leitura confirmaram no schema remoto os campos de ciclo de vida da migration 015 e de arquivo da 016; o ledger consultado contém apenas 001–007. Para 014, os efeitos de segurança estão presentes: RLS activo em 16 tabelas, sem policies/grants para os papéis de browser e sem privilégios de sequência. Não reaplicar migrations nem alterar o ledger para reconciliá-lo. O código que usa os campos da 015/016 está commitado localmente, mas não foi publicado.
 
 O arquivo reversível de organizações depende dos campos da 016, cuja presença foi confirmada, mas o registo de migration não. Antes de publicar a API, reconciliar o histórico por procedimento seguro e autorizado; não executar novamente a migration.
 

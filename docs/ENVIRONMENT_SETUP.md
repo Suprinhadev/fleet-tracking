@@ -57,7 +57,7 @@ docker compose logs --tail=100 traccar database
 
 ## Supabase
 
-Numa base nova, aplicar migrations 001-016 pela ordem numérica. Numa base existente, nunca reaplicar às cegas: comparar o schema e o ledger primeiro. Neste projecto, os efeitos de segurança de 014 foram confirmados no catálogo, mas a versão não aparece no ledger; as colunas de 015/016 existem, mas as versões também não aparecem no ledger. Reconciliar antes de executar qualquer migration ou deployment.
+Numa base nova, aplicar migrations 001-016 pela ordem numérica. Numa base existente, nunca reaplicar às cegas: comparar o schema e o ledger primeiro. Neste projecto, o ledger contém apenas 001–007; os efeitos de 014 foram confirmados no catálogo e as colunas de 015/016 existem. Reconciliar antes de executar qualquer migration ou deployment; não inserir versões manualmente.
 
 A migration 008 deixa os campos de organização nulos até ao mapeamento dos dados legados. Foi encontrado um Owner activo sem organização e duas atribuições sem organização. Confirmar e associar perfis e atribuições aos dispositivos/organizações correctos antes de activar o novo isolamento; não fazer backfill automático sem política aprovada.
 

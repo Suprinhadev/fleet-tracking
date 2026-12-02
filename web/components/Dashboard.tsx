@@ -2336,14 +2336,38 @@ export default function Dashboard() {
     const deviceIds = Array.from(new Set(
       form.getAll("deviceIds").map((value) => Number(String(value))),
     ));
+    const activeOrganizations = organizations.filter((organization) =>
+      !organization.archived_at
+    );
+    const requiresExplicitOrganization = accessRoleCode === "developer" ||
+      (accessRoleCode === "owner" && organizations.length > 1);
+    const selectedOrganizationId = String(form.get("organizationId") || "").trim();
+    const organizationId = selectedOrganizationId ||
+      (!requiresExplicitOrganization && accessRoleCode === "owner" &&
+          activeOrganizations.length === 1
+        ? activeOrganizations[0].id
+        : "");
+    if (
+      !organizationId ||
+      !activeOrganizations.some((organization) => organization.id === organizationId)
+    ) {
+      setUserCreateError(
+        activeOrganizations.length === 0
+          ? accessRoleCode === "owner"
+            ? "A sua conta não está associada a uma organização activa. Contacte o Programador."
+            : "Não há organizações activas disponíveis. Crie ou restaure uma antes de criar utilizadores."
+          : "Escolha uma organização activa para o novo utilizador.",
+      );
+      setUserCreateSaving(false);
+      return;
+    }
+
     const payload = {
       email: String(form.get("email") || "").trim().toLowerCase(),
       password,
       displayName: String(form.get("displayName") || "").trim(),
       role: String(form.get("role") || "viewer"),
-      organizationId: accessRoleCode === "developer" || accessRoleCode === "owner"
-        ? String(form.get("organizationId") || "") || undefined
-        : undefined,
+      organizationId,
       deviceIds,
       preset: String(form.get("preset") || "") || null,
       permissions: form.getAll("permissions").map(String),
@@ -7954,6 +7978,20 @@ export default function Dashboard() {
                   </select>
                 </label>
               )}
+              {accessRoleCode === "developer" &&
+                !organizations.some((organization) => !organization.archived_at) && (
+                  <p className="form-error" role="alert">
+                    Não há organizações activas disponíveis. Crie ou restaure uma antes de criar utilizadores.
+                  </p>
+                )}
+              {accessRoleCode === "owner" &&
+                !organizations.some((organization) =>
+                  organization.id === accessOrganizationId && !organization.archived_at
+                ) && (
+                  <p className="form-error" role="alert">
+                    A sua conta não está associada a uma organização activa. Contacte o Programador.
+                  </p>
+                )}
               <label>
                 Senha inicial
                 <input
@@ -8093,7 +8131,20 @@ export default function Dashboard() {
                 >
                   Cancelar
                 </button>
-                <button type="submit" className="primary-button" disabled={userCreateSaving}>
+                <button
+                  type="submit"
+                  className="primary-button"
+                  disabled={
+                    userCreateSaving ||
+                    (accessRoleCode === "developer" &&
+                      !organizations.some((organization) => !organization.archived_at)) ||
+                    (accessRoleCode === "owner" &&
+                      !organizations.some((organization) =>
+                        organization.id === accessOrganizationId &&
+                        !organization.archived_at
+                      ))
+                  }
+                >
                   {userCreateSaving ? "Criando…" : "Criar utilizador"}
                 </button>
               </div>

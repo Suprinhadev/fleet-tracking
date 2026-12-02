@@ -26,10 +26,10 @@ Aplicar por ordem:
 15. `015_account_lifecycle.sql`
 16. `016_organization_archiving.sql`
 
-A aplicação das migrations 008–013 foi reportada pelo utilizador. Consultas de leitura no Supabase confirmaram os efeitos de segurança de 014 (RLS nas 16 tabelas, sem policies/grants para `PUBLIC`, `anon` ou `authenticated`, e sem privilégios de sequência para esses papéis) e a presença dos campos de 015/016. O ledger consultado não devolveu registos 014–016. Não reaplicar migrations nem editar o ledger para tentar reconciliá-lo.
+A aplicação das migrations 008–013 foi reportada pelo utilizador. O ledger consultado contém apenas 001–007. Consultas de leitura confirmaram os efeitos de segurança de 014 (RLS nas 16 tabelas, sem policies/grants para `PUBLIC`, `anon` ou `authenticated`, e sem privilégios de sequência para esses papéis) e a presença dos campos de 015/016. Não reaplicar migrations nem editar o ledger para tentar reconciliá-lo.
 O fluxo de eliminação lógica depende de `deleted_at` e `deleted_by`. A aplicação da migration 013 foi reportada, mas não foi verificada independentemente.
 
-### Proposta de segurança pendente
+### Estado de reconciliação pendente
 
 `014_restrict_browser_table_access.sql` remove privilégios e policies das tabelas listadas para `PUBLIC`, `anon` e `authenticated`, mantendo o acesso server-side via `service_role`. O catálogo remoto confirma esses efeitos e RLS activo nas 16 tabelas, mas o ledger não contém versão 014; não reaplicar. A migration 015 e a 016 têm campos presentes, mas também não aparecem no ledger; não reaplicar nem inserir registos manualmente no ledger.
 
