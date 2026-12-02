@@ -1,158 +1,143 @@
-# Tracker System
+# Fleet Tracking
 
-## Node.js and TypeScript integration
+Plataforma web de gestão e monitorização de uma frota através do Traccar. O sistema combina autenticação e controlo de acesso da Supabase, dados operacionais do Traccar e uma interface Next.js.
 
-The application backend runs on the VPS and exposes a Node.js API:
+## Problema e objetivo
 
-- `GET /health`: health check.
-- `GET /api/devices`: reads devices from Traccar.
-- `GET /api/positions`: reads live/current and historical positions from Traccar.
-- `GET /api/reports/route`: reads route history from Traccar.
-- `GET /api/events`: reads Traccar events.
-- `GET /api/reports/trips`: reads Traccar trip records.
-- `GET /api/reports/stops`: reads Traccar stop records.
-- `GET /api/reports/summary`: reads Traccar summary records.
-- `GET /api/live`: server-sent live updates from Traccar.
-- `POST /api/alerts/:eventId/ack`: acknowledges or resolves an application alert.
+O projecto pretende permitir que operadores acompanhem veículos em tempo real, consultem histórico e viagens, recebam alertas, definam geocercas e, para funções administrativas, gerem veículos e utilizadores. O estado de produção não foi validado: a configuração do servidor, protocolo do rastreador e credenciais são pendentes.
 
-The backend opens a session-authenticated WebSocket to `/api/socket`. It stores
-only alert metadata in Supabase; no coordinates or position history are copied.
-The frontend authenticates to Supabase and calls the backend with the Supabase
-access token as a bearer token.
+## Funcionalidades principais
 
-Apply `supabase/migrations/001_tracker_positions.sql` in the Supabase SQL editor.
-Copy `.env.example` to `.env.local` and fill the real server-only values.
-Never expose `TRACCAR_PASSWORD` or `SUPABASE_SERVICE_ROLE_KEY` in frontend code.
+- Login por email/senha através da Supabase.
+- Lista de veículos e posições, com filtros por estado.
+- Mapa OpenStreetMap em tempo real.
+- Viagens, paragens e relatório de rota.
+- Alertas reconhecidos/resolvidos.
+- Notificações internas e entrega por webhooks de email/WhatsApp.
+- Criação, edição e remoção administrativa de veículos.
+- Criação e edição de utilizadores e atribuição de veículos.
+- Geocercas circulares e poligonais.
+- Auditoria administrativa.
+- Bloqueio seguro de motor com confirmação e validação da posição.
 
-## Responsive fleet frontend
+## Tecnologias
 
-The Next.js frontend is under `web/`. It provides:
+| Componente | Tecnologia |
+| --- | --- |
+| Backend | Node.js 20+, Express 5, TypeScript 5, Zod |
+| Frontend | Next.js 16, React 19, TypeScript |
+| Base de dados operacional | PostgreSQL 17 executado via Docker/Traccar |
+| Dados de aplicação | Supabase/Postgres, Auth e RLS |
+| Rastreamento | Traccar 6.17 via REST e WebSocket |
+| Mapa | Leaflet/React-Leaflet e OpenStreetMap |
+| Segurança HTTP | Helmet, CORS, bearer tokens |
+| Testes | Node test runner através de `tsx` |
+| Containers | Docker e Docker Compose |
 
-- Supabase email/password login.
-- Live positions with a ten-second refresh.
-- A responsive OpenStreetMap view.
-- Fleet list and vehicle status cards.
-- Desktop and mobile navigation.
+## Pré-requisitos
 
-Copy `web/.env.example` to `web/.env.local` before running it. Use only the
-Supabase public URL and anon key in the frontend; never add the service-role key.
+- Node.js >=20 e npm.
+- Docker Engine e Docker Compose, para Traccar/PostgreSQL.
+- Projecto Supabase com Auth e SQL migrations aplicadas.
+- Instância Traccar acessível por API.
 
-Starter setup for testing an A16 BLE vehicle tracker with Traccar and PostgreSQL.
-This project does not contain a server address, real credentials, or an exposed
-device port. Nothing is deployed by this repository.
+## Instalação
 
-## Architecture
+```powers
+Set-Location "C:\Users\Michel\Desktop\dev things\tracker-system"
+npm install
+Set-Location web
+npm install
+Set-Location ..
+```
 
-Tracker + SIM -> mobile network -> public server address and confirmed protocol
-port -> Traccar -> private PostgreSQL database
+## Configuração
 
-The Traccar web interface is bound to `127.0.0.1:8082` on the host. It is not
-publicly exposed; on a remote server, access it through an SSH tunnel until a
-domain and HTTPS reverse proxy are configured. PostgreSQL has no published host
-port.
+### Backend
 
-## Protocol and port to confirm
+Copiar `.env.example` para `.env.local` e preencher valores no ambiente local. Nunca adicionar o service-role key ao frontend.
 
-The A16 BLE product image lists GT06, JT808, and TQ. Traccar documents support
-for GT06 and JT808, but the exact protocol/firmware and transport must be
-confirmed for the unit in hand. Do not assume that TQ is supported.
+Variáveis obrigatórias:
 
-| Protocol (candidate) | Traccar port (candidate) | Transport |
-| --- | ---: | --- |
-| GT06 | 5023 | TCP candidate; confirm with the manual/vendor |
-| JT808 | 5027 | TCP candidate; confirm with the manual/vendor |
-| TQ | Pending | Confirm exact protocol name and Traccar support |
+- `TRACCAR_API_URL`
+- `TRACCAR_EMAIL`
+- `TRACCAR_PASSWORD`
+- `SUPABASE_URL`
+- `SUPABASE_SERVICE_ROLE_KEY`
 
-These are not enabled or published in `compose.yaml`. Once the protocol is
-confirmed, publish only its port and transport in Compose and allow that same
-port through the server firewall. Do not open both TCP and UDP unless the
-device documentation specifically requires both.
+Variáveis opcionais:
 
-When a server exists, the tracker should be configured with:
+- `PORT`
+- `CORS_ORIGINS`
+- `NOTIFICATION_EMAIL_WEBHOOK_URL`
+- `NOTIFICATION_WHATSAPP_WEBHOOK_URL`
 
-- Server host: `[PENDING: public IP address or DNS name of our server]`
-- Server port: `[PENDING: port for the confirmed Traccar protocol]`
-- Transport: `[PENDING: TCP or UDP, as confirmed by the tracker manual]`
+### Frontend
 
-The host/IP must belong to a server we control. Do not use the example IP from
-the earlier message unless ownership and access are verified.
+Copiar `web/.env.example` para `web/.env.local`. Configurar apenas URL/anon key da Supabase e URL pública da API.
 
-## Information to collect
+### Base de dados
 
-### From the A16 BLE vendor/manual
+Numa base nova, aplicar `supabase/migrations/001_*.sql` a `016_*.sql` pela ordem numérica. Numa base existente, não reaplicar migrations: confirmar primeiro o schema e o ledger. No projecto actual, os efeitos de segurança de 014 estão presentes no catálogo, mas o ledger não mostra 014; as colunas de 015/016 existem, mas o ledger também não mostra essas versões. Reconciliar o histórico antes de qualquer migration ou deployment.
 
-- Exact model, hardware revision, firmware version, and protocol enabled by
-  default: `[PENDING]`
-- Exact server configuration SMS/command syntax, including separators and
-  required password: `[PENDING]`
-- Protocol version and transport (TCP/UDP): `[PENDING]`
-- Heartbeat and location reporting interval defaults: `[PENDING]`
-- Whether device registration uses IMEI, serial number, or another identifier:
-  `[PENDING]`
-- APN required for the selected SIM/operator; username/password only if
-  required: `[PENDING]`
-- Exact LTE modem/band variant shipped: `[PENDING: verify on the unit label]`
-- Confirm whether BLE relay features are optional and leave fuel-cutoff/
-  immobilizer commands disabled during initial testing.
+Antes de activar o novo isolamento organizacional, mapear os dados legados: uma consulta de leitura encontrou um Owner activo sem organização e duas atribuições `user_devices` sem organização. Não atribuir organizações automaticamente sem confirmar a relação correcta.
 
-### From the server/provider
+### Traccar
 
-- Provider and server OS/version (prefer a supported Linux server): `[PENDING]`
-- Public static IPv4 or DNS name: `[PENDING]`
-- Administrative access and firewall control: `[PENDING]`
-- Domain name for the web interface (optional for initial device testing):
-  `[PENDING]`
-- Backup destination and retention: `[PENDING]`
+```powers
+docker compose up -d
+docker compose ps
+docker compose logs --tail=100 traccar database
+```
 
-### From the SIM/operator
+O Compose expõe Traccar apenas em `127.0.0.1:8082`. A porta 5023 também é publicada apenas localmente neste ficheiro e deve ser confirmada como válida para o dispositivo real.
 
-- Operator and confirmation that data service is active: `[PENDING]`
-- APN and any required credentials: `[PENDING]`
-- SIM PIN disabled and sufficient data balance/plan: `[PENDING]`
-- Confirm coverage and the shipped modem's LTE bands for the intended network:
-  `[PENDING]`
+## Execução
 
-Do not put real passwords, SIM PINs, full IMEIs, phone numbers, or live vehicle
-locations in this report or in source control. Share redacted details only.
+```powers
+# Backend, na raiz
+npm run dev
 
-## Local preparation
+# Frontend
+Set-Location web
+npm run dev
+```
 
-Requirements: Docker Engine/Desktop with the Docker Compose plugin.
+Padrão: API em `http://localhost:3000` e Next.js em `http://localhost:3001` ou porta indicada pelo Next.
 
-1. Copy `.env.example` to `.env` and set a unique, long random password.
-2. Keep `.env` private; it is excluded from Git.
-3. Validate the Compose file with `docker compose config`.
-4. Start with `docker compose up -d`.
-5. Check service status with `docker compose ps` and logs with
-   `docker compose logs --tail=100 traccar database`.
-6. To reach the web interface remotely, create an SSH tunnel to
-   `127.0.0.1:8082`; do not publish the interface directly to the Internet.
+## Testes e builds
 
-No tracker can connect from outside until a server with a public address is
-available, the confirmed device port is published in Compose, and the same
-port/protocol is allowed by the server firewall.
+```powers
+npm test
+npm run build
+Set-Location web
+npm run build
+```
 
-## First live test
+No estado actual existem testes unitários para permissões, segurança de bloqueio, viagens, queries, geofences, alertas e notificações. Não existem testes integrados confirmados com Traccar/Supabase reais.
 
-After confirming protocol and setting up the server:
+O workflow do GitHub Actions em `.github/workflows/ci.yml` executa testes e builds da API/frontend em Node.js 20 e 22, e constrói a imagem Docker da API. Não precisa de credenciais Supabase ou Traccar.
 
-1. Add the tracker in Traccar using its device identifier (usually the IMEI;
-   verify this for the device).
-2. Change the initial Traccar account password before granting anyone access.
-3. Configure the tracker with the server host, confirmed port, transport, and
-   operator APN using the vendor's exact syntax.
-4. Verify that Traccar receives positions and timestamps before testing any
-   optional attributes such as ignition or speed.
-5. Keep relay, immobilizer, and fuel-cutoff commands disabled during the first
-   test. Use a stationary, authorized test vehicle and verify data handling
-   before expanding access.
-6. Plan authenticated HTTPS access, updates, backups, and monitoring before
-   production use.
+## Preparação para deployment
 
-## References
+Para produção, o alvo seleccionado é frontend na Vercel e API num VPS com Docker Compose/Caddy. O pacote preparado está em `deploy/`: usa `app.<domínio>` e `api.<domínio>` como subdomínios separados, mantém a API sem porta pública e termina TLS no Caddy. A imagem verifica `/health` para reportar o estado do processo, não a conectividade com Traccar ou Supabase.
 
-- [Traccar 6.17 release notes](https://www.traccar.org/blog/traccar-6-17/)
-- [Traccar Docker deployment](https://www.traccar.org/docker/)
-- [Traccar protocol list](https://www.traccar.org/protocols/)
-- [Traccar PostgreSQL configuration](https://www.traccar.org/postgresql/)
-- [Traccar secure connection guide](https://www.traccar.org/secure-connection/)
+O pacote inclui templates de ambiente, backup diário/restauro de teste para PostgreSQL do Traccar self-hosted e checklist. A base Supabase continua gerida pela Supabase e requer backup/restauro de teste configurado no plano/projecto. Nenhum domínio, segredo ou deployment real foi configurado ou publicado.
+
+## Documentação técnica
+
+- [AGENTS.md](AGENTS.md) — instruções permanentes para agentes de programação.
+- [Visão geral](docs/PROJECT_OVERVIEW.md)
+- [Arquitectura](docs/ARCHITECTURE.md)
+- [Base de dados](docs/DATABASE.md)
+- [Backend](docs/BACKEND.md)
+- [Frontend](docs/FRONTEND.md)
+- [Referência da API](docs/API_REFERENCE.md)
+- [Autenticação](docs/AUTHENTICATION.md)
+- [Regras de negócio](docs/BUSINESS_LOGIC.md)
+- [Inventário de funcionalidades](docs/FEATURES.md)
+- [Ambiente](docs/ENVIRONMENT_SETUP.md)
+- [Problemas conhecidos](docs/KNOWN_ISSUES.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Estrutura de ficheiros](docs/FILE_STRUCTURE.md)
+- [Checklist de deployment](deploy/DEPLOYMENT_CHECKLIST.md)

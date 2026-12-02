@@ -109,6 +109,8 @@ As mini-abas separam utilizadores e organizações. A lista de utilizadores, atr
 
 Programador escolhe um plano ao criar uma organização e pode alterá-lo depois. Dono cria organizações-filhas sem escolher o plano; a filha herda automaticamente o plano da mãe.
 
+Developer e Owner autorizado podem arquivar/restaurar organizações com confirmação. O arquivo mantém dados e filhas, mas suspende o acesso da árvore até restauro; organizações arquivadas deixam de estar disponíveis nos seletores de criação. Owner não pode arquivar a própria organização principal. As colunas da migration 016 existem no Supabase, mas o ledger consultado não mostrou a versão; não reaplicar a migration.
+
 ### Geocercas
 
 Permite desenhar círculos/polígonos no mapa e atribuir vários veículos através de uma lista expansível com caixas de selecção e aplicação explícita. Círculos usam WKT `CIRCLE (lat,long,raio)`. Polígonos usam `POLYGON ((lat lon,...))`.
