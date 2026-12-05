@@ -28,12 +28,6 @@ import {
   reportRangeQuerySchema,
   summaryQuerySchema,
 } from "./report-queries.js";
-import {
-  speedLimitKmhUpdateSchema,
-  toVehicleSpeedLimitApiResponse,
-  toVehicleSpeedLimitMetadata,
-  withTraccarSpeedLimit,
-} from "./speed-limits.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -362,7 +356,6 @@ app.get("/api/devices", requireUser, async (_req, res) => {
           ownerName: metadata?.owner_name || null,
           color: metadata?.color || null,
           photoUrl: metadata?.photo_url || null,
-          ...toVehicleSpeedLimitApiResponse(metadata),
         };
       }),
     );
@@ -448,7 +441,6 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
       ownerName: z.string().trim().max(100).optional(),
       color: z.string().trim().max(30).optional(),
       photoUrl: z.string().trim().url().optional().or(z.literal("")).optional(),
-      ...speedLimitKmhUpdateSchema.shape,
     })
     .safeParse(req.body);
   if (!deviceId.success || !body.success) {
@@ -457,26 +449,15 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
 
   try {
     const id = deviceId.data;
-    const traccarDevice = await traccar.get<{
-      id: number;
-      name: string;
-      uniqueId: string;
-      category?: string;
-      attributes?: Record<string, unknown> | null;
-      [key: string]: unknown;
-    }>(`/api/devices/${id}`);
-    let traccarUpdate = {
+    const traccarDevice = await traccar.get<{ id: number; name: string; uniqueId: string; category?: string }>(
+      `/api/devices/${id}`,
+    );
+    const traccarUpdate = {
       ...traccarDevice,
       name: body.data.name ?? traccarDevice.name,
       uniqueId: body.data.imei ?? traccarDevice.uniqueId,
       category: body.data.vehicleType ?? traccarDevice.category,
     };
-    if (body.data.speedLimitKmh !== undefined) {
-      traccarUpdate = withTraccarSpeedLimit(
-        traccarUpdate,
-        body.data.speedLimitKmh,
-      );
-    }
     await traccar.put(`/api/devices/${id}`, traccarUpdate);
 
     const metadataUpdate: Record<string, unknown> = {};
@@ -490,12 +471,6 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
     if (body.data.ownerName !== undefined) metadataUpdate.owner_name = body.data.ownerName || null;
     if (body.data.color !== undefined) metadataUpdate.color = body.data.color || null;
     if (body.data.photoUrl !== undefined) metadataUpdate.photo_url = body.data.photoUrl || null;
-    if (body.data.speedLimitKmh !== undefined) {
-      Object.assign(
-        metadataUpdate,
-        toVehicleSpeedLimitMetadata(body.data.speedLimitKmh),
-      );
-    }
     metadataUpdate.updated_at = new Date().toISOString();
 
     const { error } = await supabaseAdmin
