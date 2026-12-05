@@ -76,6 +76,7 @@ import {
   normalizePlaybackPoints,
   type PlaybackPoint,
 } from "../lib/playback";
+import { hasConfirmedSpeedLimit } from "../lib/speed-limit-response";
 import { knotsToKilometersPerHour } from "../lib/units";
 import VehicleQuickDetails, {
   type VehicleDisplayState,
@@ -108,6 +109,7 @@ type Device = {
   registrationStatus?: "active" | "inactive" | "suspended";
   deletedAt?: string | null;
   deletedBy?: string | null;
+  speedLimitKmh?: number | null;
 };
 
 type VehicleType = "car" | "truck" | "bus" | "motorcycle" | "van";
@@ -727,6 +729,16 @@ export default function Dashboard() {
   const [alertsLoading, setAlertsLoading] = useState(false);
   const [alertsLoadError, setAlertsLoadError] = useState("");
   const [alertsRefreshVersion, setAlertsRefreshVersion] = useState(0);
+  const [alertWorkspaceTab, setAlertWorkspaceTab] =
+    useState<"events" | "rules">("events");
+  const [speedRuleFormOpen, setSpeedRuleFormOpen] = useState(false);
+  const [speedRuleDeviceId, setSpeedRuleDeviceId] = useState("");
+  const [speedRuleValue, setSpeedRuleValue] = useState("");
+  const [speedRuleSaving, setSpeedRuleSaving] = useState(false);
+  const [speedRuleFeedback, setSpeedRuleFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
   const [fleetUsers, setFleetUsers] = useState<FleetUser[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersLoadError, setUsersLoadError] = useState("");
@@ -1098,6 +1110,13 @@ export default function Dashboard() {
   function hasAccess(permission: string) {
     return accessRoleCode === "developer" ||
       effectivePermissions.includes(permission);
+  }
+
+  function canManageVehicleSpeedRules() {
+    return (
+      (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+      hasAccess("vehicles.edit")
+    );
   }
 
   function canOpenSection(section: DashboardSection) {
@@ -2028,6 +2047,123 @@ export default function Dashboard() {
       showFeedback("success", status === "acknowledged" ? "Alerta reconhecido." : "Alerta resolvido.");
     } catch {
       showFeedback("error", "Falha de comunicação ao atualizar o alerta.");
+    }
+  }
+
+  function openSpeedRuleForm(device?: Device) {
+    if (!canManageVehicleSpeedRules()) return;
+    const target = device ?? devices.find((item) => !item.deletedAt);
+    setSpeedRuleDeviceId(target ? String(target.id) : "");
+    setSpeedRuleValue(
+      target?.speedLimitKmh == null ? "" : String(target.speedLimitKmh),
+    );
+    setSpeedRuleFeedback(null);
+    setSpeedRuleFormOpen(true);
+    setAlertWorkspaceTab("rules");
+  }
+
+  async function saveSpeedLimitRule(removeLimit = false) {
+    if (!canManageVehicleSpeedRules()) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: "Não tem permissão para alterar regras de velocidade.",
+      });
+      return;
+    }
+    if (!supabase) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: "A sessão de autenticação está indisponível.",
+      });
+      return;
+    }
+
+    const deviceId = Number(speedRuleDeviceId);
+    const device = devices.find(
+      (item) => item.id === deviceId && !item.deletedAt,
+    );
+    const parsedLimit = speedRuleValue.trim() === ""
+      ? null
+      : Number(speedRuleValue);
+    if (
+      !Number.isSafeInteger(deviceId) ||
+      deviceId <= 0 ||
+      !device ||
+      (!removeLimit &&
+        (parsedLimit === null ||
+          !Number.isInteger(parsedLimit) ||
+          parsedLimit < 1 ||
+          parsedLimit > 300))
+    ) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: "Escolha um veículo e indique um limite inteiro entre 1 e 300 km/h.",
+      });
+      return;
+    }
+
+    setSpeedRuleSaving(true);
+    setSpeedRuleFeedback(null);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        throw new Error("A sessão ou a configuração da API está indisponível.");
+      }
+
+      const response = await fetch(`${baseUrl}/api/devices/${deviceId}`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          speedLimitKmh: removeLimit ? null : parsedLimit,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(await apiFailureMessage(
+          response,
+          "Não foi possível guardar a regra de velocidade.",
+        ));
+      }
+
+      let savedRule: unknown;
+      try {
+        savedRule = await response.json();
+      } catch {
+        savedRule = null;
+      }
+      const updatedLimit = removeLimit ? null : parsedLimit;
+      if (!hasConfirmedSpeedLimit(savedRule, updatedLimit)) {
+        throw new Error(
+          "A API não confirmou o limite guardado. A regra não foi confirmada.",
+        );
+      }
+
+      setDevices((current) => current.map((item) =>
+        item.id === deviceId
+          ? { ...item, speedLimitKmh: updatedLimit }
+          : item,
+      ));
+      setSpeedRuleValue(updatedLimit === null ? "" : String(updatedLimit));
+      setSpeedRuleFormOpen(false);
+      setSpeedRuleFeedback({
+        kind: "success",
+        message: removeLimit
+          ? "Limite removido."
+          : "Regra de excesso de velocidade guardada.",
+      });
+    } catch (error) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: error instanceof Error
+          ? error.message
+          : "Não foi possível guardar a regra.",
+      });
+    } finally {
+      setSpeedRuleSaving(false);
     }
   }
 
@@ -5777,7 +5913,171 @@ export default function Dashboard() {
               )}
             </div>
           ) : activeSection === "alerts" ? (
-            <div className="alert-layout">
+            <div
+              className={`alert-layout ${
+                alertWorkspaceTab === "rules" && canManageVehicleSpeedRules()
+                  ? "rules-active"
+                  : ""
+              }`}
+            >
+              <div className="section-tabs" role="tablist" aria-label="Área de alertas">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={alertWorkspaceTab === "events"}
+                  className={alertWorkspaceTab === "events" ? "active" : ""}
+                  onClick={() => setAlertWorkspaceTab("events")}
+                >
+                  Ocorrências
+                </button>
+                {canManageVehicleSpeedRules() && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={alertWorkspaceTab === "rules"}
+                    className={alertWorkspaceTab === "rules" ? "active" : ""}
+                    onClick={() => setAlertWorkspaceTab("rules")}
+                  >
+                    Regras configuradas
+                  </button>
+                )}
+              </div>
+              {alertWorkspaceTab === "rules" && canManageVehicleSpeedRules() && (
+                <section className="speed-rule-workspace" aria-labelledby="speed-rule-heading">
+                  <header className="speed-rule-header">
+                    <div>
+                      <h2 id="speed-rule-heading">Limites de velocidade</h2>
+                      <p>Configure um limite por veículo, entre 1 e 300 km/h.</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={devices.every((device) => device.deletedAt)}
+                      onClick={() => openSpeedRuleForm()}
+                    >
+                      Criar alerta
+                    </button>
+                  </header>
+                  {speedRuleFeedback && (
+                    <p
+                      className={`speed-rule-feedback ${speedRuleFeedback.kind}`}
+                      role={speedRuleFeedback.kind === "error" ? "alert" : "status"}
+                      aria-live="polite"
+                    >
+                      {speedRuleFeedback.message}
+                    </p>
+                  )}
+                  {speedRuleFormOpen && (
+                    <form
+                      className="speed-rule-form"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void saveSpeedLimitRule();
+                      }}
+                    >
+                      <label>
+                        Veículo
+                        <select
+                          value={speedRuleDeviceId}
+                          onChange={(event) => {
+                            const nextDeviceId = event.target.value;
+                            const nextDevice = devices.find(
+                              (device) => String(device.id) === nextDeviceId,
+                            );
+                            setSpeedRuleDeviceId(nextDeviceId);
+                            setSpeedRuleValue(
+                              nextDevice?.speedLimitKmh == null
+                                ? ""
+                                : String(nextDevice.speedLimitKmh),
+                            );
+                            setSpeedRuleFeedback(null);
+                          }}
+                          required
+                        >
+                          <option value="">Seleccione um veículo</option>
+                          {devices.filter((device) => !device.deletedAt).map((device) => (
+                            <option key={device.id} value={device.id}>
+                              {device.plate || device.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        Limite de velocidade em km/h
+                        <input
+                          type="number"
+                          min={1}
+                          max={300}
+                          step={1}
+                          value={speedRuleValue}
+                          onChange={(event) => setSpeedRuleValue(event.target.value)}
+                          required
+                        />
+                      </label>
+                      <div className="speed-rule-form-actions">
+                        {devices.find((device) =>
+                          String(device.id) === speedRuleDeviceId,
+                        )?.speedLimitKmh != null && (
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            disabled={speedRuleSaving}
+                            onClick={() => void saveSpeedLimitRule(true)}
+                          >
+                            Remover limite
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={speedRuleSaving}
+                          onClick={() => setSpeedRuleFormOpen(false)}
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          className="primary-button"
+                          disabled={speedRuleSaving}
+                        >
+                          {speedRuleSaving ? "A guardar…" : "Guardar regra"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                  {devices.some((device) => !device.deletedAt && device.speedLimitKmh != null) ? (
+                    <div className="alert-list">
+                      {devices.filter((device) =>
+                        !device.deletedAt && device.speedLimitKmh != null,
+                      ).map((device) => (
+                        <article className="alert-card" key={device.id}>
+                          <div className="alert-main">
+                            <strong>{device.plate || device.name}</strong>
+                            <span>{device.speedLimitKmh} km/h</span>
+                          </div>
+                          <span className="alert-status acknowledged">Configurado</span>
+                          <div className="alert-actions">
+                            <button
+                              type="button"
+                              onClick={() => openSpeedRuleForm(device)}
+                            >
+                              Editar
+                            </button>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="section-placeholder compact">
+                      <p>
+                        {devices.some((device) => !device.deletedAt)
+                          ? "Sem regras de velocidade configuradas."
+                          : "Não há veículos disponíveis para configurar."}
+                      </p>
+                    </div>
+                  )}
+                </section>
+              )}
               {alertsLoading ? (
                 <div className="section-placeholder"><p>Carregando alertas…</p></div>
               ) : alertsLoadError ? (
