@@ -6,4 +6,6 @@ dist/
 .next/
 web/.next/
 web/node_modules/
+web/playwright-report/
+web/test-results/
 .DS_Store
