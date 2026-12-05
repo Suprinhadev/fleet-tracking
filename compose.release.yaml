@@ -1,0 +1,6 @@
+services:
+  fleet-api:
+    image: fleet-tracking-fleet-api:release-20261129-1200
+    build:
+      context: /opt/fleet-releases/api/20261129-1200/fleet-api-release-20261129-1200
+      dockerfile: Dockerfile
