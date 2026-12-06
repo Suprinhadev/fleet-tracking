@@ -133,7 +133,7 @@ Os formulários usam `FormData` e validação nativa/servidor. Campos principais
 
 CSS global com layout responsivo desktop/mobile, sidebar, topbar, cards e overlays. Não há design system externo. A UI está em português. Controlos interactivos recebem um indicador de foco por teclado consistente e animações respeitam `prefers-reduced-motion`.
 
-Os estados operacionais usam tokens centralizados em `web/app/globals.css`: movimento verde, parado cinzento-azulado, ocioso âmbar e estado não fiável vermelho. Gráficos, legendas, cartões, badges, filtros, mini-links e mapa incluem texto/ícone; o marcador sem estado fiável usa contorno e forma próprios.
+Os estados operacionais usam tokens centralizados em `web/app/globals.css`: movimento verde, parado cinzento-azulado, ocioso âmbar e estado não fiável vermelho. Cartões, badges, filtros, mini-links e mapa incluem indicação textual e/ou ícone conforme o espaço; gráfico e banner usam pontos ou barras de estado junto do texto. O marcador sem estado fiável usa contorno e forma próprios.
 
 No mobile, a navegação lateral fechada fica fora do percurso de tabulação. Ao abrir, o foco vai para o botão de fechar; Escape fecha o menu e devolve o foco ao botão que o abriu.
 

@@ -5299,22 +5299,18 @@ export default function Dashboard() {
                 </div>
                 <div className="overview-command-stats">
                   <div className="moving">
-                    <Activity size={17} aria-hidden="true" />
                     <strong>{dataWarning ? "—" : overviewFleetCounts.moving}</strong>
                     <span>Em movimento</span>
                   </div>
                   <div className="parked">
-                    <CircleGauge size={17} aria-hidden="true" />
                     <strong>{dataWarning ? "—" : overviewFleetCounts.parked}</strong>
                     <span>Parados</span>
                   </div>
                   <div className="idle">
-                    <Clock3 size={17} aria-hidden="true" />
                     <strong>{dataWarning ? "—" : overviewFleetCounts.idle}</strong>
                     <span>Ociosos</span>
                   </div>
                   <div className="unreliable">
-                    <WifiOff size={17} aria-hidden="true" />
                     <strong>{dataWarning ? "—" : overviewFleetCounts.unavailable}</strong>
                     <span>Sem estado fiável</span>
                   </div>
@@ -5467,11 +5463,9 @@ export default function Dashboard() {
                             {overviewStatusSegments.map((segment) => (
                               <li key={segment.label}>
                                 <span
-                                  className={`overview-status-icon ${segment.state === "offline" ? "unreliable" : segment.state}`}
+                                  className={`overview-status-dot ${segment.state === "offline" ? "unreliable" : segment.state}`}
                                   aria-hidden="true"
-                                >
-                                  {getVehicleStateIcon(segment.state)}
-                                </span>
+                                />
                                 <a
                                   className={`dashboard-mini-link overview-status-link ${segment.state === "offline" ? "status-unreliable" : `status-${segment.state}`}`}
                                   aria-label={`Filtrar mapa: ${segment.label}`}
