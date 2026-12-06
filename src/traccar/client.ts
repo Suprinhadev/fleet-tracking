@@ -43,6 +43,20 @@ export class TraccarClient {
     return response.json() as Promise<T>;
   }
 
+  async postNoContent(path: string, body: unknown): Promise<void> {
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      method: "POST",
+      headers: {
+        ...this.headers(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      throw new Error(`Traccar ${response.status}: ${await response.text()}`);
+    }
+  }
+
   async put<T>(path: string, body: unknown): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method: "PUT",
@@ -58,10 +72,16 @@ export class TraccarClient {
     return response.json() as Promise<T>;
   }
 
-  async delete(path: string): Promise<void> {
+  async delete(path: string, body?: unknown): Promise<void> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method: "DELETE",
-      headers: this.headers(),
+      headers: body === undefined
+        ? this.headers()
+        : {
+            ...this.headers(),
+            "Content-Type": "application/json",
+          },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (!response.ok) {
       throw new Error(`Traccar ${response.status}: ${await response.text()}`);

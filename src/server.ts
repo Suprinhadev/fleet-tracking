@@ -3,7 +3,7 @@ import cors from "cors";
 import helmet from "helmet";
 import { z } from "zod";
 import { config } from "./config.js";
-import { requirePermission, requireRole, requireUser } from "./auth.js";
+import { requirePermission, requireRole, requireUser, type AppUser } from "./auth.js";
 import {
   canManageOrganization,
   canViewDevice,
@@ -22,6 +22,14 @@ import { getEngineStopSafetyError } from "./commands.js";
 import { AlertStoreError } from "./alert-status.js";
 import { redactAuditDetails } from "./audit.js";
 import { TraccarClient } from "./traccar/client.js";
+import {
+  createGeofenceCreateHandler,
+  createGeofenceDeleteHandler,
+  createGeofenceDeviceAssignmentHandler,
+} from "./geofence-routes.js";
+import {
+  getGeofencesForUser,
+} from "./geofences.js";
 import { connectTraccarSocket } from "./traccar/socket.js";
 import { createAlertStore } from "./supabase/alerts.js";
 import type { LiveMessage } from "./types.js";
@@ -81,6 +89,67 @@ const supabaseAdmin = createClient(
   config.supabaseUrl,
   config.supabaseServiceRoleKey,
 );
+type TraccarGeofence = { id: number; [key: string]: unknown };
+
+async function getGeofenceDeviceIds(appUser: AppUser): Promise<number[] | undefined> {
+  if (appUser.role === "developer") return undefined;
+
+  if (appUser.role === "owner") {
+    if (!appUser.organizationId) return [];
+
+    const { data: tree, error: treeError } = await supabaseAdmin.rpc(
+      "get_organization_tree",
+      { root_organization_id: appUser.organizationId },
+    );
+    if (treeError) throw treeError;
+
+    const treeRows = (tree || []) as OrganizationTreeRow[];
+    if (treeRows.some((row) => row.depth_limit_exceeded)) {
+      throw new Error("Organization hierarchy exceeds the supported depth");
+    }
+    const organizationIds = getOrganizationSubtreeIds(
+      appUser.organizationId,
+      treeRows,
+    );
+    const ids = organizationIds.join(",");
+    const { data: vehicles, error } = await supabaseAdmin
+      .from("fleet_vehicles")
+      .select("traccar_device_id")
+      .or(
+        `organization_id.in.(${ids}),customer_organization_id.in.(${ids})`,
+      )
+      .is("deleted_at", null);
+    if (error) throw error;
+
+    return [...new Set((vehicles || [])
+      .map((vehicle) => Number(vehicle.traccar_device_id))
+      .filter((deviceId) => Number.isSafeInteger(deviceId) && deviceId > 0))];
+  }
+
+  const deviceIds = [...new Set(appUser.deviceIds)]
+    .filter((deviceId) => Number.isSafeInteger(deviceId) && deviceId > 0);
+  if (!deviceIds.length) return [];
+
+  const { data: vehicles, error } = await supabaseAdmin
+    .from("fleet_vehicles")
+    .select("traccar_device_id, deleted_at")
+    .in("traccar_device_id", deviceIds);
+  if (error) throw error;
+
+  const deletedDeviceIds = new Set((vehicles || [])
+    .filter((vehicle) => Boolean(vehicle.deleted_at))
+    .map((vehicle) => Number(vehicle.traccar_device_id)));
+  return deviceIds.filter((deviceId) => !deletedDeviceIds.has(deviceId));
+}
+
+async function getVisibleGeofences(appUser: AppUser): Promise<TraccarGeofence[]> {
+  const deviceIds = await getGeofenceDeviceIds(appUser);
+  return getGeofencesForUser<TraccarGeofence>(
+    appUser.role,
+    deviceIds || [],
+    (query) => traccar.get<TraccarGeofence[]>("/api/geofences", query),
+  );
+}
 const reportCache = new Map<string, { expiresAt: number; value: unknown }>();
 const notificationDeliveryBatchSize = 25;
 const notificationDeliveryLeaseMs = 30_000;
@@ -1487,102 +1556,48 @@ app.delete("/api/devices/:deviceId", requireUser, requireRole("developer", "owne
 
 app.get("/api/geofences", requireUser, requireRole("developer", "owner", "manager"), requirePermission("geofences.view"), async (_req, res) => {
   try {
-    res.json(await traccar.get("/api/geofences"));
+    res.json(await getVisibleGeofences(res.locals.appUser as AppUser));
   } catch (error) {
     res.status(502).json({ error: (error as Error).message });
   }
 });
 
-app.post("/api/geofences", requireUser, requireRole("developer", "owner"), requirePermission("geofences.create"), async (req, res) => {
-  const body = z
-    .object({
-      name: z.string().trim().min(2).max(100),
-      description: z.string().trim().max(500).optional(),
-      area: z.string().trim().min(8).max(10000),
-      calendarId: z.coerce.number().int().positive().optional(),
-      deviceIds: z.array(z.number().int().positive()).min(1),
-    })
-    .safeParse(req.body);
-  if (!body.success) return res.status(400).json(body.error.flatten());
+app.post(
+  "/api/geofences",
+  requireUser,
+  requireRole("developer", "owner"),
+  requirePermission("geofences.create"),
+  createGeofenceCreateHandler({
+    traccar,
+    getGeofenceDeviceIds,
+    auditAction,
+  }),
+);
 
-  try {
-    const geofence = await traccar.post<{ id: number } & Record<string, unknown>>(
-      "/api/geofences",
-      {
-        name: body.data.name,
-        description: body.data.description || "",
-        area: body.data.area,
-        calendarId: body.data.calendarId,
-        attributes: {},
-      },
-    );
+app.delete(
+  "/api/geofences/:geofenceId",
+  requireUser,
+  requireRole("developer", "owner"),
+  requirePermission("geofences.delete"),
+  createGeofenceDeleteHandler({
+    traccar,
+    getVisibleGeofences,
+    auditAction,
+  }),
+);
 
-    try {
-      await traccar.post("/api/permissions", body.data.deviceIds.map((deviceId) => ({
-        deviceId,
-        geofenceId: geofence.id,
-      })));
-    } catch {
-      try {
-        await traccar.delete(`/api/geofences/${geofence.id}`);
-      } catch (cleanupError) {
-        console.error("Geofence cleanup failed after assignment error:", cleanupError);
-        return res.status(502).json({
-          error: "A geocerca pode ter sido criada sem atribuição. Verifique a lista antes de tentar novamente.",
-        });
-      }
-      return res.status(502).json({
-        error: "Não foi possível atribuir a geocerca aos veículos; a criação foi revertida.",
-      });
-    }
-    await auditAction(
-      "geofence_created",
-      "geofence",
-      geofence.id,
-      res.locals.authUser.id,
-      { name: body.data.name, deviceIds: body.data.deviceIds },
-    );
-    res.status(201).json(geofence);
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
-});
-
-app.delete("/api/geofences/:geofenceId", requireUser, requireRole("developer", "owner"), requirePermission("geofences.delete"), async (req, res) => {
-  const parsed = z.coerce.number().int().positive().safeParse(req.params.geofenceId);
-  if (!parsed.success) return res.status(400).json({ error: "Geocerca inválida" });
-  try {
-    await traccar.delete(`/api/geofences/${parsed.data}`);
-    await auditAction(
-      "geofence_deleted",
-      "geofence",
-      parsed.data,
-      res.locals.authUser.id,
-    );
-    res.status(204).send();
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
-});
-
-app.post("/api/geofences/:geofenceId/devices", requireUser, requireRole("developer", "owner"), requirePermission("geofences.edit"), async (req, res) => {
-  const geofenceId = z.coerce.number().int().positive().safeParse(req.params.geofenceId);
-  const body = z.object({
-    deviceIds: z.array(z.number().int().positive()).min(1),
-  }).safeParse(req.body);
-  if (!geofenceId.success || !body.success) {
-    return res.status(400).json({ error: "Dados de atribuição inválidos" });
-  }
-  try {
-    await traccar.post("/api/permissions", body.data.deviceIds.map((deviceId) => ({
-      deviceId,
-      geofenceId: geofenceId.data,
-    })));
-    res.status(204).send();
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
-});
+app.post(
+  "/api/geofences/:geofenceId/devices",
+  requireUser,
+  requireRole("developer", "owner"),
+  requirePermission("geofences.edit"),
+  createGeofenceDeviceAssignmentHandler({
+    traccar,
+    getVisibleGeofences,
+    getGeofenceDeviceIds,
+    auditAction,
+  }),
+);
 
 app.post(
   "/api/devices/:deviceId/commands",
