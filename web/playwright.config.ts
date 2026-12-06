@@ -26,9 +26,9 @@ export default defineConfig({
     reuseExistingServer: false,
     timeout: 120_000,
     env: {
-      NEXT_PUBLIC_SUPABASE_URL: "",
-      NEXT_PUBLIC_SUPABASE_ANON_KEY: "",
-      NEXT_PUBLIC_FLEET_API_URL: "",
+      NEXT_PUBLIC_SUPABASE_URL: `${baseURL}/mock-supabase`,
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: "playwright-test-anon-key",
+      NEXT_PUBLIC_FLEET_API_URL: `${baseURL}/mock-api`,
     },
   },
 });

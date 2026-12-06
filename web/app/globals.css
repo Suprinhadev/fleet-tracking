@@ -2440,6 +2440,85 @@ button { cursor: pointer; }
   text-align: left;
 }
 
+.group-summary small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.group-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.group-actions button {
+  min-height: 34px;
+  padding: 0 10px;
+}
+
+.group-members-list {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.group-members-list li {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  border-top: 1px solid var(--line);
+  padding: 7px 0 0;
+}
+
+.group-members-list li strong {
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.group-members-list li small,
+.group-members-empty {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.group-device-picker {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.group-device-picker legend {
+  margin-bottom: 8px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.group-edit-form {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.group-edit-form .vehicle-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.group-edit-form .vehicle-form-actions button {
+  min-height: 38px;
+}
+
 .groups-management-layout .group-form {
   grid-template-columns: 1fr;
   gap: 12px;
