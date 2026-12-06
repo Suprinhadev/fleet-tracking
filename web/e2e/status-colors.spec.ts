@@ -142,8 +142,11 @@ test("uses accessible status tokens across the overview and map", async ({ page 
   ]) {
     const link = page.locator(`.overview-status-link.${stateClass}`);
     await expect(link).toBeVisible();
-    await expect(link.locator("..").locator(".overview-status-icon svg")).toBeVisible();
+    await expect(link.locator("..").locator(".overview-status-dot")).toBeVisible();
+    await expect(link.locator("..").locator(".overview-status-icon")).toHaveCount(0);
   }
+  await expect(page.locator(".overview-command-stats svg")).toHaveCount(0);
+  await expect(page.locator(".overview-command-stats > div")).toHaveCount(4);
 
   const textContrast = await page.evaluate(() => {
     const styles = getComputedStyle(document.documentElement);

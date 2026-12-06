@@ -932,6 +932,7 @@ button { cursor: pointer; }
 }
 
 .overview-command-stats > div {
+  position: relative;
   min-width: 0;
   min-height: 70px;
   display: grid;
@@ -943,21 +944,29 @@ button { cursor: pointer; }
   padding: 10px 6px;
   background: rgba(255,255,255,.13);
   text-align: center;
+  overflow: hidden;
 }
+
+.overview-command-stats > div::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 4px;
+  content: "";
+  background: var(--status-moving);
+}
+
+.overview-command-stats .parked::before { background: var(--status-parked); }
+.overview-command-stats .idle::before { background: var(--status-idle); }
+.overview-command-stats .unreliable::before { background: var(--status-unreliable); }
 
 .overview-command-stats strong { color: white; font-size: 24px; line-height: 1; }
 .overview-command-stats span {
-  color: rgba(255,255,255,.84);
+  color: white;
   font-size: 12px;
   font-weight: 800;
   letter-spacing: .06em;
   text-transform: uppercase;
 }
-
-.overview-command-stats svg { color: var(--status-moving); }
-.overview-command-stats .parked svg { color: var(--status-parked); }
-.overview-command-stats .idle svg { color: var(--status-idle); }
-.overview-command-stats .unreliable svg { color: var(--status-unreliable); }
 
 .overview-section { display: grid; gap: 12px; }
 
@@ -1125,16 +1134,17 @@ button { cursor: pointer; }
 .overview-trip-list li:last-child,
 .overview-audit-list li:last-child { border-bottom: 0; }
 
-.overview-status-icon {
-  width: 14px;
-  height: 14px;
-  display: grid;
-  place-items: center;
+.overview-status-dot {
+  width: 8px;
+  height: 8px;
+  border: 1px solid rgba(255,255,255,.9);
+  border-radius: 50%;
+  background: var(--status-moving);
+  box-shadow: 0 0 0 1px rgba(15,23,42,.12);
 }
-.overview-status-icon.moving { color: var(--status-moving); }
-.overview-status-icon.parked { color: var(--status-parked); }
-.overview-status-icon.idle { color: var(--status-idle); }
-.overview-status-icon.unreliable { color: var(--status-unreliable); }
+.overview-status-dot.parked { background: var(--status-parked); }
+.overview-status-dot.idle { background: var(--status-idle); }
+.overview-status-dot.unreliable { background: var(--status-unreliable); }
 .overview-status-link { grid-column: 2; justify-self: start; }
 .overview-status-legend strong { color: #27272a; font-size: 12px; text-align: right; }
 .overview-status-legend small { color: #71717a; font-size: 12px; text-align: right; }
