@@ -378,6 +378,15 @@ type VehicleGroup = {
   vehicle_group_members?: Array<{ traccar_device_id: number }>;
 };
 
+type VehicleGroupEditorState = {
+  id: string;
+  name: string;
+  description: string;
+  deviceIds: number[];
+  saving: boolean;
+  error: string;
+};
+
 function getVehicleDisplayState(
   position: Position | undefined,
 ): VehicleDisplayState {
@@ -750,6 +759,14 @@ export default function Dashboard() {
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupsLoadError, setGroupsLoadError] = useState("");
   const [groupsRefreshVersion, setGroupsRefreshVersion] = useState(0);
+  const [groupCreateState, setGroupCreateState] = useState({
+    organizationId: "",
+    deviceIds: [] as number[],
+    saving: false,
+    error: "",
+  });
+  const [editingVehicleGroup, setEditingVehicleGroup] =
+    useState<VehicleGroupEditorState | null>(null);
   const [overviewGroupFilterId, setOverviewGroupFilterId] = useState("all");
   const [vehicleTab, setVehicleTab] = useState<"vehicles" | "groups">("vehicles");
   const [vehicleProfileTab, setVehicleProfileTab] =
@@ -1206,6 +1223,13 @@ export default function Dashboard() {
     setOrganizationsLoadError("");
     setVehicleGroups([]);
     setGroupsLoadError("");
+    setGroupCreateState({
+      organizationId: "",
+      deviceIds: [],
+      saving: false,
+      error: "",
+    });
+    setEditingVehicleGroup(null);
     setOverviewGroupFilterId("all");
     setAlerts([]);
     setAlertsLoadError("");
@@ -1851,15 +1875,31 @@ export default function Dashboard() {
     const formData = new FormData(form);
     const organizationId = String(formData.get("groupOrganization") || "");
     const name = String(formData.get("groupName") || "").trim();
-    if (!organizationId || !name) return;
-    const { data } = await supabase.auth.getSession();
-    const token = data.session?.access_token;
-    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-    if (!token || !baseUrl) {
-      showFeedback("error", "A sessão ou a configuração da API está indisponível.");
+    const description = String(formData.get("groupDescription") || "").trim();
+    const deviceIds = Array.from(new Set(
+      formData.getAll("deviceIds").map((value) => Number(String(value))),
+    ));
+    if (deviceIds.some((deviceId) => !Number.isSafeInteger(deviceId) || deviceId <= 0)) {
+      setGroupCreateState((current) => ({
+        ...current,
+        error: "A seleção de veículos é inválida.",
+      }));
       return;
     }
+
+    setGroupCreateState((current) => ({ ...current, saving: true, error: "" }));
     try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        setGroupCreateState((current) => ({
+          ...current,
+          error: "A sessão ou a configuração da API está indisponível.",
+        }));
+        return;
+      }
+
       const response = await fetch(`${baseUrl}/api/groups`, {
         method: "POST",
         headers: {
@@ -1869,19 +1909,148 @@ export default function Dashboard() {
         body: JSON.stringify({
           organizationId,
           name,
-          description: String(formData.get("groupDescription") || "").trim() || undefined,
+          description: description || undefined,
+          deviceIds,
         }),
       });
       if (!response.ok) {
-        showFeedback("error", await apiFailureMessage(response, "Não foi possível criar o grupo"));
+        const message = await apiFailureMessage(response, "Não foi possível criar o grupo");
+        setGroupCreateState((current) => ({
+          ...current,
+          error: response.status === 409
+            ? `Conflito na atribuição de veículos: ${message}`
+            : message,
+        }));
         return;
       }
-      const group = (await response.json()) as VehicleGroup;
-      setVehicleGroups((current) => [...current, group]);
+
+      const createdGroup = await response.json() as VehicleGroup;
+      setVehicleGroups((current) => [
+        ...current,
+        {
+          ...createdGroup,
+          vehicle_group_members: createdGroup.vehicle_group_members ??
+            deviceIds.map((deviceId) => ({ traccar_device_id: deviceId })),
+        },
+      ]);
       form.reset();
+      setGroupCreateState({
+        organizationId: "",
+        deviceIds: [],
+        saving: false,
+        error: "",
+      });
       showFeedback("success", "Grupo criado.");
     } catch {
-      showFeedback("error", "Falha de comunicação ao criar o grupo.");
+      setGroupCreateState((current) => ({
+        ...current,
+        error: "Falha de comunicação ao criar o grupo.",
+      }));
+    } finally {
+      setGroupCreateState((current) => ({ ...current, saving: false }));
+    }
+  }
+
+  function getDevicesForGroupOrganization(organizationId: string): Device[] {
+    return devices.filter((device) =>
+      !device.deletedAt &&
+      (
+        device.organizationId === organizationId ||
+        device.customerOrganizationId === organizationId
+      ),
+    );
+  }
+
+  function startEditingVehicleGroup(group: VehicleGroup) {
+    setEditingVehicleGroup({
+      id: group.id,
+      name: group.name,
+      description: group.description || "",
+      deviceIds: group.vehicle_group_members?.map(
+        (member) => member.traccar_device_id,
+      ) || [],
+      saving: false,
+      error: "",
+    });
+  }
+
+  async function updateVehicleGroup(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !editingVehicleGroup) return;
+    const formData = new FormData(event.currentTarget);
+    const deviceIds = Array.from(new Set(
+      formData.getAll("deviceIds").map((value) => Number(String(value))),
+    ));
+    if (deviceIds.some((deviceId) => !Number.isSafeInteger(deviceId) || deviceId <= 0)) {
+      setEditingVehicleGroup((current) => current
+        ? { ...current, error: "A seleção de veículos é inválida." }
+        : current);
+      return;
+    }
+
+    const groupId = editingVehicleGroup.id;
+    const payload = {
+      name: String(formData.get("groupEditName") || "").trim(),
+      description: String(formData.get("groupEditDescription") || "").trim() || null,
+      deviceIds,
+    };
+    setEditingVehicleGroup((current) => current
+      ? { ...current, saving: true, error: "" }
+      : current);
+
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        setEditingVehicleGroup((current) => current
+          ? { ...current, error: "A sessão ou a configuração da API está indisponível." }
+          : current);
+        return;
+      }
+
+      const response = await fetch(`${baseUrl}/api/groups/${groupId}`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const message = await apiFailureMessage(response, "Não foi possível atualizar o grupo");
+        setEditingVehicleGroup((current) => current
+          ? {
+              ...current,
+              error: response.status === 409
+                ? `Conflito na atribuição de veículos: ${message}`
+                : message,
+            }
+          : current);
+        return;
+      }
+
+      const updatedGroup = await response.json() as VehicleGroup;
+      setVehicleGroups((current) => current.map((group) =>
+        group.id === groupId
+          ? {
+              ...group,
+              ...updatedGroup,
+              vehicle_group_members: updatedGroup.vehicle_group_members ??
+                deviceIds.map((deviceId) => ({ traccar_device_id: deviceId })),
+            }
+          : group,
+      ));
+      setEditingVehicleGroup(null);
+      showFeedback("success", "Grupo atualizado.");
+    } catch {
+      setEditingVehicleGroup((current) => current
+        ? { ...current, error: "Falha de comunicação ao atualizar o grupo." }
+        : current);
+    } finally {
+      setEditingVehicleGroup((current) => current
+        ? { ...current, saving: false }
+        : current);
     }
   }
 
@@ -3864,6 +4033,9 @@ export default function Dashboard() {
   const selectedPosition = selectedDevice
     ? positionsByDevice.get(selectedDevice.id)
     : undefined;
+  const canEditVehicleGroups =
+    (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+    hasAccess("groups.edit");
   if (!sessionReady) {
     return (
       <main className="login-shell">
@@ -5376,7 +5548,17 @@ export default function Dashboard() {
                       <h2>Novo grupo</h2>
                       <label>
                         Organização
-                        <select name="groupOrganization" required defaultValue="">
+                        <select
+                          name="groupOrganization"
+                          required
+                          value={groupCreateState.organizationId}
+                          onChange={(event) => setGroupCreateState((current) => ({
+                            ...current,
+                            organizationId: event.target.value,
+                            deviceIds: [],
+                            error: "",
+                          }))}
+                        >
                           <option value="" disabled>Escolha uma organização</option>
                           {organizations.map((organization) => (
                             <option key={organization.id} value={organization.id}>
@@ -5387,22 +5569,79 @@ export default function Dashboard() {
                       </label>
                       <label>
                         Nome
-                        <input name="groupName" required minLength={2} maxLength={100} />
+                        <input
+                          name="groupName"
+                          required
+                          minLength={2}
+                          maxLength={100}
+                          onChange={() => setGroupCreateState((current) => ({
+                            ...current,
+                            error: "",
+                          }))}
+                        />
                       </label>
                       <label className="group-description-field">
                         Descrição
-                        <input name="groupDescription" maxLength={500} />
+                        <input
+                          name="groupDescription"
+                          maxLength={500}
+                          onChange={() => setGroupCreateState((current) => ({
+                            ...current,
+                            error: "",
+                          }))}
+                        />
                       </label>
+                      <fieldset className="group-device-picker">
+                        <legend>Veículos da organização</legend>
+                        {!groupCreateState.organizationId ? (
+                          <p className="user-device-empty">Escolha uma organização primeiro.</p>
+                        ) : getDevicesForGroupOrganization(
+                          groupCreateState.organizationId,
+                        ).length === 0 ? (
+                          <p className="user-device-empty">Não há veículos nesta organização.</p>
+                        ) : (
+                          <div className="user-device-options">
+                            {getDevicesForGroupOrganization(
+                              groupCreateState.organizationId,
+                            ).map((device) => (
+                              <label className="user-device-option" key={device.id}>
+                                <span>
+                                  <strong>{device.name}</strong>
+                                  {device.plate && <small>{device.plate}</small>}
+                                </span>
+                                <input
+                                  type="checkbox"
+                                  name="deviceIds"
+                                  value={device.id}
+                                  aria-label={`Selecionar ${device.plate || device.name}`}
+                                  checked={groupCreateState.deviceIds.includes(device.id)}
+                                  onChange={(event) => setGroupCreateState((current) => ({
+                                    ...current,
+                                    deviceIds: event.target.checked
+                                      ? [...current.deviceIds, device.id]
+                                      : current.deviceIds.filter((id) => id !== device.id),
+                                    error: "",
+                                  }))}
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        )}
+                      </fieldset>
                       {organizationsLoadError && (
                         <p className="form-error">{organizationsLoadError}</p>
+                      )}
+                      {groupCreateState.error && (
+                        <p className="form-error" role="alert">{groupCreateState.error}</p>
                       )}
                       <div className="vehicle-form-actions">
                         <button
                           type="submit"
                           className="primary-button"
-                          disabled={!organizations.length}
+                          disabled={!organizations.length || groupCreateState.saving}
+                          aria-busy={groupCreateState.saving}
                         >
-                          Criar grupo
+                          {groupCreateState.saving ? "A criar…" : "Criar grupo"}
                         </button>
                       </div>
                     </form>
@@ -5459,17 +5698,158 @@ export default function Dashboard() {
                             </button>
                           ) : undefined}
                         />
-                      ) : vehicleGroups.map((group) => (
-                        <article key={group.id}>
-                          <div>
-                            <strong>{group.name}</strong>
-                            <span>{group.description || "Sem descrição"}</span>
-                          </div>
-                          <span>
-                            {group.vehicle_group_members?.length || 0} veículo(s)
-                          </span>
-                        </article>
-                      ))}
+                      ) : vehicleGroups.map((group) => {
+                        const organizationName = organizations.find(
+                          (organization) => organization.id === group.organization_id,
+                        )?.name || "Organização não disponível";
+                        const groupDevices = getDevicesForGroupOrganization(
+                          group.organization_id,
+                        );
+                        const members = group.vehicle_group_members || [];
+
+                        return (
+                          <article key={group.id}>
+                            <div className="group-summary">
+                              <strong>{group.name}</strong>
+                              <span>{group.description || "Sem descrição"}</span>
+                              <small>Organização: {organizationName}</small>
+                            </div>
+                            {canEditVehicleGroups && (
+                              <div className="group-actions">
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  aria-label={`Editar grupo ${group.name}`}
+                                  onClick={() => editingVehicleGroup?.id === group.id
+                                    ? setEditingVehicleGroup(null)
+                                    : startEditingVehicleGroup(group)}
+                                >
+                                  {editingVehicleGroup?.id === group.id ? "Fechar edição" : "Editar"}
+                                </button>
+                              </div>
+                            )}
+                            <ul
+                              className="group-members-list"
+                              aria-label={`Veículos em ${group.name}`}
+                            >
+                              {members.length ? members.map((member) => {
+                                const device = devices.find(
+                                  (candidate) => candidate.id === member.traccar_device_id,
+                                );
+                                return (
+                                  <li key={member.traccar_device_id}>
+                                    <strong>{device?.name || "Veículo sem detalhes disponíveis"}</strong>
+                                    {device?.plate && <small>Matrícula: {device.plate}</small>}
+                                  </li>
+                                );
+                              }) : (
+                                <li className="group-members-empty">Sem veículos atribuídos.</li>
+                              )}
+                            </ul>
+                            {editingVehicleGroup?.id === group.id && (
+                              <form
+                                className="vehicle-form group-edit-form"
+                                onSubmit={updateVehicleGroup}
+                              >
+                                <label>
+                                  Nome do grupo
+                                  <input
+                                    name="groupEditName"
+                                    required
+                                    minLength={2}
+                                    maxLength={100}
+                                    value={editingVehicleGroup.name}
+                                    onChange={(event) => setEditingVehicleGroup((current) =>
+                                      current ? {
+                                        ...current,
+                                        name: event.target.value,
+                                        error: "",
+                                      } : current,
+                                    )}
+                                  />
+                                </label>
+                                <label>
+                                  Descrição do grupo
+                                  <input
+                                    name="groupEditDescription"
+                                    maxLength={500}
+                                    value={editingVehicleGroup.description}
+                                    onChange={(event) => setEditingVehicleGroup((current) =>
+                                      current ? {
+                                        ...current,
+                                        description: event.target.value,
+                                        error: "",
+                                      } : current,
+                                    )}
+                                  />
+                                </label>
+                                <fieldset className="group-device-picker">
+                                  <legend>Veículos atribuídos</legend>
+                                  {groupDevices.length ? (
+                                    <div className="user-device-options">
+                                      {groupDevices.map((device) => (
+                                        <label className="user-device-option" key={device.id}>
+                                          <span>
+                                            <strong>{device.name}</strong>
+                                            {device.plate && <small>{device.plate}</small>}
+                                          </span>
+                                          <input
+                                            type="checkbox"
+                                            name="deviceIds"
+                                            value={device.id}
+                                            aria-label={`Selecionar ${device.plate || device.name}`}
+                                            checked={editingVehicleGroup.deviceIds.includes(device.id)}
+                                            onChange={(event) => setEditingVehicleGroup((current) =>
+                                              current ? {
+                                                ...current,
+                                                deviceIds: event.target.checked
+                                                  ? [...current.deviceIds, device.id]
+                                                  : current.deviceIds.filter(
+                                                      (id) => id !== device.id,
+                                                    ),
+                                                error: "",
+                                              } : current,
+                                            )}
+                                          />
+                                        </label>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <p className="user-device-empty">
+                                      Não há veículos nesta organização.
+                                    </p>
+                                  )}
+                                </fieldset>
+                                {editingVehicleGroup.error && (
+                                  <p className="form-error" role="alert">
+                                    {editingVehicleGroup.error}
+                                  </p>
+                                )}
+                                <div className="vehicle-form-actions">
+                                  <button
+                                    type="submit"
+                                    className="primary-button"
+                                    disabled={editingVehicleGroup.saving}
+                                    aria-busy={editingVehicleGroup.saving}
+                                  >
+                                    {editingVehicleGroup.saving
+                                      ? "A guardar…"
+                                      : "Guardar alterações"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="secondary-button"
+                                    onClick={() => setEditingVehicleGroup(null)}
+                                    disabled={editingVehicleGroup.saving}
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              </form>
+                            )}
+                          </article>
+                        );
+                      })}
                     </section>
                   )}
                 </div>
