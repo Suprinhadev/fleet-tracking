@@ -62,8 +62,10 @@ import {
 import {
   countOpenOverviewAlerts,
   formatOfflineDuration,
+  getOverviewAlertCategory,
   getOverviewAttentionVehicles,
   summarizeOverviewFleet,
+  type OverviewAlertCategory,
 } from "../lib/dashboard-overview";
 import {
   buildTripReportCsv,
@@ -278,6 +280,109 @@ type DashboardSection =
   | "geofences"
   | "audit"
   | "settings";
+
+type DashboardVehicleState = "moving" | "parked" | "idle" | "offline";
+type AlertStatusFilter = FleetAlert["status"] | "all";
+
+type DashboardMiniLinkOptions = {
+  section: DashboardSection;
+  state?: DashboardVehicleState;
+  groupId?: string;
+  incomplete?: boolean;
+  status?: FleetAlert["status"];
+  category?: OverviewAlertCategory;
+  period?: "today";
+};
+
+function buildDashboardMiniLink(options: DashboardMiniLinkOptions) {
+  const params = new URLSearchParams({ section: options.section });
+  if (
+    options.state &&
+    (options.section === "map" || options.section === "vehicles")
+  ) {
+    params.set("state", options.state);
+  }
+  if (
+    (options.section === "map" || options.section === "alerts") &&
+    options.groupId
+  ) {
+    params.set("group", options.groupId);
+  }
+  if (options.section === "vehicles" && options.incomplete) {
+    params.set("incomplete", "true");
+  }
+  if (options.section === "alerts") {
+    if (options.status) params.set("status", options.status);
+    if (options.category) params.set("category", options.category);
+  }
+  if (options.section === "trips" && options.period === "today") {
+    params.set("period", "today");
+  }
+  return `/?${params.toString()}`;
+}
+
+function replaceDashboardLocation(options: DashboardMiniLinkOptions) {
+  window.history.replaceState(
+    window.history.state,
+    "",
+    buildDashboardMiniLink(options),
+  );
+}
+
+function pushDashboardLocation(options: DashboardMiniLinkOptions) {
+  window.history.pushState(
+    window.history.state,
+    "",
+    buildDashboardMiniLink(options),
+  );
+}
+
+function getDashboardSection(value: string | null): DashboardSection | null {
+  switch (value) {
+    case "overview":
+    case "map":
+    case "vehicles":
+    case "trips":
+    case "alerts":
+    case "users":
+    case "geofences":
+    case "audit":
+    case "settings":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function isDashboardVehicleState(
+  value: string | null,
+): value is DashboardVehicleState {
+  return value === "moving" ||
+    value === "parked" ||
+    value === "idle" ||
+    value === "offline";
+}
+
+function isAlertStatusFilter(value: string | null): value is AlertStatusFilter {
+  return value === "all" ||
+    value === "open" ||
+    value === "acknowledged" ||
+    value === "resolved";
+}
+
+function isOverviewAlertCategory(
+  value: string | null,
+): value is OverviewAlertCategory {
+  return value === "overspeed" ||
+    value === "ignition" ||
+    value === "batteryOrOffline" ||
+    value === "geofence";
+}
+
+function isUuid(value: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    .test(value);
+}
 
 type VehicleActionMenuState = {
   deviceId: number;
@@ -738,6 +843,11 @@ export default function Dashboard() {
   const [alertsLoading, setAlertsLoading] = useState(false);
   const [alertsLoadError, setAlertsLoadError] = useState("");
   const [alertsRefreshVersion, setAlertsRefreshVersion] = useState(0);
+  const [alertStatusFilter, setAlertStatusFilter] =
+    useState<AlertStatusFilter>("all");
+  const [alertCategoryFilter, setAlertCategoryFilter] =
+    useState<OverviewAlertCategory | "all">("all");
+  const [alertGroupFilterId, setAlertGroupFilterId] = useState("all");
   const [alertWorkspaceTab, setAlertWorkspaceTab] =
     useState<"events" | "rules">("events");
   const [speedRuleFormOpen, setSpeedRuleFormOpen] = useState(false);
@@ -1024,6 +1134,25 @@ export default function Dashboard() {
     () => summarizeTripReports(overviewTrips),
     [overviewTrips],
   );
+  const alertScopeAlerts = useMemo(
+    () => alertGroupFilterId === "all"
+      ? alerts
+      : alerts.filter((alert) => vehicleGroups.some((group) =>
+          group.id === alertGroupFilterId &&
+          group.vehicle_group_members?.some(
+            (member) => member.traccar_device_id === alert.device_id,
+          ),
+        )),
+    [alertGroupFilterId, alerts, vehicleGroups],
+  );
+  const filteredAlerts = useMemo(
+    () => alertScopeAlerts.filter((alert) =>
+      (alertStatusFilter === "all" || alert.status === alertStatusFilter) &&
+      (alertCategoryFilter === "all" ||
+        getOverviewAlertCategory(alert) === alertCategoryFilter),
+    ),
+    [alertCategoryFilter, alertScopeAlerts, alertStatusFilter],
+  );
   const recentOverviewTrips = useMemo(
     () => overviewTrips
       .filter((trip) => trip.valid)
@@ -1032,11 +1161,16 @@ export default function Dashboard() {
       .slice(0, 4),
     [overviewTrips],
   );
-  const overviewStatusSegments = [
-    { label: "Em movimento", count: overviewFleetCounts.moving, color: "#C81E2B" },
-    { label: "Parado", count: overviewFleetCounts.parked, color: "#16A34A" },
-    { label: "Ocioso", count: overviewFleetCounts.idle, color: "#D97706" },
-    { label: "Sem estado fiável", count: overviewFleetCounts.unavailable, color: "#A1A1AA" },
+  const overviewStatusSegments: Array<{
+    label: string;
+    count: number;
+    color: string;
+    state: DashboardVehicleState;
+  }> = [
+    { label: "Em movimento", count: overviewFleetCounts.moving, color: "#C81E2B", state: "moving" },
+    { label: "Parado", count: overviewFleetCounts.parked, color: "#16A34A", state: "parked" },
+    { label: "Ocioso", count: overviewFleetCounts.idle, color: "#D97706", state: "idle" },
+    { label: "Sem estado fiável", count: overviewFleetCounts.unavailable, color: "#A1A1AA", state: "offline" },
   ];
   let donutProgress = 0;
   const overviewDonutGradient = overviewFleetCounts.total === 0
@@ -1166,9 +1300,88 @@ export default function Dashboard() {
   }
 
   function navigateToSection(section: typeof activeSection) {
+    if (!canOpenSection(section)) return;
     setViewingVehicle(null);
     setActiveSection(section);
+    const options: DashboardMiniLinkOptions = { section };
+    if (section === "map") {
+      const groupId = activeSection === "overview"
+        ? overviewGroupFilterId
+        : mapGroupFilter;
+      if (vehicleStateFilter !== "all") options.state = vehicleStateFilter;
+      if (
+        groupId !== "all" &&
+        hasAccess("groups.view")
+      ) {
+        options.groupId = groupId;
+        if (activeSection === "overview") setMapGroupFilter(groupId);
+      }
+    } else if (section === "alerts") {
+      const groupId = activeSection === "overview"
+        ? overviewGroupFilterId
+        : activeSection === "map"
+          ? mapGroupFilter
+          : alertGroupFilterId;
+      if (groupId !== "all" && hasAccess("groups.view")) {
+        options.groupId = groupId;
+        setAlertGroupFilterId(groupId);
+      } else {
+        setAlertGroupFilterId("all");
+      }
+    } else if (section === "trips" && tripPeriod === "today") {
+      options.period = "today";
+    }
+    replaceDashboardLocation(options);
     closeSidebar();
+  }
+
+  function openDashboardMiniLink(options: DashboardMiniLinkOptions) {
+    if (!canOpenSection(options.section)) return;
+    setViewingVehicle(null);
+    setActiveSection(options.section);
+    if (options.section === "map") {
+      setVehicleStateFilter(options.state || "all");
+      setMapGroupFilter(
+        options.groupId && hasAccess("groups.view") ? options.groupId : "all",
+      );
+    } else if (options.section === "vehicles") {
+      setVehicleListStateFilter(options.state || "all");
+      setVehicleIncompleteOnly(options.incomplete === true);
+      setShowDeletedVehicles(false);
+      setVehicleTab("vehicles");
+      setVehicleListGroupFilter("all");
+      if (options.incomplete) setSearch("");
+    } else if (options.section === "alerts") {
+      setAlertStatusFilter(options.status || "all");
+      setAlertCategoryFilter(options.category || "all");
+      setAlertGroupFilterId(
+        options.groupId && hasAccess("groups.view") ? options.groupId : "all",
+      );
+      setAlertWorkspaceTab("events");
+    } else if (options.section === "trips" && options.period === "today") {
+      setTripPeriod("today");
+    }
+    pushDashboardLocation(options);
+    closeSidebar();
+  }
+
+  function getDashboardMiniLinkProps(options: DashboardMiniLinkOptions) {
+    return {
+      href: buildDashboardMiniLink(options),
+      onClick: (event: React.MouseEvent<HTMLAnchorElement>) => {
+        if (
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) {
+          return;
+        }
+        event.preventDefault();
+        openDashboardMiniLink(options);
+      },
+    };
   }
 
   function openVehicleProfile(device: Device) {
@@ -1209,6 +1422,10 @@ export default function Dashboard() {
     setDevices([]);
     setPositions([]);
     setSelectedDeviceId(undefined);
+    setVehicleStateFilter("all");
+    setMapGroupFilter("all");
+    setVehicleListStateFilter("all");
+    setVehicleIncompleteOnly(false);
     setAccessRole("Não disponível");
     setAccessRoleCode("");
     setAccessLoaded(false);
@@ -1233,6 +1450,9 @@ export default function Dashboard() {
     setOverviewGroupFilterId("all");
     setAlerts([]);
     setAlertsLoadError("");
+    setAlertStatusFilter("all");
+    setAlertCategoryFilter("all");
+    setAlertGroupFilterId("all");
     setTrips([]);
     setOverviewTrips([]);
     setOverviewTripsError("");
@@ -1569,15 +1789,87 @@ export default function Dashboard() {
 
   useEffect(() => {
     if (!sessionReady || !accessLoaded) return;
-    const params = new URLSearchParams(window.location.search);
-    const queryDeviceId = Number(params.get("vehicle"));
-    if (Number.isSafeInteger(queryDeviceId) && queryDeviceId > 0) {
-      setSelectedDeviceId(queryDeviceId);
-      setMapFocusRequest((request) => request + 1);
-    }
-    if (params.get("section") === "map" && hasAccess("map.view")) {
-      setActiveSection("map");
-    }
+    const syncFromLocation = () => {
+      const params = new URLSearchParams(window.location.search);
+      const queryDeviceId = Number(params.get("vehicle"));
+      if (Number.isSafeInteger(queryDeviceId) && queryDeviceId > 0) {
+        setSelectedDeviceId(queryDeviceId);
+        setMapFocusRequest((request) => request + 1);
+      }
+
+      const requestedSection = getDashboardSection(params.get("section"));
+      const section = requestedSection && canOpenSection(requestedSection)
+        ? requestedSection
+        : canOpenSection("overview")
+          ? "overview"
+          : null;
+      if (section) setActiveSection(section);
+
+      const queryState = params.get("state");
+      setVehicleStateFilter(
+        section === "map" &&
+          hasAccess("map.view") &&
+          isDashboardVehicleState(queryState)
+          ? queryState
+          : "all",
+      );
+      setVehicleListStateFilter(
+        section === "vehicles" &&
+          hasAccess("vehicles.view") &&
+          isDashboardVehicleState(queryState)
+          ? queryState
+          : "all",
+      );
+
+      const queryGroupId = params.get("group");
+      const validGroupId = queryGroupId && isUuid(queryGroupId)
+        ? queryGroupId
+        : "all";
+      setMapGroupFilter(
+        section === "map" && hasAccess("groups.view")
+          ? validGroupId
+          : "all",
+      );
+      setAlertGroupFilterId(
+        section === "alerts" && hasAccess("groups.view")
+          ? validGroupId
+          : "all",
+      );
+      setVehicleIncompleteOnly(
+        section === "vehicles" &&
+          hasAccess("vehicles.view") &&
+          params.get("incomplete") === "true",
+      );
+      setShowDeletedVehicles(false);
+      if (section === "vehicles") {
+        setVehicleTab("vehicles");
+        setVehicleListGroupFilter("all");
+        if (params.get("incomplete") === "true") setSearch("");
+      }
+
+      const status = params.get("status");
+      const category = params.get("category");
+      setAlertStatusFilter(
+        section === "alerts" &&
+          hasAccess("alerts.view") &&
+          isAlertStatusFilter(status)
+          ? status
+          : "all",
+      );
+      setAlertCategoryFilter(
+        section === "alerts" &&
+          hasAccess("alerts.view") &&
+          isOverviewAlertCategory(category)
+          ? category
+          : "all",
+      );
+      if (section === "alerts") setAlertWorkspaceTab("events");
+      if (section === "trips") setTripPeriod("today");
+    };
+
+    syncFromLocation();
+    window.addEventListener("popstate", syncFromLocation);
+    return () => window.removeEventListener("popstate", syncFromLocation);
   }, [accessLoaded, effectivePermissions, sessionReady]);
 
   useEffect(() => {
@@ -3214,6 +3506,7 @@ export default function Dashboard() {
       hasAccess("alerts.view"),
     );
     const shouldLoadAlerts = activeSection === "alerts" ||
+      (activeSection === "geofences" && hasAccess("alerts.view")) ||
       profileAlertsVisible ||
       (activeSection === "overview" &&
         (accessRoleCode === "developer" ||
@@ -3452,7 +3745,8 @@ export default function Dashboard() {
     if (!supabase ||
         !sessionReady ||
         (activeSection !== "map" &&
-          !(activeSection === "vehicles" && vehicleTab === "vehicles")) ||
+          !(activeSection === "vehicles" && vehicleTab === "vehicles") &&
+          !(activeSection === "alerts" && alertGroupFilterId !== "all")) ||
         !hasAccess("groups.view")) return;
 
     let active = true;
@@ -3498,6 +3792,7 @@ export default function Dashboard() {
       controller.abort();
     };
   }, [
+    alertGroupFilterId,
     activeSection,
     effectivePermissions,
     groupsRefreshVersion,
@@ -3895,8 +4190,19 @@ export default function Dashboard() {
       !device.plate || !device.ownerName;
     return matchesState && matchesGroup && matchesCompleteness;
   });
+  const mapScopeDevices = mapGroupFilter === "all" ||
+      !hasAccess("groups.view")
+    ? devices
+    : devices.filter((device) =>
+        vehicleGroups.some((group) =>
+          group.id === mapGroupFilter &&
+          group.vehicle_group_members?.some(
+            (member) => member.traccar_device_id === device.id,
+          ),
+        ),
+      );
   const mapSearchTerm = `${search} ${mapSearch}`.trim().toLowerCase();
-  const mapFilteredDevices = devices
+  const mapFilteredDevices = mapScopeDevices
     .filter((device) => {
       if (!mapSearchTerm) return true;
       return `${device.name} ${device.plate || ""}`
@@ -3950,6 +4256,28 @@ export default function Dashboard() {
     if (ungrouped.length) sections.push({ id: "ungrouped", name: "Sem grupo", devices: ungrouped });
     return sections.length ? sections : [{ id: "all", name: "", devices: mapFilteredDevices }];
   })();
+  const mapStateCounts = {
+    moving: mapScopeDevices.filter((device) =>
+      getVehicleDisplayState(positionsByDevice.get(device.id)) === "moving",
+    ).length,
+    parked: mapScopeDevices.filter((device) =>
+      getVehicleDisplayState(positionsByDevice.get(device.id)) === "parked",
+    ).length,
+    idle: mapScopeDevices.filter((device) =>
+      getVehicleDisplayState(positionsByDevice.get(device.id)) === "idle",
+    ).length,
+    offline: mapScopeDevices.filter((device) => {
+      const state = getVehicleDisplayState(positionsByDevice.get(device.id));
+      return state === "offline" || state === "stale" || state === "unknown";
+    }).length,
+  };
+  const mapStateLinkOptions = (state: DashboardVehicleState): DashboardMiniLinkOptions => ({
+    section: "map",
+    state,
+    ...(mapGroupFilter !== "all" && hasAccess("groups.view")
+      ? { groupId: mapGroupFilter }
+      : {}),
+  });
   const mapHasActiveFilter = vehicleStateFilter !== "all" ||
     mapGroupFilter !== "all" ||
     Boolean(mapSearchTerm);
@@ -4731,34 +5059,57 @@ export default function Dashboard() {
                 icon={<Activity size={18} />}
                 tone="green"
                 label="Em movimento"
-                value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id)) === "moving",
-                ).length}
+                value={mapStateCounts.moving}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("moving"))}
+                  >
+                    Ver no mapa
+                  </a>
+                )}
               />
               <KpiCard
                 icon={<CircleGauge size={18} />}
                 tone="navy"
                 label="Parados"
-                value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id)) === "parked",
-                ).length}
+                value={mapStateCounts.parked}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("parked"))}
+                  >
+                    Ver no mapa
+                  </a>
+                )}
               />
               <KpiCard
                 icon={<Clock3 size={18} />}
                 tone="amber"
                 label="Ociosos"
-                value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id)) === "idle",
-                ).length}
+                value={mapStateCounts.idle}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("idle"))}
+                  >
+                    Ver no mapa
+                  </a>
+                )}
               />
               <KpiCard
                 icon={<ShieldCheck size={18} />}
                 tone="red"
                 label="Offline / sem estado fiável"
-                value={devices.filter((device) => {
-                    const state = getVehicleDisplayState(positionsByDevice.get(device.id));
-                    return state === "offline" || state === "stale" || state === "unknown";
-                  }).length}
+                value={mapStateCounts.offline}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("offline"))}
+                  >
+                    Ver veículos sem estado fiável
+                  </a>
+                )}
               />
             </div>
           ) : activeSection === "vehicles" ? (
@@ -4770,17 +5121,15 @@ export default function Dashboard() {
                 label="Cadastro incompleto"
                 value={devices.filter((device) => !device.plate || !device.ownerName).length}
                 note={(
-                  <button
-                    type="button"
+                  <a
                     className="vehicle-incomplete-link"
-                    onClick={() => {
-                      setVehicleIncompleteOnly(true);
-                      setShowDeletedVehicles(false);
-                      setVehicleTab("vehicles");
-                    }}
+                    {...getDashboardMiniLinkProps({
+                      section: "vehicles",
+                      incomplete: true,
+                    })}
                   >
                     Ver veículos a completar
-                  </button>
+                  </a>
                 )}
               />
             </div>
@@ -4830,10 +5179,66 @@ export default function Dashboard() {
             </div>
           ) : activeSection === "alerts" ? (
             <div className="metrics">
-              <KpiCard icon={<CircleGauge size={18} />} label="Alertas abertos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "open").length} />
-              <KpiCard icon={<CircleGauge size={18} />} tone="amber" label="Graves" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "open" && /overspeed|harsh|geofence|alarm/i.test(alert.type)).length} />
-              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Reconhecidos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "acknowledged").length} />
-              <KpiCard icon={<ShieldCheck size={18} />} tone="navy" label="Resolvidos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "resolved").length} />
+              <KpiCard
+                icon={<CircleGauge size={18} />}
+                label="Alertas abertos"
+                value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "open").length}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      status: "open",
+                      ...(alertGroupFilterId !== "all"
+                        ? { groupId: alertGroupFilterId }
+                        : {}),
+                    })}
+                  >
+                    Ver alertas abertos
+                  </a>
+                )}
+              />
+              <KpiCard icon={<CircleGauge size={18} />} tone="amber" label="Graves" value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "open" && /overspeed|harsh|geofence|alarm/i.test(alert.type)).length} />
+              <KpiCard
+                icon={<ShieldCheck size={18} />}
+                tone="green"
+                label="Reconhecidos"
+                value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "acknowledged").length}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      status: "acknowledged",
+                      ...(alertGroupFilterId !== "all"
+                        ? { groupId: alertGroupFilterId }
+                        : {}),
+                    })}
+                  >
+                    Ver reconhecidos
+                  </a>
+                )}
+              />
+              <KpiCard
+                icon={<ShieldCheck size={18} />}
+                tone="navy"
+                label="Resolvidos"
+                value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "resolved").length}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      status: "resolved",
+                      ...(alertGroupFilterId !== "all"
+                        ? { groupId: alertGroupFilterId }
+                        : {}),
+                    })}
+                  >
+                    Ver resolvidos
+                  </a>
+                )}
+              />
             </div>
           ) : activeSection === "users" ? (
             <div className="metrics">
@@ -4846,7 +5251,27 @@ export default function Dashboard() {
             <div className="metrics">
               <KpiCard icon={<MapPinned size={18} />} label="Geocercas" value={geofencesLoading ? "Carregando" : geofences.length} />
               <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Veículos permitidos" value={devices.length} />
-              <KpiCard icon={<CircleGauge size={18} />} tone="amber" label="Com alertas" value={alerts.filter((alert) => /geofence/i.test(alert.type)).length} />
+              <KpiCard
+                icon={<CircleGauge size={18} />}
+                tone="amber"
+                label="Com alertas"
+                value={alertsLoading
+                  ? "Carregando"
+                  : alertsLoadError
+                    ? "—"
+                    : alerts.filter((alert) => /geofence/i.test(alert.type)).length}
+                note={canOpenSection("alerts") ? (
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      category: "geofence",
+                    })}
+                  >
+                    Ver alertas de geocerca
+                  </a>
+                ) : undefined}
+              />
               <KpiCard icon={<Activity size={18} />} tone="navy" label="Estado" value="Operacional" />
             </div>
           ) : null}
@@ -4904,9 +5329,26 @@ export default function Dashboard() {
                       value={dataWarning ? "—" : overviewFleetCounts.moving}
                       note={dataWarning
                         ? "Dados indisponíveis"
-                        : overviewFleetCounts.total
-                          ? `${Math.round(overviewFleetCounts.moving / overviewFleetCounts.total * 100)}% do âmbito`
-                          : "Sem veículos visíveis"}
+                        : (
+                          <>
+                            {overviewFleetCounts.total
+                              ? `${Math.round(overviewFleetCounts.moving / overviewFleetCounts.total * 100)}% do âmbito · `
+                              : "Sem veículos visíveis · "}
+                            <a
+                              className="dashboard-mini-link"
+                              {...getDashboardMiniLinkProps({
+                                section: "map",
+                                state: "moving",
+                                ...(overviewGroupFilterId !== "all" &&
+                                  hasAccess("groups.view")
+                                  ? { groupId: overviewGroupFilterId }
+                                  : {}),
+                              })}
+                            >
+                              Ver no mapa
+                            </a>
+                          </>
+                        )}
                     />
                   )}
                   {hasAccess("trips.view") && (
@@ -4925,7 +5367,20 @@ export default function Dashboard() {
                           ? "Dados indisponíveis"
                           : overviewTripsLoading
                             ? "A actualizar o relatório"
-                            : overviewScopeLabel}
+                            : (
+                              <>
+                                {overviewScopeLabel} ·{" "}
+                                <a
+                                  className="dashboard-mini-link"
+                                  {...getDashboardMiniLinkProps({
+                                    section: "trips",
+                                    period: "today",
+                                  })}
+                                >
+                                  Ver viagens de hoje
+                                </a>
+                              </>
+                            )}
                     />
                   )}
                   {hasAccess("map.view") && (
@@ -4995,7 +5450,20 @@ export default function Dashboard() {
                                   style={{ backgroundColor: segment.color }}
                                   aria-hidden="true"
                                 />
-                                <span>{segment.label}</span>
+                                <a
+                                  className="dashboard-mini-link overview-status-link"
+                                  aria-label={`Filtrar mapa: ${segment.label}`}
+                                  {...getDashboardMiniLinkProps({
+                                    section: "map",
+                                    state: segment.state,
+                                    ...(overviewGroupFilterId !== "all" &&
+                                      hasAccess("groups.view")
+                                      ? { groupId: overviewGroupFilterId }
+                                      : {}),
+                                  })}
+                                >
+                                  {segment.label}
+                                </a>
                                 <strong>{dataWarning ? "—" : segment.count}</strong>
                                 <small>
                                   {dataWarning || overviewFleetCounts.total === 0
@@ -5151,22 +5619,98 @@ export default function Dashboard() {
                   <div className="overview-alert-grid">
                     <article className="overview-alert-card critical">
                       <span><Gauge size={18} aria-hidden="true" /></span>
-                      <div><strong>Excesso de velocidade</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Excesso de velocidade</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "overspeed",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.overspeed}</b>
                     </article>
                     <article className="overview-alert-card attention">
                       <span><Power size={18} aria-hidden="true" /></span>
-                      <div><strong>Ignição (On/Off)</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Ignição (On/Off)</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "ignition",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.ignition}</b>
                     </article>
                     <article className="overview-alert-card critical">
                       <span><BatteryWarning size={18} aria-hidden="true" /></span>
-                      <div><strong>Bateria / desconexão</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Bateria / desconexão</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "batteryOrOffline",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.batteryOrOffline}</b>
                     </article>
                     <article className="overview-alert-card attention">
                       <span><MapPinned size={18} aria-hidden="true" /></span>
-                      <div><strong>Geocercas</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Geocercas</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "geofence",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.geofence}</b>
                     </article>
                   </div>
@@ -5311,11 +5855,18 @@ export default function Dashboard() {
                   {!showDeletedVehicles && (
                     <select
                       value={vehicleListStateFilter}
-                      onChange={(event) =>
-                        setVehicleListStateFilter(
-                          event.target.value as typeof vehicleListStateFilter,
-                        )
-                      }
+                      onChange={(event) => {
+                        const state = event.target.value;
+                        if (state !== "all" && !isDashboardVehicleState(state)) {
+                          return;
+                        }
+                        setVehicleListStateFilter(state);
+                        replaceDashboardLocation({
+                          section: "vehicles",
+                          ...(state !== "all" ? { state } : {}),
+                          ...(vehicleIncompleteOnly ? { incomplete: true } : {}),
+                        });
+                      }}
                       aria-label="Filtrar veículos por estado"
                     >
                       <option value="all">Todos os estados</option>
@@ -5329,7 +5880,15 @@ export default function Dashboard() {
                     <button
                       type="button"
                       className="secondary-button"
-                      onClick={() => setVehicleIncompleteOnly(false)}
+                      onClick={() => {
+                        setVehicleIncompleteOnly(false);
+                        replaceDashboardLocation({
+                          section: "vehicles",
+                          ...(vehicleListStateFilter !== "all"
+                            ? { state: vehicleListStateFilter }
+                            : {}),
+                        });
+                      }}
                     >
                       Limpar filtro de cadastro
                     </button>
@@ -5861,7 +6420,13 @@ export default function Dashboard() {
                 <div className="period-tabs">
                   <button
                     className={tripPeriod === "today" ? "active" : ""}
-                    onClick={() => setTripPeriod("today")}
+                    onClick={() => {
+                      setTripPeriod("today");
+                      replaceDashboardLocation({
+                        section: "trips",
+                        period: "today",
+                      });
+                    }}
                   >
                     Hoje
                   </button>
@@ -5869,7 +6434,10 @@ export default function Dashboard() {
                     (unlimitedTripHistory || playbackMaxDays >= 7) && (
                     <button
                       className={tripPeriod === "week" ? "active" : ""}
-                      onClick={() => setTripPeriod("week")}
+                      onClick={() => {
+                        setTripPeriod("week");
+                        replaceDashboardLocation({ section: "trips" });
+                      }}
                     >
                       7 dias
                     </button>
@@ -5879,7 +6447,10 @@ export default function Dashboard() {
                       playbackMaxDays >= tripMonthPlaybackDays) && (
                     <button
                       className={tripPeriod === "month" ? "active" : ""}
-                      onClick={() => setTripPeriod("month")}
+                      onClick={() => {
+                        setTripPeriod("month");
+                        replaceDashboardLocation({ section: "trips" });
+                      }}
                     >
                       Mês
                     </button>
@@ -5888,7 +6459,10 @@ export default function Dashboard() {
                     (unlimitedTripHistory || playbackMaxDays > 0) && (
                     <button
                       className={tripPeriod === "custom" ? "active" : ""}
-                      onClick={() => setTripPeriod("custom")}
+                      onClick={() => {
+                        setTripPeriod("custom");
+                        replaceDashboardLocation({ section: "trips" });
+                      }}
                     >
                       Personalizado
                     </button>
@@ -6458,6 +7032,92 @@ export default function Dashboard() {
                   )}
                 </section>
               )}
+              <div className="alert-filters" aria-label="Filtros de alertas">
+                {alertGroupFilterId !== "all" && (
+                  <div className="alert-filter-scope">
+                    <span>
+                      Grupo: {vehicleGroups.find(
+                        (group) => group.id === alertGroupFilterId,
+                      )?.name || "selecionado"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAlertGroupFilterId("all");
+                        replaceDashboardLocation({
+                          section: "alerts",
+                          ...(alertStatusFilter !== "all"
+                            ? { status: alertStatusFilter }
+                            : {}),
+                          ...(alertCategoryFilter !== "all"
+                            ? { category: alertCategoryFilter }
+                            : {}),
+                        });
+                      }}
+                    >
+                      Limpar grupo
+                    </button>
+                  </div>
+                )}
+                <label>
+                  Estado
+                  <select
+                    value={alertStatusFilter}
+                    onChange={(event) => {
+                      const status = event.target.value;
+                      if (!isAlertStatusFilter(status)) return;
+                      setAlertStatusFilter(status);
+                      replaceDashboardLocation({
+                        section: "alerts",
+                        ...(status !== "all" ? { status } : {}),
+                        ...(alertCategoryFilter !== "all"
+                          ? { category: alertCategoryFilter }
+                          : {}),
+                        ...(alertGroupFilterId !== "all"
+                          ? { groupId: alertGroupFilterId }
+                          : {}),
+                      });
+                    }}
+                  >
+                    <option value="all">Todos os estados</option>
+                    <option value="open">Abertos</option>
+                    <option value="acknowledged">Reconhecidos</option>
+                    <option value="resolved">Resolvidos</option>
+                  </select>
+                </label>
+                <label>
+                  Categoria
+                  <select
+                    value={alertCategoryFilter}
+                    onChange={(event) => {
+                      const category = event.target.value;
+                      if (
+                        category !== "all" &&
+                        !isOverviewAlertCategory(category)
+                      ) {
+                        return;
+                      }
+                      setAlertCategoryFilter(category);
+                      replaceDashboardLocation({
+                        section: "alerts",
+                        ...(alertStatusFilter !== "all"
+                          ? { status: alertStatusFilter }
+                          : {}),
+                        ...(category !== "all" ? { category } : {}),
+                        ...(alertGroupFilterId !== "all"
+                          ? { groupId: alertGroupFilterId }
+                          : {}),
+                      });
+                    }}
+                  >
+                    <option value="all">Todas as categorias</option>
+                    <option value="overspeed">Excesso de velocidade</option>
+                    <option value="ignition">Ignição</option>
+                    <option value="batteryOrOffline">Bateria / desconexão</option>
+                    <option value="geofence">Geocerca</option>
+                  </select>
+                </label>
+              </div>
               {alertsLoading ? (
                 <div className="section-placeholder"><p>Carregando alertas…</p></div>
               ) : alertsLoadError ? (
@@ -6490,9 +7150,33 @@ export default function Dashboard() {
                     </button>
                   )}
                 />
+              ) : filteredAlerts.length === 0 ? (
+                <EmptyState
+                  icon={<CircleGauge size={28} />}
+                  title="Sem alertas correspondentes"
+                  description="Não existem alertas para os filtros seleccionados."
+                  action={(
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => {
+                        setAlertStatusFilter("all");
+                        setAlertCategoryFilter("all");
+                        replaceDashboardLocation({
+                          section: "alerts",
+                          ...(alertGroupFilterId !== "all"
+                            ? { groupId: alertGroupFilterId }
+                            : {}),
+                        });
+                      }}
+                    >
+                      Limpar filtros
+                    </button>
+                  )}
+                />
               ) : (
                 <div className="alert-list">
-                  {alerts.map((alert) => {
+                  {filteredAlerts.map((alert) => {
                     const device = devices.find((item) => item.id === alert.device_id);
                     return (
                       <article className="alert-card" key={alert.event_id}>
@@ -7383,11 +8067,21 @@ export default function Dashboard() {
                 </label>
                 <select
                   value={vehicleStateFilter}
-                  onChange={(event) =>
-                    setVehicleStateFilter(
-                      event.target.value as typeof vehicleStateFilter,
-                    )
-                  }
+                  onChange={(event) => {
+                    const state = event.target.value;
+                    if (state !== "all" && !isDashboardVehicleState(state)) {
+                      return;
+                    }
+                    setVehicleStateFilter(state);
+                    replaceDashboardLocation({
+                      section: "map",
+                      ...(state !== "all" ? { state } : {}),
+                      ...(mapGroupFilter !== "all" &&
+                        hasAccess("groups.view")
+                        ? { groupId: mapGroupFilter }
+                        : {}),
+                    });
+                  }}
                   aria-label="Filtrar veículos por estado"
                 >
                   <option value="all">Todos os estados</option>
@@ -7399,7 +8093,17 @@ export default function Dashboard() {
                 {hasAccess("groups.view") && vehicleGroups.length > 0 && (
                   <select
                     value={mapGroupFilter}
-                    onChange={(event) => setMapGroupFilter(event.target.value)}
+                    onChange={(event) => {
+                      const groupId = event.target.value;
+                      setMapGroupFilter(groupId);
+                      replaceDashboardLocation({
+                        section: "map",
+                        ...(vehicleStateFilter !== "all"
+                          ? { state: vehicleStateFilter }
+                          : {}),
+                        ...(groupId !== "all" ? { groupId } : {}),
+                      });
+                    }}
                     aria-label="Filtrar veículos por grupo"
                   >
                     <option value="all">Todos os grupos</option>

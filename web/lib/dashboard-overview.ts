@@ -36,6 +36,8 @@ export type OverviewAlertCounts = {
   geofence: number;
 };
 
+export type OverviewAlertCategory = keyof OverviewAlertCounts;
+
 export type OverviewAttentionVehicle = {
   id: number;
   name: string;
@@ -125,6 +127,24 @@ function normalizeAlertType(value: unknown): string {
     : "";
 }
 
+export function getOverviewAlertCategory(
+  alert: Pick<OverviewAlert, "type" | "attributes">,
+): OverviewAlertCategory | null {
+  const type = normalizeAlertType(alert.type);
+  const alarm = normalizeAlertType(alert.attributes?.alarm);
+  if (type.includes("overspeed")) return "overspeed";
+  if (type.includes("ignition")) return "ignition";
+  if (
+    type.includes("deviceoffline") ||
+    type.includes("battery") ||
+    alarm.includes("battery")
+  ) {
+    return "batteryOrOffline";
+  }
+  if (type.includes("geofence")) return "geofence";
+  return null;
+}
+
 export function countOpenOverviewAlerts(alerts: OverviewAlert[]): OverviewAlertCounts {
   const counts: OverviewAlertCounts = {
     overspeed: 0,
@@ -135,19 +155,8 @@ export function countOpenOverviewAlerts(alerts: OverviewAlert[]): OverviewAlertC
 
   for (const alert of alerts) {
     if (alert.status !== "open") continue;
-    const type = normalizeAlertType(alert.type);
-    const alarm = normalizeAlertType(alert.attributes?.alarm);
-    if (type.includes("overspeed")) counts.overspeed += 1;
-    else if (type.includes("ignition")) counts.ignition += 1;
-    else if (
-      type.includes("deviceoffline") ||
-      type.includes("battery") ||
-      alarm.includes("battery")
-    ) {
-      counts.batteryOrOffline += 1;
-    } else if (type.includes("geofence")) {
-      counts.geofence += 1;
-    }
+    const category = getOverviewAlertCategory(alert);
+    if (category) counts[category] += 1;
   }
 
   return counts;
