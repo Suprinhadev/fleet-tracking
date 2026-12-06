@@ -816,6 +816,7 @@ export default function Dashboard() {
     kind: "success" | "error" | "info";
     message: string;
   } | null>(null);
+  const actionFeedbackRef = useRef<HTMLDivElement>(null);
   const [activeSection, setActiveSection] = useState<DashboardSection>("overview");
   const [accessRole, setAccessRole] = useState<string>("Carregando");
   const [accessRoleCode, setAccessRoleCode] = useState<string>("");
@@ -1239,6 +1240,29 @@ export default function Dashboard() {
     tripPlaybackSpeed,
     tripRoute.length,
   ]);
+
+  useEffect(() => {
+    if (!actionFeedback) return;
+
+    const timer = window.setTimeout(() => setActionFeedback(null), 5000);
+    const dismiss = (event: Event) => {
+      if (!(event.target instanceof Node)) return;
+      if (actionFeedbackRef.current?.contains(event.target)) return;
+      setActionFeedback(null);
+    };
+    const dismissFromKeyboard = (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      dismiss(event);
+    };
+
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", dismissFromKeyboard);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", dismissFromKeyboard);
+    };
+  }, [actionFeedback]);
 
   function showFeedback(kind: "success" | "error" | "info", message: string) {
     setActionFeedback({ kind, message });
@@ -5051,6 +5075,7 @@ export default function Dashboard() {
           {actionFeedback && (
             <div
               className={`action-feedback ${actionFeedback.kind}`}
+              ref={actionFeedbackRef}
               role={actionFeedback.kind === "error" ? "alert" : "status"}
               aria-live={actionFeedback.kind === "error" ? "assertive" : "polite"}
             >
