@@ -32,6 +32,10 @@ import {
   createGeofenceDeviceAssignmentHandler,
 } from "./geofence-routes.js";
 import {
+  createVehicleGroupHandlers,
+  type VehicleGroupRecord,
+} from "./vehicle-group-routes.js";
+import {
   getGeofencesForUser,
 } from "./geofences.js";
 import { connectTraccarSocket } from "./traccar/socket.js";
@@ -140,6 +144,24 @@ async function getVisibleGeofences(appUser: AppUser): Promise<TraccarGeofence[]>
     (query) => traccar.get<TraccarGeofence[]>("/api/geofences", query),
   );
 }
+
+async function getOrganizationTreeIds(rootOrganizationId: string): Promise<string[]> {
+  const { data: tree, error } = await supabaseAdmin.rpc(
+    "get_organization_tree",
+    { root_organization_id: rootOrganizationId },
+  );
+  if (error) throw error;
+
+  const treeRows = (tree || []) as OrganizationTreeRow[];
+  if (treeRows.some((row) => row.depth_limit_exceeded)) {
+    throw new Error("Organization hierarchy exceeds the supported depth");
+  }
+  if (!treeRows.some((row) => row.organization_id === rootOrganizationId)) {
+    return [];
+  }
+  return getOrganizationSubtreeIds(rootOrganizationId, treeRows);
+}
+
 const reportCache = new Map<string, { expiresAt: number; value: unknown }>();
 const notificationDeliveryBatchSize = 25;
 const notificationDeliveryLeaseMs = 30_000;
@@ -381,14 +403,19 @@ async function auditAction(
   entityId: string | number | null,
   userId: string,
   details: Record<string, unknown> = {},
+  organizationId?: string | null,
 ) {
-  const { data: actorProfile, error: profileError } = await supabaseAdmin
-    .from("app_profiles")
-    .select("organization_id")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (profileError) {
-    console.error("Audit actor organization lookup failed:", profileError.message);
+  let auditOrganizationId = organizationId;
+  if (organizationId === undefined) {
+    const { data: actorProfile, error: profileError } = await supabaseAdmin
+      .from("app_profiles")
+      .select("organization_id")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (profileError) {
+      console.error("Audit actor organization lookup failed:", profileError.message);
+    }
+    auditOrganizationId = actorProfile?.organization_id || null;
   }
 
   const { error } = await supabaseAdmin
@@ -398,11 +425,136 @@ async function auditAction(
       entity_type: entityType,
       entity_id: entityId === null ? null : String(entityId),
       user_id: userId,
-      organization_id: actorProfile?.organization_id || null,
+      organization_id: auditOrganizationId || null,
       details,
     });
   if (error) console.error("Audit write failed:", error.message);
 }
+
+async function getOrganizationGroupDeviceIds(
+  organizationIds: string[],
+  deviceIds: number[],
+): Promise<number[]> {
+  if (!organizationIds.length || !deviceIds.length) return [];
+  const ids = organizationIds.join(",");
+  const { data, error } = await supabaseAdmin
+    .from("fleet_vehicles")
+    .select("traccar_device_id")
+    .or(
+      `organization_id.in.(${ids}),customer_organization_id.in.(${ids})`,
+    )
+    .in("traccar_device_id", deviceIds)
+    .is("deleted_at", null);
+  if (error) throw error;
+  return [...new Set((data || [])
+    .map((vehicle) => Number(vehicle.traccar_device_id))
+    .filter((deviceId) => Number.isSafeInteger(deviceId) && deviceId > 0))];
+}
+
+const vehicleGroupHandlers = createVehicleGroupHandlers({
+  store: {
+    async list(organizationIds, organizationId) {
+      let query = supabaseAdmin
+        .from("vehicle_groups")
+        .select("*, vehicle_group_members(traccar_device_id, group_id)")
+        .order("name", { ascending: true });
+      if (organizationIds !== null) {
+        if (!organizationIds.length) return [];
+        query = query.in("organization_id", organizationIds);
+      }
+      if (organizationId) query = query.eq("organization_id", organizationId);
+      const { data, error } = await query;
+      if (error) throw error;
+      return (data || []) as VehicleGroupRecord[];
+    },
+    async get(groupId) {
+      const { data, error } = await supabaseAdmin
+        .from("vehicle_groups")
+        .select("*, vehicle_group_members(traccar_device_id, group_id)")
+        .eq("id", groupId)
+        .maybeSingle();
+      if (error) throw error;
+      return data as VehicleGroupRecord | null;
+    },
+    async findMembers(deviceIds) {
+      if (!deviceIds.length) return [];
+      const { data, error } = await supabaseAdmin
+        .from("vehicle_group_members")
+        .select("traccar_device_id, group_id")
+        .in("traccar_device_id", deviceIds);
+      if (error) throw error;
+      return (data || []).map((member) => ({
+        traccar_device_id: Number(member.traccar_device_id),
+        group_id: String(member.group_id),
+      }));
+    },
+    async create(input) {
+      const { data, error } = await supabaseAdmin
+        .from("vehicle_groups")
+        .insert(input)
+        .select("*")
+        .single();
+      if (error) throw error;
+      return data as VehicleGroupRecord;
+    },
+    async addMembers(groupId, organizationId, deviceIds) {
+      const { error } = await supabaseAdmin
+        .from("vehicle_group_members")
+        .insert(deviceIds.map((deviceId) => ({
+          organization_id: organizationId,
+          group_id: groupId,
+          traccar_device_id: deviceId,
+        })));
+      if (error) throw error;
+    },
+    async removeMembers(groupId, deviceIds) {
+      if (!deviceIds.length) return;
+      const { error } = await supabaseAdmin
+        .from("vehicle_group_members")
+        .delete()
+        .eq("group_id", groupId)
+        .in("traccar_device_id", deviceIds);
+      if (error) throw error;
+    },
+    async delete(groupId) {
+      const { error } = await supabaseAdmin
+        .from("vehicle_groups")
+        .delete()
+        .eq("id", groupId);
+      if (error) throw error;
+    },
+    async update(groupId, values) {
+      const { data, error } = await supabaseAdmin
+        .from("vehicle_groups")
+        .update(values)
+        .eq("id", groupId)
+        .select("*")
+        .maybeSingle();
+      if (error) throw error;
+      return data as VehicleGroupRecord | null;
+    },
+  },
+  async getOrganizationScope(appUser) {
+    if (appUser.role === "developer") return null;
+    if (!appUser.organizationId) return [];
+    return getOrganizationTreeIds(appUser.organizationId);
+  },
+  getOrganizationTree: getOrganizationTreeIds,
+  getOrganizationDeviceIds: getOrganizationGroupDeviceIds,
+  async getAccessibleDeviceIds(appUser, organizationIds, deviceIds) {
+    if (appUser.role === "developer") return deviceIds;
+    if (!organizationIds?.length || !deviceIds.length) return [];
+
+    const organizationDeviceIds = new Set(
+      await getOrganizationGroupDeviceIds(organizationIds, deviceIds),
+    );
+    const userDeviceIds = new Set(await getGeofenceDeviceIds(appUser) || []);
+    return deviceIds.filter((deviceId) =>
+      organizationDeviceIds.has(deviceId) && userDeviceIds.has(deviceId),
+    );
+  },
+  auditAction,
+});
 
 async function getOrganizationPlanChainData(organizationId: string) {
   const { data, error } = await supabaseAdmin.rpc(
@@ -985,34 +1137,17 @@ app.put(
 app.get(
   "/api/groups",
   requireUser,
-  requireRole("developer", "owner"),
+  requireRole("developer", "owner", "manager", "dispatcher"),
   requirePermission("groups.view"),
-  async (req, res) => {
-    const appUser = res.locals.appUser;
-    try {
-      let query = supabaseAdmin
-        .from("vehicle_groups")
-        .select("*, vehicle_group_members(traccar_device_id)")
-        .order("name", { ascending: true });
-      if (appUser.role === "owner" && appUser.organizationId) {
-        query = query.eq("organization_id", appUser.organizationId);
-      }
-      const organizationId = typeof req.query.organizationId === "string"
-        ? req.query.organizationId
-        : null;
-      if (organizationId) {
-        if (!canManageOrganization(appUser, organizationId)) {
-          return res.status(403).json({ error: "Acesso negado à organização" });
-        }
-        query = query.eq("organization_id", organizationId);
-      }
-      const { data, error } = await query;
-      if (error) throw error;
-      res.json(data || []);
-    } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
-    }
-  },
+  vehicleGroupHandlers.list,
+);
+
+app.get(
+  "/api/groups/:groupId",
+  requireUser,
+  requireRole("developer", "owner", "manager", "dispatcher"),
+  requirePermission("groups.view"),
+  vehicleGroupHandlers.get,
 );
 
 app.post(
@@ -1020,54 +1155,7 @@ app.post(
   requireUser,
   requireRole("developer", "owner"),
   requirePermission("groups.create"),
-  async (req, res) => {
-    const body = z.object({
-      organizationId: z.string().uuid(),
-      name: z.string().trim().min(2).max(100),
-      description: z.string().trim().max(500).optional(),
-      deviceIds: z.array(z.number().int().positive()).default([]),
-    }).safeParse(req.body);
-    if (!body.success) return res.status(400).json(body.error.flatten());
-    const appUser = res.locals.appUser;
-    if (!canManageOrganization(appUser, body.data.organizationId)) {
-      return res.status(403).json({ error: "Acesso negado à organização" });
-    }
-
-    try {
-      const { data: group, error } = await supabaseAdmin
-        .from("vehicle_groups")
-        .insert({
-          organization_id: body.data.organizationId,
-          name: body.data.name,
-          description: body.data.description || null,
-        })
-        .select("*")
-        .single();
-      if (error) throw error;
-
-      if (body.data.deviceIds.length) {
-        const { error: memberError } = await supabaseAdmin
-          .from("vehicle_group_members")
-          .insert(body.data.deviceIds.map((deviceId) => ({
-            organization_id: body.data.organizationId,
-            group_id: group.id,
-            traccar_device_id: deviceId,
-          })));
-        if (memberError) throw memberError;
-      }
-
-      await auditAction(
-        "vehicle_group_created",
-        "group",
-        group.id,
-        res.locals.authUser.id,
-        { organizationId: body.data.organizationId, deviceIds: body.data.deviceIds },
-      );
-      res.status(201).json(group);
-    } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
-    }
-  },
+  vehicleGroupHandlers.create,
 );
 
 app.put(
@@ -1075,53 +1163,7 @@ app.put(
   requireUser,
   requireRole("developer", "owner"),
   requirePermission("groups.edit"),
-  async (req, res) => {
-    const groupId = z.string().uuid().safeParse(req.params.groupId);
-    const body = z.object({
-      name: z.string().trim().min(2).max(100).optional(),
-      description: z.string().trim().max(500).nullable().optional(),
-    }).safeParse(req.body);
-    if (!groupId.success || !body.success) {
-      return res.status(400).json({ error: "Dados do grupo inválidos" });
-    }
-
-    try {
-      const { data: existing, error: existingError } = await supabaseAdmin
-        .from("vehicle_groups")
-        .select("organization_id")
-        .eq("id", groupId.data)
-        .maybeSingle();
-      if (existingError) throw existingError;
-      if (!existing) return res.status(404).json({ error: "Grupo não encontrado" });
-      if (!canManageOrganization(res.locals.appUser, String(existing.organization_id))) {
-        return res.status(403).json({ error: "Acesso negado ao grupo" });
-      }
-
-      const update: Record<string, unknown> = {
-        updated_at: new Date().toISOString(),
-      };
-      if (body.data.name !== undefined) update.name = body.data.name;
-      if (body.data.description !== undefined) update.description = body.data.description;
-
-      const { data, error } = await supabaseAdmin
-        .from("vehicle_groups")
-        .update(update)
-        .eq("id", groupId.data)
-        .select("*")
-        .maybeSingle();
-      if (error) throw error;
-      await auditAction(
-        "vehicle_group_updated",
-        "group",
-        groupId.data,
-        res.locals.authUser.id,
-        body.data,
-      );
-      res.json(data);
-    } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
-    }
-  },
+  vehicleGroupHandlers.update,
 );
 
 app.put(
@@ -1129,56 +1171,7 @@ app.put(
   requireUser,
   requireRole("developer", "owner"),
   requirePermission("groups.manage"),
-  async (req, res) => {
-    const groupId = z.string().uuid().safeParse(req.params.groupId);
-    const body = z.object({
-      deviceIds: z.array(z.number().int().positive()).default([]),
-    }).safeParse(req.body);
-    if (!groupId.success || !body.success) {
-      return res.status(400).json({ error: "Dados de atribuição inválidos" });
-    }
-
-    try {
-      const { data: group, error: groupError } = await supabaseAdmin
-        .from("vehicle_groups")
-        .select("organization_id")
-        .eq("id", groupId.data)
-        .maybeSingle();
-      if (groupError) throw groupError;
-      if (!group) return res.status(404).json({ error: "Grupo não encontrado" });
-      if (!canManageOrganization(res.locals.appUser, String(group.organization_id))) {
-        return res.status(403).json({ error: "Acesso negado ao grupo" });
-      }
-
-      const { error: deleteError } = await supabaseAdmin
-        .from("vehicle_group_members")
-        .delete()
-        .eq("group_id", groupId.data);
-      if (deleteError) throw deleteError;
-
-      if (body.data.deviceIds.length) {
-        const { error: insertError } = await supabaseAdmin
-          .from("vehicle_group_members")
-          .insert(body.data.deviceIds.map((deviceId) => ({
-            organization_id: group.organization_id,
-            group_id: groupId.data,
-            traccar_device_id: deviceId,
-          })));
-        if (insertError) throw insertError;
-      }
-
-      await auditAction(
-        "vehicle_group_devices_updated",
-        "group",
-        groupId.data,
-        res.locals.authUser.id,
-        { deviceIds: body.data.deviceIds },
-      );
-      res.status(204).send();
-    } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
-    }
-  },
+  vehicleGroupHandlers.replaceDevices,
 );
 
 app.post(
