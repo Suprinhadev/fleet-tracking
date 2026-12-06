@@ -10,8 +10,21 @@ import {
   getOrganizationPlanAccess,
   type OrganizationPlanChainRow,
 } from "./organization-plans.js";
+import { createApiRateLimiters } from "./rate-limit.js";
 
 const supabase = createClient(config.supabaseUrl, config.supabaseServiceRoleKey);
+const apiRateLimiters = createApiRateLimiters();
+
+function respondWithUnauthenticatedRateLimit(
+  req: Request,
+  res: Response,
+  status: number,
+  message: string,
+) {
+  return apiRateLimiters.unauthenticated(req, res, () => {
+    res.status(status).json({ error: message });
+  });
+}
 
 export type AppUser = {
   id: string;
@@ -150,13 +163,13 @@ async function getAppUser(userId: string): Promise<AppUser | null> {
 export async function requireUser(req: Request, res: Response, next: NextFunction) {
   const authorization = req.headers.authorization;
   if (!authorization?.startsWith("Bearer ")) {
-    return res.status(401).json({ error: "Missing bearer token" });
+    return respondWithUnauthenticatedRateLimit(req, res, 401, "Missing bearer token");
   }
 
   const token = authorization.slice("Bearer ".length);
   const { data, error } = await supabase.auth.getUser(token);
   if (error || !data.user) {
-    return res.status(401).json({ error: "Invalid bearer token" });
+    return respondWithUnauthenticatedRateLimit(req, res, 401, "Invalid bearer token");
   }
 
   let appUser: AppUser | null;
@@ -164,13 +177,28 @@ export async function requireUser(req: Request, res: Response, next: NextFunctio
     appUser = await getAppUser(data.user.id);
   } catch (error) {
     console.error("Could not load application access:", (error as Error).message);
-    return res.status(503).json({ error: "Could not verify application access" });
+    return respondWithUnauthenticatedRateLimit(
+      req,
+      res,
+      503,
+      "Could not verify application access",
+    );
   }
   if (!appUser || appUser.disabled) {
-    return res.status(403).json({ error: "User is disabled or not provisioned" });
+    return respondWithUnauthenticatedRateLimit(
+      req,
+      res,
+      403,
+      "User is disabled or not provisioned",
+    );
   }
   if (wasTokenRevoked(token, appUser.sessionRevokedAt)) {
-    return res.status(401).json({ error: "Session revoked; sign in again" });
+    return respondWithUnauthenticatedRateLimit(
+      req,
+      res,
+      401,
+      "Session revoked; sign in again",
+    );
   }
 
   const claims = getSessionClaims(token);
@@ -186,7 +214,12 @@ export async function requireUser(req: Request, res: Response, next: NextFunctio
         { onConflict: "id" },
       );
     if (sessionError) {
-      return res.status(503).json({ error: "Could not verify application session" });
+      return respondWithUnauthenticatedRateLimit(
+        req,
+        res,
+        503,
+        "Could not verify application session",
+      );
     }
 
     const { data: session, error: lookupError } = await supabase
@@ -196,16 +229,26 @@ export async function requireUser(req: Request, res: Response, next: NextFunctio
       .eq("user_id", data.user.id)
       .maybeSingle();
     if (lookupError) {
-      return res.status(503).json({ error: "Could not verify application session" });
+      return respondWithUnauthenticatedRateLimit(
+        req,
+        res,
+        503,
+        "Could not verify application session",
+      );
     }
     if (session?.revoked_at) {
-      return res.status(401).json({ error: "Session revoked; sign in again" });
+      return respondWithUnauthenticatedRateLimit(
+        req,
+        res,
+        401,
+        "Session revoked; sign in again",
+      );
     }
   }
 
   res.locals.authUser = data.user;
   res.locals.appUser = appUser;
-  next();
+  return apiRateLimiters.authenticated(req)(req, res, next);
 }
 
 export function requireRole(...roles: AppRole[]) {

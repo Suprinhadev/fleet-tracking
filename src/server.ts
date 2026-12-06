@@ -4,6 +4,7 @@ import helmet from "helmet";
 import { z } from "zod";
 import { config } from "./config.js";
 import { requirePermission, requireRole, requireUser, type AppUser } from "./auth.js";
+import { getTrustProxySetting } from "./rate-limit.js";
 import {
   canManageOrganization,
   canViewDevice,
@@ -63,6 +64,7 @@ import {
 
 const app = express();
 app.disable("x-powered-by");
+app.set("trust proxy", getTrustProxySetting(process.env.TRUST_PROXY));
 app.use(helmet());
 app.use(express.json({ limit: "1mb" }));
 app.use(
