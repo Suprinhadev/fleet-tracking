@@ -86,15 +86,31 @@ function escapeHtml(value: string): string {
 function getVehicleIcon(state: MapVehicle["state"], label: string, course = 0) {
   const markerState = state === "moving"
     ? "moving"
-    : state === "offline" || state === "stale" || state === "unknown"
-      ? "offline"
-      : "static";
-  const safeCourse = Number.isFinite(course) ? course : 0;
+    : state === "idle"
+      ? "idle"
+      : state === "offline" || state === "stale" || state === "unknown"
+        ? "offline"
+        : "parked";
+  const markerSymbol = markerState === "moving"
+    ? "▲"
+    : markerState === "idle"
+      ? "II"
+      : markerState === "offline"
+        ? "!"
+        : "P";
+  const stateLabel = markerState === "moving"
+    ? "Em movimento"
+    : markerState === "parked"
+      ? "Parado"
+      : markerState === "idle"
+        ? "Ocioso"
+        : "Sem estado fiável";
+  const safeCourse = markerState === "moving" && Number.isFinite(course) ? course : 0;
   return L.divIcon({
     className: "vehicle-marker",
     html: `<div class="vehicle-marker-inner ${markerState}" style="transform: rotate(${safeCourse}deg)">
-      <span></span>
-    </div><span class="vehicle-marker-label">${escapeHtml(label)}</span>`,
+      <span class="vehicle-marker-symbol">${markerSymbol}</span>
+    </div><span class="vehicle-marker-label"><strong>${escapeHtml(label)}</strong><small>${stateLabel}</small></span>`,
     iconSize: [112, 62],
     iconAnchor: [56, 31],
   });

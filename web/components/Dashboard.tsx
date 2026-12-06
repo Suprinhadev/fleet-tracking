@@ -518,6 +518,17 @@ function getVehicleDisplayStateLabel(state: VehicleDisplayState): string {
   }
 }
 
+function getVehicleStateIcon(
+  state: VehicleDisplayState | "all",
+  size = 14,
+) {
+  if (state === "moving") return <Activity size={size} aria-hidden="true" />;
+  if (state === "parked") return <CircleGauge size={size} aria-hidden="true" />;
+  if (state === "idle") return <Clock3 size={size} aria-hidden="true" />;
+  if (state === "all") return <Info size={size} aria-hidden="true" />;
+  return <WifiOff size={size} aria-hidden="true" />;
+}
+
 type Geofence = {
   id: number;
   name: string;
@@ -1167,10 +1178,10 @@ export default function Dashboard() {
     color: string;
     state: DashboardVehicleState;
   }> = [
-    { label: "Em movimento", count: overviewFleetCounts.moving, color: "#C81E2B", state: "moving" },
-    { label: "Parado", count: overviewFleetCounts.parked, color: "#16A34A", state: "parked" },
-    { label: "Ocioso", count: overviewFleetCounts.idle, color: "#D97706", state: "idle" },
-    { label: "Sem estado fiável", count: overviewFleetCounts.unavailable, color: "#A1A1AA", state: "offline" },
+    { label: "Em movimento", count: overviewFleetCounts.moving, color: "var(--status-moving)", state: "moving" },
+    { label: "Parado", count: overviewFleetCounts.parked, color: "var(--status-parked)", state: "parked" },
+    { label: "Ocioso", count: overviewFleetCounts.idle, color: "var(--status-idle)", state: "idle" },
+    { label: "Sem estado fiável", count: overviewFleetCounts.unavailable, color: "var(--status-unreliable)", state: "offline" },
   ];
   let donutProgress = 0;
   const overviewDonutGradient = overviewFleetCounts.total === 0
@@ -4628,6 +4639,7 @@ export default function Dashboard() {
         plate={device.plate}
         state={state}
         stateLabel={getVehicleDisplayStateLabel(state)}
+        stateIcon={getVehicleStateIcon(state)}
         speedKmh={speedKmh}
         lastUpdate={positionTime ? formatRelativeTime(positionTime) : "—"}
         address={position?.address}
@@ -5057,12 +5069,12 @@ export default function Dashboard() {
             <div className="metrics">
               <KpiCard
                 icon={<Activity size={18} />}
-                tone="green"
+                tone="moving"
                 label="Em movimento"
                 value={mapStateCounts.moving}
                 note={(
                   <a
-                    className="dashboard-mini-link"
+                    className="dashboard-mini-link status-moving"
                     {...getDashboardMiniLinkProps(mapStateLinkOptions("moving"))}
                   >
                     Ver no mapa
@@ -5071,12 +5083,12 @@ export default function Dashboard() {
               />
               <KpiCard
                 icon={<CircleGauge size={18} />}
-                tone="navy"
+                tone="parked"
                 label="Parados"
                 value={mapStateCounts.parked}
                 note={(
                   <a
-                    className="dashboard-mini-link"
+                    className="dashboard-mini-link status-parked"
                     {...getDashboardMiniLinkProps(mapStateLinkOptions("parked"))}
                   >
                     Ver no mapa
@@ -5085,12 +5097,12 @@ export default function Dashboard() {
               />
               <KpiCard
                 icon={<Clock3 size={18} />}
-                tone="amber"
+                tone="idle"
                 label="Ociosos"
                 value={mapStateCounts.idle}
                 note={(
                   <a
-                    className="dashboard-mini-link"
+                    className="dashboard-mini-link status-idle"
                     {...getDashboardMiniLinkProps(mapStateLinkOptions("idle"))}
                   >
                     Ver no mapa
@@ -5098,13 +5110,13 @@ export default function Dashboard() {
                 )}
               />
               <KpiCard
-                icon={<ShieldCheck size={18} />}
-                tone="red"
+                icon={<WifiOff size={18} />}
+                tone="unreliable"
                 label="Offline / sem estado fiável"
                 value={mapStateCounts.offline}
                 note={(
                   <a
-                    className="dashboard-mini-link"
+                    className="dashboard-mini-link status-unreliable"
                     {...getDashboardMiniLinkProps(mapStateLinkOptions("offline"))}
                   >
                     Ver veículos sem estado fiável
@@ -5286,15 +5298,23 @@ export default function Dashboard() {
                   <p>Posição da frota, viagens e alertas reais do sistema.</p>
                 </div>
                 <div className="overview-command-stats">
-                  <div>
+                  <div className="moving">
+                    <Activity size={17} aria-hidden="true" />
                     <strong>{dataWarning ? "—" : overviewFleetCounts.moving}</strong>
                     <span>Em movimento</span>
                   </div>
-                  <div>
-                    <strong>{dataWarning ? "—" : overviewFleetCounts.parked + overviewFleetCounts.idle}</strong>
+                  <div className="parked">
+                    <CircleGauge size={17} aria-hidden="true" />
+                    <strong>{dataWarning ? "—" : overviewFleetCounts.parked}</strong>
                     <span>Parados</span>
                   </div>
-                  <div>
+                  <div className="idle">
+                    <Clock3 size={17} aria-hidden="true" />
+                    <strong>{dataWarning ? "—" : overviewFleetCounts.idle}</strong>
+                    <span>Ociosos</span>
+                  </div>
+                  <div className="unreliable">
+                    <WifiOff size={17} aria-hidden="true" />
                     <strong>{dataWarning ? "—" : overviewFleetCounts.unavailable}</strong>
                     <span>Sem estado fiável</span>
                   </div>
@@ -5324,6 +5344,7 @@ export default function Dashboard() {
                   {hasAccess("map.view") && (
                     <KpiCard
                       variant="overview"
+                      tone="moving"
                       icon={<Activity size={20} />}
                       label="Em movimento"
                       value={dataWarning ? "—" : overviewFleetCounts.moving}
@@ -5335,7 +5356,7 @@ export default function Dashboard() {
                               ? `${Math.round(overviewFleetCounts.moving / overviewFleetCounts.total * 100)}% do âmbito · `
                               : "Sem veículos visíveis · "}
                             <a
-                              className="dashboard-mini-link"
+                              className="dashboard-mini-link status-moving"
                               {...getDashboardMiniLinkProps({
                                 section: "map",
                                 state: "moving",
@@ -5446,12 +5467,13 @@ export default function Dashboard() {
                             {overviewStatusSegments.map((segment) => (
                               <li key={segment.label}>
                                 <span
-                                  className="overview-status-dot"
-                                  style={{ backgroundColor: segment.color }}
+                                  className={`overview-status-icon ${segment.state === "offline" ? "unreliable" : segment.state}`}
                                   aria-hidden="true"
-                                />
+                                >
+                                  {getVehicleStateIcon(segment.state)}
+                                </span>
                                 <a
-                                  className="dashboard-mini-link overview-status-link"
+                                  className={`dashboard-mini-link overview-status-link ${segment.state === "offline" ? "status-unreliable" : `status-${segment.state}`}`}
                                   aria-label={`Filtrar mapa: ${segment.label}`}
                                   {...getDashboardMiniLinkProps({
                                     section: "map",
@@ -5853,7 +5875,9 @@ export default function Dashboard() {
                     </select>
                   )}
                   {!showDeletedVehicles && (
-                    <select
+                    <div className={`state-filter-control ${vehicleListStateFilter !== "all" ? vehicleListStateFilter : ""}`}>
+                      {getVehicleStateIcon(vehicleListStateFilter)}
+                      <select
                       value={vehicleListStateFilter}
                       onChange={(event) => {
                         const state = event.target.value;
@@ -5874,7 +5898,8 @@ export default function Dashboard() {
                       <option value="parked">Parado</option>
                       <option value="idle">Ocioso</option>
                       <option value="offline">Offline / sem dados actuais</option>
-                    </select>
+                      </select>
+                    </div>
                   )}
                   {vehicleIncompleteOnly && (
                     <button
@@ -7994,6 +8019,11 @@ export default function Dashboard() {
                     ? getVehicleDisplayState(selectedPosition)
                     : "unknown"}`}
                 >
+                  {getVehicleStateIcon(
+                    selectedDevice
+                      ? getVehicleDisplayState(selectedPosition)
+                      : "unknown",
+                  )}
                   {selectedDevice
                     ? getVehicleDisplayStateLabel(
                         getVehicleDisplayState(selectedPosition),
@@ -8065,7 +8095,9 @@ export default function Dashboard() {
                     aria-label="Pesquisar veículos no mapa"
                   />
                 </label>
-                <select
+                <div className={`state-filter-control ${vehicleStateFilter !== "all" ? vehicleStateFilter : ""}`}>
+                  {getVehicleStateIcon(vehicleStateFilter)}
+                  <select
                   value={vehicleStateFilter}
                   onChange={(event) => {
                     const state = event.target.value;
@@ -8089,7 +8121,8 @@ export default function Dashboard() {
                   <option value="parked">Parado</option>
                   <option value="idle">Ocioso</option>
                   <option value="offline">Offline / sem dados actuais</option>
-                </select>
+                  </select>
+                </div>
                 {hasAccess("groups.view") && vehicleGroups.length > 0 && (
                   <select
                     value={mapGroupFilter}
@@ -8176,7 +8209,7 @@ export default function Dashboard() {
                               {device.plate || "Sem matrícula"}
                             </span>
                             <span className={`device-state-label ${state}`}>
-                              <i aria-hidden="true" />
+                              {getVehicleStateIcon(state)}
                               {state === "stale"
                                 ? "Sem estado actual"
                                 : getVehicleDisplayStateLabel(state)}
@@ -8279,6 +8312,8 @@ export default function Dashboard() {
                   warning: profilePositionWarning,
                 }}
                 stateLabel={getVehicleDisplayStateLabel(profileVehicleState)}
+                state={profileVehicleState}
+                stateIcon={getVehicleStateIcon(profileVehicleState)}
                 trips={profileTrips}
                 tripsLoading={tripsLoading}
                 tripsError={tripsLoadError}
