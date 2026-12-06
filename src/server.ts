@@ -20,7 +20,10 @@ import {
 } from "./organization-plans.js";
 import { getEngineStopSafetyError } from "./commands.js";
 import { AlertStoreError } from "./alert-status.js";
-import { redactAuditDetails } from "./audit.js";
+import {
+  buildAuditVisibilityFilter,
+  createAuditHandler,
+} from "./audit-routes.js";
 import { TraccarClient } from "./traccar/client.js";
 import {
   createGeofenceCreateHandler,
@@ -47,7 +50,6 @@ import {
 } from "./notifications.js";
 import { getNotificationDeliveryFailureUpdate } from "./notification-delivery.js";
 import {
-  auditQuerySchema,
   positionQuerySchema,
   reportRangeQuerySchema,
   summaryQuerySchema,
@@ -1864,97 +1866,82 @@ app.post(
   },
 );
 
-app.get("/api/audit", requireUser, requireRole("developer", "owner"), requirePermission("audit.view"), async (req, res) => {
-  const parsed = auditQuerySchema.safeParse(req.query);
-  if (!parsed.success) {
-    return res.status(400).json({ error: "Filtros de auditoria inválidos." });
-  }
-
-  try {
-    const appUser = res.locals.appUser;
-    let query = supabaseAdmin
-      .from("action_audit")
-      .select(
-        "id, action, entity_type, entity_id, user_id, details, created_at, organization_id",
-        { count: "exact" },
+app.get(
+  "/api/audit",
+  requireUser,
+  requireRole("developer", "owner", "manager", "dispatcher"),
+  requirePermission("audit.view"),
+  createAuditHandler({
+    getOwnerOrganizationIds: async (organizationId) => {
+      const { data, error } = await supabaseAdmin.rpc(
+        "get_organization_tree",
+        { root_organization_id: organizationId },
       );
-    if (parsed.data.from) query = query.gte("created_at", parsed.data.from);
-    if (parsed.data.to) query = query.lte("created_at", parsed.data.to);
-    if (parsed.data.entity) query = query.eq("entity_type", parsed.data.entity);
-    if (appUser.role === "owner") {
-      const filters = [`user_id.eq.${appUser.id}`];
-      if (appUser.organizationId) {
-        const { data: organizationTree, error: treeError } = await supabaseAdmin.rpc(
-          "get_organization_tree",
-          { root_organization_id: appUser.organizationId },
-        );
-        if (treeError) throw treeError;
-        const treeRows = (organizationTree || []) as OrganizationTreeRow[];
-        if (
-          treeRows.some((row) => row.depth_limit_exceeded) ||
-          !treeRows.some((row) => row.organization_id === appUser.organizationId)
-        ) {
-          throw new Error("Hierarquia da organização inválida para consulta de auditoria.");
-        }
-        const organizationIds = getOrganizationSubtreeIds(
-          appUser.organizationId,
-          treeRows,
-        );
-        if (organizationIds.length) {
-          filters.unshift(`organization_id.in.(${organizationIds.join(",")})`);
-        }
+      if (error) throw error;
+      const treeRows = (data || []) as OrganizationTreeRow[];
+      if (
+        treeRows.some((row) => row.depth_limit_exceeded) ||
+        !treeRows.some((row) => row.organization_id === organizationId)
+      ) {
+        throw new Error("Hierarquia da organização inválida para consulta de auditoria.");
       }
-      query = query.or(filters.join(","));
-    }
-
-    const offset = (parsed.data.page - 1) * parsed.data.pageSize;
-    const { data, error, count } = await query
-      .order("created_at", { ascending: false })
-      .range(offset, offset + parsed.data.pageSize - 1);
-    if (error) throw error;
-
-    const rows = data || [];
-    const userIds = [...new Set(
-      rows
-        .map((entry) => entry.user_id)
-        .filter((userId): userId is string => typeof userId === "string"),
-    )];
-    let displayNameByUserId = new Map<string, string>();
-    if (userIds.length) {
-      const { data: profiles, error: profilesError } = await supabaseAdmin
+      return getOrganizationSubtreeIds(organizationId, treeRows);
+    },
+    getAlertEventIds: async (deviceIds) => {
+      const eventIds = new Set<number>();
+      const pageSize = 1000;
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error } = await supabaseAdmin
+          .from("alerts")
+          .select("event_id")
+          .in("device_id", deviceIds)
+          .order("event_id", { ascending: true })
+          .range(offset, offset + pageSize - 1);
+        if (error) throw error;
+        const rows = data || [];
+        for (const row of rows) {
+          const eventId = Number(row.event_id);
+          if (Number.isSafeInteger(eventId) && eventId > 0) {
+            eventIds.add(eventId);
+          }
+        }
+        if (rows.length < pageSize) break;
+      }
+      return [...eventIds];
+    },
+    listAuditPage: async (scope, filters, offset) => {
+      let query = supabaseAdmin
+        .from("action_audit")
+        .select(
+          "id, action, entity_type, entity_id, user_id, details, created_at, organization_id",
+          { count: "exact" },
+        );
+      if (scope.kind !== "global") {
+        query = query.or(buildAuditVisibilityFilter(scope));
+      }
+      if (filters.from) query = query.gte("created_at", filters.from);
+      if (filters.to) query = query.lte("created_at", filters.to);
+      if (filters.entity) query = query.eq("entity_type", filters.entity);
+      const { data, error, count } = await query
+        .order("created_at", { ascending: false })
+        .range(offset, offset + filters.pageSize - 1);
+      if (error) throw error;
+      return { rows: data || [], count: count || 0 };
+    },
+    getActorDisplayNames: async (userIds) => {
+      const { data, error } = await supabaseAdmin
         .from("app_profiles")
         .select("user_id, display_name")
         .in("user_id", userIds);
-      if (profilesError) throw profilesError;
-      displayNameByUserId = new Map(
-        (profiles || [])
+      if (error) throw error;
+      return new Map(
+        (data || [])
           .filter((profile) => typeof profile.display_name === "string")
           .map((profile) => [profile.user_id, profile.display_name as string]),
       );
-    }
-
-    res.json({
-      entries: rows.map((entry) => ({
-        id: entry.id,
-        action: entry.action,
-        entity_type: entry.entity_type,
-        entity_id: entry.entity_id,
-        user_id: entry.user_id,
-        actor_display_name: entry.user_id
-          ? displayNameByUserId.get(entry.user_id) || null
-          : null,
-        details: redactAuditDetails(entry.details),
-        created_at: entry.created_at,
-      })),
-      page: parsed.data.page,
-      pageSize: parsed.data.pageSize,
-      total: count || 0,
-      totalPages: Math.ceil((count || 0) / parsed.data.pageSize),
-    });
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
-});
+    },
+  }),
+);
 
 app.get("/api/notifications", requireUser, requirePermission("alerts.view"), async (_req, res) => {
   try {
