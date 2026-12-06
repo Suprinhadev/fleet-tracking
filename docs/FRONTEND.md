@@ -123,7 +123,7 @@ Só aparece na navegação para `developer`/`owner`; identifica o responsável, 
 
 ## Loading, erros e feedback
 
-Cada secção mantém estados próprios de loading. Erros são exibidos em banners/placeholders ou feedback toast. Os toasts de sucesso, informação e erro partilham o mesmo aspecto no canto inferior direito, fecham com X, após cinco segundos ou quando o utilizador interage com outra opção. A função `apiFailureMessage` tenta extrair `{error}` ou texto da resposta.
+Cada secção mantém estados próprios de loading. Erros são exibidos em banners/placeholders ou feedback toast. Os toasts partilham estrutura e comportamento no canto inferior direito, fecham com X, após cinco segundos ou quando o utilizador interage com outra opção. Sucesso usa verde, erro usa vermelho de estado distinto da marca e informação usa tons neutros, com texto contrastante. A função `apiFailureMessage` tenta extrair `{error}` ou texto da resposta.
 
 ## Formulários
 
