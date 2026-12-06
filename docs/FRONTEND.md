@@ -41,6 +41,10 @@ A aplicação usa `/` e `/dashboard` como entradas para o mesmo `Dashboard`; a n
 
 Não existem rotas Next.js separadas para cada módulo.
 
+Os mini-links usam parâmetros permitidos em `/?section=...`: `state` para o mapa/lista de veículos, `group` para mapa e alertas, `incomplete=true` para cadastro incompleto, `status`/`category` para alertas e `period=today` para viagens. A secção e cada filtro só são aplicados quando o utilizador tem a permissão correspondente; grupos também exigem `groups.view`. Filtros inválidos ou sem permissão são ignorados. Os dados continuam sujeitos ao escopo e à autorização da API. A navegação interna mantém a URL actualizada e o botão Voltar restaura a secção anterior; links abertos directamente passam pela mesma validação.
+
+O destino de viagens mantém a seleção por veículo já existente; o indicador agregado de distância da Visão geral não altera esse escopo.
+
 A ficha do veículo abre num drawer/modal a partir da lista ou do cartão rápido do mapa, sem navegar para uma página própria. Mantém os separadores de Resumo, Viagens, Alertas e Auditoria conforme as permissões efectivas e permite imprimir/guardar a ficha como PDF.
 
 As definições da plataforma são apenas de leitura e exclusivas do Programador. Mostram os estados da API, da sessão autenticada, dos canais de email/WhatsApp e das verificações reais de Traccar/base de dados; não mostram valores secretos ou URLs e não afirmam que os envios de email/WhatsApp foram entregues.
