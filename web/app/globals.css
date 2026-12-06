@@ -814,16 +814,24 @@ button { cursor: pointer; }
 
 .overview-link:hover { background: #fee2e2; }
 
-.dashboard-mini-link {
-  color: #b91c1c;
-  font-weight: 800;
-  text-decoration: underline;
+.dashboard-mini-link,
+.vehicle-incomplete-link {
+  color: #a64b55;
+  font-weight: 500;
+  text-decoration: none;
   text-underline-offset: 2px;
 }
 
-.dashboard-mini-link:hover { color: var(--red); }
+.dashboard-mini-link:hover,
+.dashboard-mini-link:focus-visible,
+.vehicle-incomplete-link:hover,
+.vehicle-incomplete-link:focus-visible {
+  color: var(--red);
+  text-decoration: underline;
+}
 
-.dashboard-mini-link:focus-visible {
+.dashboard-mini-link:focus-visible,
+.vehicle-incomplete-link:focus-visible {
   border-radius: 2px;
   outline: 2px solid var(--red);
   outline-offset: 2px;
@@ -3108,11 +3116,8 @@ button { cursor: pointer; }
   border: 0;
   padding: 3px 0 0;
   background: transparent;
-  color: var(--red);
   font-size: 12px;
-  font-weight: 800;
   text-align: left;
-  text-decoration: none;
   cursor: pointer;
 }
 
