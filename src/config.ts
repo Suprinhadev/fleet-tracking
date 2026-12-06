@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { parseCorsOrigins } from "./cors.js";
 
 const required = (name: string): string => {
   const value = process.env[name];
@@ -8,10 +9,7 @@ const required = (name: string): string => {
 
 export const config = {
   port: Number(process.env.PORT || 3000),
-  corsOrigins: (process.env.CORS_ORIGINS || "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean),
+  corsOrigins: parseCorsOrigins(process.env.CORS_ORIGINS),
   traccarUrl: required("TRACCAR_API_URL").replace(/\/$/, ""),
   traccarEmail: required("TRACCAR_EMAIL"),
   traccarPassword: required("TRACCAR_PASSWORD"),
