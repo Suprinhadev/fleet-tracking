@@ -880,6 +880,7 @@ export default function Dashboard() {
   const [recoverySent, setRecoverySent] = useState(false);
   const [passwordVisible, setPasswordVisible] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
+  const speedLimitMutationsRef = useRef(new Map<number, number>());
   const [deletedVehicles, setDeletedVehicles] = useState<Device[]>([]);
   const [showDeletedVehicles, setShowDeletedVehicles] = useState(false);
   const [positions, setPositions] = useState<Position[]>([]);
@@ -1851,6 +1852,7 @@ export default function Dashboard() {
     }
 
     const load = async () => {
+      const speedLimitMutations = new Map(speedLimitMutationsRef.current);
       setDataRefreshing(true);
       try {
         const { data: sessionData } = await supabase.auth.getSession();
@@ -1901,7 +1903,13 @@ export default function Dashboard() {
             ? allDeviceList.filter((device) => Boolean(device.deletedAt))
             : [],
         );
-        setDevices(deviceList);
+        setDevices((current) => deviceList.map((device) => {
+          if (speedLimitMutations.get(device.id) === speedLimitMutationsRef.current.get(device.id)) {
+            return device;
+          }
+          const previous = current.find((item) => item.id === device.id);
+          return previous ? { ...device, speedLimitKmh: previous.speedLimitKmh } : device;
+        }));
         const accessibleDeviceIds = new Set(deviceList.map((device) => device.id));
         const accessiblePositions = canViewVehicles
           ? positionList.filter((position) =>
@@ -2100,7 +2108,12 @@ export default function Dashboard() {
             if (message.devices?.length) {
               setDevices((current) => {
                 const map = new Map(current.map((device) => [device.id, device]));
-                for (const device of message.devices || []) map.set(device.id, device);
+                for (const device of message.devices || []) {
+                  const previous = map.get(device.id);
+                  map.set(device.id, previous && device.speedLimitKmh === undefined
+                    ? { ...device, speedLimitKmh: previous.speedLimitKmh }
+                    : device);
+                }
                 return Array.from(map.values());
               });
             }
@@ -2720,14 +2733,14 @@ export default function Dashboard() {
       deviceId <= 0 ||
       !device ||
       (!removeLimit &&
-        (parsedLimit === null ||
-          !Number.isInteger(parsedLimit) ||
+        parsedLimit !== null &&
+        (!Number.isInteger(parsedLimit) ||
           parsedLimit < 1 ||
           parsedLimit > 300))
     ) {
       setSpeedRuleFeedback({
         kind: "error",
-        message: "Escolha um veículo e indique um limite inteiro entre 1 e 300 km/h.",
+        message: "Escolha um veículo e indique um limite inteiro entre 1 e 300 km/h ou deixe o campo vazio.",
       });
       return;
     }
@@ -2772,6 +2785,10 @@ export default function Dashboard() {
         );
       }
 
+      speedLimitMutationsRef.current.set(
+        deviceId,
+        (speedLimitMutationsRef.current.get(deviceId) ?? 0) + 1,
+      );
       setDevices((current) => current.map((item) =>
         item.id === deviceId
           ? { ...item, speedLimitKmh: updatedLimit }
@@ -2781,7 +2798,7 @@ export default function Dashboard() {
       setSpeedRuleFormOpen(false);
       setSpeedRuleFeedback({
         kind: "success",
-        message: removeLimit
+        message: updatedLimit === null
           ? "Limite removido."
           : "Regra de excesso de velocidade guardada.",
       });
@@ -7210,7 +7227,7 @@ export default function Dashboard() {
           ) : activeSection === "alerts" ? (
             <div
               className={`alert-layout ${
-                alertWorkspaceTab === "rules" && canManageVehicleSpeedRules()
+                alertWorkspaceTab === "rules"
                   ? "rules-active"
                   : ""
               }`}
@@ -7225,7 +7242,6 @@ export default function Dashboard() {
                 >
                   Ocorrências
                 </button>
-                {canManageVehicleSpeedRules() && (
                   <button
                     type="button"
                     role="tab"
@@ -7233,25 +7249,27 @@ export default function Dashboard() {
                     className={alertWorkspaceTab === "rules" ? "active" : ""}
                     onClick={() => setAlertWorkspaceTab("rules")}
                   >
-                    Regras configuradas
+                    Limite de velocidade
                   </button>
-                )}
               </div>
-              {alertWorkspaceTab === "rules" && canManageVehicleSpeedRules() && (
+              {alertWorkspaceTab === "rules" && (
                 <section className="speed-rule-workspace" aria-labelledby="speed-rule-heading">
                   <header className="speed-rule-header">
                     <div>
                       <h2 id="speed-rule-heading">Limites de velocidade</h2>
-                      <p>Configure um limite por veículo, entre 1 e 300 km/h.</p>
+                      <p>Limite individual entre 1 e 300 km/h. Outros limites do Traccar podem aplicar-se.</p>
+                      {!canManageVehicleSpeedRules() && <p>Modo apenas leitura: sem permissão para alterar limites.</p>}
                     </div>
+                    {canManageVehicleSpeedRules() && hasAccess("vehicles.view") && (
                     <button
                       type="button"
                       className="primary-button"
                       disabled={devices.every((device) => device.deletedAt)}
                       onClick={() => openSpeedRuleForm()}
                     >
-                      Criar alerta
+                      Configurar limite
                     </button>
+                    )}
                   </header>
                   {speedRuleFeedback && (
                     <p
@@ -7262,7 +7280,10 @@ export default function Dashboard() {
                       {speedRuleFeedback.message}
                     </p>
                   )}
-                  {speedRuleFormOpen && (
+                  {hasAccess("vehicles.view") && dataWarning && devices.length > 0 && (
+                    <p role="alert">{dataWarning} Os limites apresentados podem estar desatualizados.</p>
+                  )}
+                  {speedRuleFormOpen && canManageVehicleSpeedRules() && hasAccess("vehicles.view") && (
                     <form
                       className="speed-rule-form"
                       onSubmit={(event) => {
@@ -7306,8 +7327,9 @@ export default function Dashboard() {
                           step={1}
                           value={speedRuleValue}
                           onChange={(event) => setSpeedRuleValue(event.target.value)}
-                          required
+                          placeholder="Sem limite configurado"
                         />
+                        <small>Deixe vazio para remover o limite individual.</small>
                       </label>
                       <div className="speed-rule-form-actions">
                         {devices.find((device) =>
@@ -7340,17 +7362,24 @@ export default function Dashboard() {
                       </div>
                     </form>
                   )}
-                  {devices.some((device) => !device.deletedAt && device.speedLimitKmh != null) ? (
+                  {!hasAccess("vehicles.view") ? (
+                    <p>Não tem permissão para consultar veículos.</p>
+                  ) : dataWarning && devices.length === 0 ? (
+                    <p role="alert">{dataWarning}</p>
+                  ) : lastDataUpdatedAt === null && devices.length === 0 ? (
+                    <p>A carregar veículos…</p>
+                  ) : devices.some((device) => !device.deletedAt) ? (
                     <div className="alert-list">
                       {devices.filter((device) =>
-                        !device.deletedAt && device.speedLimitKmh != null,
+                        !device.deletedAt,
                       ).map((device) => (
                         <article className="alert-card" key={device.id}>
                           <div className="alert-main">
                             <strong>{device.plate || device.name}</strong>
-                            <span>{device.speedLimitKmh} km/h</span>
+                            <span>{device.speedLimitKmh == null ? "Sem limite configurado" : `${device.speedLimitKmh} km/h`}</span>
                           </div>
-                          <span className="alert-status acknowledged">Configurado</span>
+                          <span className="alert-status acknowledged">{device.speedLimitKmh == null ? "Sem limite" : "Configurado"}</span>
+                          {canManageVehicleSpeedRules() && (
                           <div className="alert-actions">
                             <button
                               type="button"
@@ -7359,15 +7388,14 @@ export default function Dashboard() {
                               Editar
                             </button>
                           </div>
+                          )}
                         </article>
                       ))}
                     </div>
                   ) : (
                     <div className="section-placeholder compact">
                       <p>
-                        {devices.some((device) => !device.deletedAt)
-                          ? "Sem regras de velocidade configuradas."
-                          : "Não há veículos disponíveis para configurar."}
+                        Não há veículos disponíveis.
                       </p>
                     </div>
                   )}

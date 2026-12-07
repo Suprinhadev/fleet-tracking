@@ -2851,6 +2851,11 @@ button { cursor: pointer; }
   display: grid;
   align-content: start;
   gap: 14px;
+  min-width: 0;
+}
+
+.speed-rule-workspace .alert-card {
+  min-width: 0;
 }
 
 .alert-layout.rules-active > :not(.section-tabs):not(.speed-rule-workspace) {
@@ -2898,7 +2903,9 @@ button { cursor: pointer; }
 .speed-rule-form input,
 .speed-rule-form select {
   width: 100%;
+  min-width: 0;
   min-height: 42px;
+  box-sizing: border-box;
   border: 1px solid var(--line);
   border-radius: 9px;
   padding: 0 11px;
