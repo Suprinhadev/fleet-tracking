@@ -2944,6 +2944,8 @@ button { cursor: pointer; }
   gap: 3px;
 }
 
+.alert-main { min-width: 0; overflow-wrap: anywhere; }
+
 .alert-main strong,
 .user-main strong {
   color: var(--navy);
@@ -4593,7 +4595,7 @@ button { cursor: pointer; }
   .user-card-actions { grid-column: 2 / -1; }
   .user-device-count { display: none; }
   .alert-card { grid-template-columns: 1fr auto; }
-  .alert-actions { grid-column: 1 / -1; }
+  .alert-actions { grid-column: 1 / -1; flex-wrap: wrap; }
   .geofence-layout { grid-template-columns: 1fr; }
   .audit-card { grid-template-columns: 38px minmax(0, 1fr); }
   .audit-card time { grid-column: 2; }

@@ -612,6 +612,84 @@ function getAuditEntityLabel(entityType: string): string {
   return auditEntityLabels[entityType] || entityType;
 }
 
+const alertTypeLabels = new Map([
+  ["overspeed", "Excesso de velocidade"],
+  ["deviceOverspeed", "Excesso de velocidade"],
+  ["ignitionOn", "Ignição ligada"],
+  ["ignitionOff", "Ignição desligada"],
+  ["deviceOffline", "Dispositivo desconectado"],
+  ["deviceOnline", "Dispositivo conectado"],
+  ["geofenceEnter", "Entrada na geocerca"],
+  ["geofenceExit", "Saída da geocerca"],
+  ["alarm", "Alarme"],
+]);
+
+function createLiveRefreshQueue(
+  load: () => Promise<number[] | null>,
+  onUnconfirmed: () => void,
+) {
+  const pending = new Map<number, number>();
+  let running = false;
+  let queued = false;
+  let stopped = false;
+  let timer: number | undefined;
+
+  const schedule = (delay: number) => {
+    if (stopped || timer !== undefined) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      void run();
+    }, delay);
+  };
+  const run = async () => {
+    if (stopped) return;
+    if (running) {
+      queued = true;
+      return;
+    }
+    running = true;
+    const requested = Array.from(pending.keys());
+    const found = await load();
+    running = false;
+    if (stopped) return;
+    let unconfirmed = false;
+    for (const id of requested) {
+      const attempts = pending.get(id);
+      if (attempts === undefined) continue;
+      if (found === null || found.includes(id)) pending.delete(id);
+      else if (attempts >= 4) {
+        pending.delete(id);
+        unconfirmed = true;
+      } else pending.set(id, attempts + 1);
+    }
+    if (unconfirmed) onUnconfirmed();
+    if (queued) {
+      queued = false;
+      schedule(0);
+    } else if (pending.size) {
+      schedule(1500);
+    }
+  };
+  return {
+    refresh: () => void run(),
+    notify: (events: unknown[]) => {
+      for (const event of events) {
+        if (!event || typeof event !== "object") continue;
+        const id: unknown = Reflect.get(event, "id");
+        if (typeof id === "number" && Number.isSafeInteger(id) && id > 0 && !pending.has(id)) {
+          pending.set(id, 0);
+        }
+      }
+      if (running) queued = true;
+      else schedule(250);
+    },
+    stop: () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    },
+  };
+}
+
 type NotificationEntry = {
   id: number;
   event_id: number | null;
@@ -873,6 +951,8 @@ export default function Dashboard() {
   const [alertsLoading, setAlertsLoading] = useState(false);
   const [alertsLoadError, setAlertsLoadError] = useState("");
   const [alertsRefreshVersion, setAlertsRefreshVersion] = useState(0);
+  const alertLiveRefreshRef = useRef<((events: unknown[]) => void) | null>(null);
+  const alertMutationRef = useRef(0);
   const [alertStatusFilter, setAlertStatusFilter] =
     useState<AlertStatusFilter>("all");
   const [alertCategoryFilter, setAlertCategoryFilter] =
@@ -965,6 +1045,8 @@ export default function Dashboard() {
   const [notificationsLoading, setNotificationsLoading] = useState(true);
   const [notificationsLoadError, setNotificationsLoadError] = useState("");
   const [notificationsRefreshVersion, setNotificationsRefreshVersion] = useState(0);
+  const notificationLiveRefreshRef = useRef<((events: unknown[]) => void) | null>(null);
+  const notificationMutationRef = useRef(0);
   const [notificationOpen, setNotificationOpen] = useState(false);
   const [platformApiStatus, setPlatformApiStatus] = useState<PlatformCheckStatus>("idle");
   const [platformApiMessage, setPlatformApiMessage] = useState("");
@@ -2029,12 +2111,18 @@ export default function Dashboard() {
               );
             }
 
-            if (message.events?.length && "Notification" in window) {
-              for (const liveEvent of message.events as Array<{ type: string }>) {
-                if (Notification.permission === "granted") {
-                  new Notification("Novo evento da frota", {
-                    body: `Evento recebido: ${liveEvent.type}`,
-                  });
+            if (Array.isArray(message.events) && message.events.length) {
+              if (hasAccess("alerts.view")) {
+                alertLiveRefreshRef.current?.(message.events);
+                notificationLiveRefreshRef.current?.(message.events);
+              }
+              if ("Notification" in window) {
+                for (const liveEvent of message.events as Array<{ type: string }>) {
+                  if (Notification.permission === "granted") {
+                    new Notification("Novo evento da frota", {
+                      body: `Evento recebido: ${liveEvent.type}`,
+                    });
+                  }
                 }
               }
             }
@@ -2443,6 +2531,7 @@ export default function Dashboard() {
         showFeedback("error", await apiFailureMessage(response, "Não foi possível marcar a notificação como lida"));
         return;
       }
+      notificationMutationRef.current += 1;
       setNotifications((current) =>
         current.map((notification) =>
           notification.id === notificationId
@@ -2579,6 +2668,7 @@ export default function Dashboard() {
         showFeedback("error", await apiFailureMessage(response, "Não foi possível atualizar o alerta"));
         return;
       }
+      alertMutationRef.current += 1;
       setAlerts((current) =>
         current.map((alert) =>
           alert.event_id === eventId ? { ...alert, status } : alert,
@@ -3594,34 +3684,41 @@ export default function Dashboard() {
 
     let active = true;
     const controller = new AbortController();
-    const loadAlerts = async () => {
-      setAlertsLoading(true);
-      setAlertsLoadError("");
+    const loadAlerts = async (): Promise<number[] | null> => {
+      const mutation = alertMutationRef.current;
       try {
         const { data } = await supabase.auth.getSession();
-        if (!active) return;
+        if (!active) return null;
         const token = data.session?.access_token;
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
         if (!token || !baseUrl) {
           const message = "A sessão ou a configuração da API está indisponível.";
           setAlertsLoadError(message);
           if (activeSection === "alerts") showFeedback("error", message);
-          return;
+          return null;
         }
         const response = await fetch(`${baseUrl}/api/alerts`, {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
           signal: controller.signal,
         });
-        if (!active) return;
+        if (!active) return null;
         if (!response.ok) {
           setAlerts([]);
           const message = await apiFailureMessage(response, "Não foi possível carregar os alertas");
           setAlertsLoadError(message);
           if (activeSection === "alerts") showFeedback("error", message);
-          return;
+          return null;
         }
-        setAlerts((await response.json()) as FleetAlert[]);
+        const result = await response.json() as FleetAlert[];
+        if (!active) return null;
+        if (mutation !== alertMutationRef.current) {
+          refreshQueue.refresh();
+          return [];
+        }
+        setAlerts(result);
+        setAlertsLoadError("");
+        return result.map((alert) => alert.event_id);
       } catch {
         if (active && !controller.signal.aborted) {
           setAlerts([]);
@@ -3629,14 +3726,23 @@ export default function Dashboard() {
           setAlertsLoadError(message);
           if (activeSection === "alerts") showFeedback("error", message);
         }
+        return null;
       } finally {
         if (active) setAlertsLoading(false);
       }
     };
 
-    void loadAlerts();
+    const refreshQueue = createLiveRefreshQueue(loadAlerts, () =>
+      showFeedback("error", "Não foi possível confirmar os eventos recentes. Atualize a lista."),
+    );
+    alertLiveRefreshRef.current = refreshQueue.notify;
+    setAlertsLoading(true);
+    setAlertsLoadError("");
+    refreshQueue.refresh();
     return () => {
       active = false;
+      alertLiveRefreshRef.current = null;
+      refreshQueue.stop();
       controller.abort();
     };
   }, [
@@ -3943,15 +4049,13 @@ export default function Dashboard() {
     }
 
     let active = true;
-    let inFlight = false;
     let channelsInFlight = false;
     const controller = new AbortController();
-    const loadNotifications = async () => {
-      if (inFlight) return;
-      inFlight = true;
+    const loadNotifications = async (): Promise<number[] | null> => {
+      const mutation = notificationMutationRef.current;
       try {
         const { data, error } = await supabase.auth.getSession();
-        if (!active) return;
+        if (!active) return null;
         const token = data.session?.access_token;
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
         if (error || !token) throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
@@ -3991,9 +4095,16 @@ export default function Dashboard() {
           const result: unknown = await response.json();
           if (!Array.isArray(result)) throw new Error("Resposta de notificações inválida.");
           if (active) {
+            if (mutation !== notificationMutationRef.current) {
+              refreshQueue.refresh();
+              return [];
+            }
             setNotifications(result as NotificationEntry[]);
             setNotificationsLoadError("");
           }
+          return (result as NotificationEntry[]).flatMap((notification) =>
+            notification.event_id === null ? [] : [notification.event_id],
+          );
         } catch (cause) {
           if (active) {
             setNotifications([]);
@@ -4003,6 +4114,7 @@ export default function Dashboard() {
                 ? "Resposta de notificações inválida."
                 : cause instanceof Error ? cause.message : "Não foi possível carregar notificações.");
           }
+          return null;
         } finally {
           if (active) setNotificationsLoading(false);
         }
@@ -4016,16 +4128,21 @@ export default function Dashboard() {
           setNotificationChannels(null);
           setNotificationChannelsLoading(false);
         }
-      } finally {
-        inFlight = false;
+        return null;
       }
     };
 
+    const refreshQueue = createLiveRefreshQueue(loadNotifications, () =>
+      showFeedback("error", "Não foi possível confirmar os eventos recentes. Atualize a lista."),
+    );
+    notificationLiveRefreshRef.current = refreshQueue.notify;
     setNotificationsLoading(true);
-    void loadNotifications();
-    const interval = window.setInterval(loadNotifications, 15000);
+    refreshQueue.refresh();
+    const interval = window.setInterval(refreshQueue.refresh, 15000);
     return () => {
       active = false;
+      notificationLiveRefreshRef.current = null;
+      refreshQueue.stop();
       controller.abort();
       window.clearInterval(interval);
     };
@@ -5408,7 +5525,15 @@ export default function Dashboard() {
                   </a>
                 )}
               />
-              <KpiCard icon={<CircleGauge size={18} />} tone="amber" label="Graves" value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "open" && /overspeed|harsh|geofence|alarm/i.test(alert.type)).length} />
+              <KpiCard
+                icon={<CircleGauge size={18} />}
+                tone="amber"
+                label="Velocidade / geocerca abertas"
+                value={alertsLoading ? "Carregando" : alertsLoadError ? "—" : alertScopeAlerts.filter((alert) =>
+                  alert.status === "open" &&
+                  (getOverviewAlertCategory(alert) === "overspeed" || getOverviewAlertCategory(alert) === "geofence"),
+                ).length}
+              />
               <KpiCard
                 icon={<ShieldCheck size={18} />}
                 tone="green"
@@ -7397,7 +7522,7 @@ export default function Dashboard() {
                     return (
                       <article className="alert-card" key={alert.event_id}>
                         <div className="alert-main">
-                          <strong>{alert.type}</strong>
+                          <strong>{alertTypeLabels.get(alert.type) || alert.type}</strong>
                           <span>
                             {device?.name ||
                               (accessRoleCode === "developer"
@@ -7413,7 +7538,7 @@ export default function Dashboard() {
                               ? "Reconhecido"
                               : "Resolvido"}
                         </span>
-                        {hasAccess("alerts.acknowledge") && (
+                        {["developer", "owner", "manager"].includes(accessRoleCode) && hasAccess("alerts.acknowledge") && (
                           <div className="alert-actions">
                             {alert.status === "open" && (
                               <button onClick={() => void updateAlertStatus(alert.event_id, "acknowledged")}>
