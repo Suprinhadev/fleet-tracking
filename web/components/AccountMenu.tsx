@@ -6,7 +6,7 @@ import { ChevronDown } from "lucide-react";
 import { browserSupabase } from "../lib/supabase";
 import { ConfirmDialog, Drawer } from "./DashboardUI";
 
-type Profile = {
+export type Profile = {
   id: string;
   displayName: string | null;
   email: string | null;
@@ -27,11 +27,13 @@ export default function AccountMenu({
   role,
   initials,
   onNameChange,
+  onProfileChange,
 }: {
   name: string;
   role: string;
   initials: string;
   onNameChange: (name: string) => void;
+  onProfileChange: () => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [panel, setPanel] = useState<"profile" | "account" | null>(null);
@@ -180,6 +182,7 @@ export default function AccountMenu({
       setError(cause instanceof Error ? cause.message : "Falha de comunicação ao guardar o perfil.");
     } finally {
       setLoading(false);
+      onProfileChange();
     }
   }
 

@@ -47,7 +47,7 @@ O destino de viagens mantém a seleção por veículo já existente; o indicador
 
 A ficha do veículo abre num drawer/modal a partir da lista ou do cartão rápido do mapa, sem navegar para uma página própria. Mantém os separadores de Resumo, Viagens, Alertas e Auditoria conforme as permissões efectivas e permite imprimir/guardar a ficha como PDF.
 
-As definições da plataforma são apenas de leitura e exclusivas do Programador. Mostram os estados da API, da sessão autenticada, dos canais de email/WhatsApp e das verificações reais de Traccar/base de dados; não mostram valores secretos ou URLs e não afirmam que os envios de email/WhatsApp foram entregues.
+As definições da plataforma são apenas de leitura e exclusivas do Programador. Mostram nome, email, contacto e WhatsApp do perfil obtidos de `/api/access/me/profile`, actualizados após alterações no menu da conta. Os canais de notificação por email/WhatsApp são estados distintos do perfil: “Não configurado” indica ausência do webhook correspondente. Mostram também os estados da API, da sessão autenticada e das verificações reais de Traccar/base de dados; não mostram valores secretos ou URLs e não afirmam que os envios de email/WhatsApp foram entregues.
 
 ## Sessão
 
