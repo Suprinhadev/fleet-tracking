@@ -20,7 +20,6 @@ import {
   type OrganizationTreeRow,
 } from "./organization-plans.js";
 import { getEngineStopSafetyError } from "./commands.js";
-import { AlertStoreError } from "./alert-status.js";
 import {
   buildAuditVisibilityFilter,
   createAuditHandler,
@@ -44,6 +43,7 @@ import type { LiveMessage } from "./types.js";
 import {
   addLiveClient,
   broadcastLive,
+  invalidateLiveNonDeveloperClients,
   invalidateLiveClientsForOrganizations,
   invalidateLiveClientsForUser,
   removeLiveClient,
@@ -68,6 +68,13 @@ import {
 import { createSelfServiceAccountHandlers } from "./self-service-account-routes.js";
 import { getSessionClaims } from "./session-revocation.js";
 import { createUserOverviewHandler } from "./user-overview-routes.js";
+import {
+  createDeviceScope,
+  createOwnerDeviceGuard,
+  getOrganizationGroupDeviceIds,
+  getVehicleOrganizationUpdate,
+} from "./device-scope.js";
+import { createEventHandlers } from "./event-routes.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -542,25 +549,21 @@ async function auditAction(
   if (error) console.error("Audit write failed:", error.message);
 }
 
-async function getOrganizationGroupDeviceIds(
-  organizationIds: string[],
-  deviceIds: number[],
-): Promise<number[]> {
-  if (!organizationIds.length || !deviceIds.length) return [];
-  const ids = organizationIds.join(",");
-  const { data, error } = await supabaseAdmin
-    .from("fleet_vehicles")
-    .select("traccar_device_id")
-    .or(
-      `organization_id.in.(${ids}),customer_organization_id.in.(${ids})`,
-    )
-    .in("traccar_device_id", deviceIds)
-    .is("deleted_at", null);
-  if (error) throw error;
-  return [...new Set((data || [])
-    .map((vehicle) => Number(vehicle.traccar_device_id))
-    .filter((deviceId) => Number.isSafeInteger(deviceId) && deviceId > 0))];
-}
+const getOrganizationDevices = (organizationIds: string[], deviceIds?: number[]) =>
+  getOrganizationGroupDeviceIds(supabaseAdmin, organizationIds, deviceIds);
+
+const deviceScopeDependencies = {
+  getOwnerOrganizationIds: getAuditOwnerOrganizationIds,
+  getOrganizationDeviceIds: getOrganizationDevices,
+};
+const getEventDeviceScope = createDeviceScope(deviceScopeDependencies);
+const ownerDeviceGuard = createOwnerDeviceGuard(deviceScopeDependencies);
+const eventHandlers = createEventHandlers({
+  supabase: supabaseAdmin,
+  alertStore,
+  getDeviceScope: getEventDeviceScope,
+  auditAction,
+});
 
 const vehicleGroupHandlers = createVehicleGroupHandlers({
   store: {
@@ -651,13 +654,13 @@ const vehicleGroupHandlers = createVehicleGroupHandlers({
     return getOrganizationTreeIds(appUser.organizationId);
   },
   getOrganizationTree: getOrganizationTreeIds,
-  getOrganizationDeviceIds: getOrganizationGroupDeviceIds,
+  getOrganizationDeviceIds: getOrganizationDevices,
   async getAccessibleDeviceIds(appUser, organizationIds, deviceIds) {
     if (appUser.role === "developer") return deviceIds;
     if (!organizationIds?.length || !deviceIds.length) return [];
 
     const organizationDeviceIds = new Set(
-      await getOrganizationGroupDeviceIds(organizationIds, deviceIds),
+      await getOrganizationDevices(organizationIds, deviceIds),
     );
     const userDeviceIds = new Set(await getGeofenceDeviceIds(appUser) || []);
     return deviceIds.filter((deviceId) =>
@@ -854,6 +857,9 @@ app.put(
         .maybeSingle();
       if (error) throw error;
       if (!data) return res.status(404).json({ error: "Plano não encontrado" });
+      if (body.data.status !== undefined || body.data.modules !== undefined || body.data.limits !== undefined) {
+        invalidateLiveNonDeveloperClients();
+      }
       await auditAction(
         "plan_updated",
         "plan",
@@ -960,6 +966,7 @@ app.put(
         .select("*")
         .single();
       if (error) throw error;
+      invalidateLiveClientsForUser(userId.data, false);
       await auditAction(
         "user_permissions_updated",
         "user",
@@ -967,7 +974,6 @@ app.put(
         res.locals.authUser.id,
         body.data,
       );
-      invalidateLiveClientsForUser(userId.data, false);
       res.json(data);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
@@ -1225,6 +1231,9 @@ app.put(
         .maybeSingle();
       if (error) throw error;
       if (!data) return res.status(404).json({ error: "Organização não encontrada" });
+      if (body.data.status !== undefined || body.data.parentId !== undefined) {
+        invalidateLiveNonDeveloperClients();
+      }
       await auditAction(
         "organization_updated",
         "organization",
@@ -1514,7 +1523,7 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
   }
 });
 
-app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner"), requirePermission("vehicles.edit"), async (req, res) => {
+app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner"), requirePermission("vehicles.edit"), ownerDeviceGuard, async (req, res) => {
   const deviceId = z.coerce.number().int().positive().safeParse(req.params.deviceId);
   const body = z
     .object({
@@ -1545,7 +1554,9 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
   if (appUser.role === "owner" && !organizationId) {
     return res.status(403).json({ error: "A organização do utilizador não está configurada" });
   }
-  if (organizationId && !canManageOrganization(appUser, organizationId)) {
+  if (organizationId && (appUser.role === "owner"
+    ? !(res.locals.ownerOrganizationIds as string[]).includes(organizationId)
+    : !canManageOrganization(appUser, organizationId))) {
     return res.status(403).json({ error: "Acesso negado à organização" });
   }
   if (appUser.role === "owner" && organizationId) {
@@ -1599,10 +1610,7 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
         toVehicleSpeedLimitMetadata(body.data.speedLimitKmh),
       );
     }
-    if (body.data.organizationId !== undefined || appUser.role === "owner") {
-      metadataUpdate.organization_id = organizationId;
-    }
-    if (body.data.customerOrganizationId !== undefined) metadataUpdate.customer_organization_id = body.data.customerOrganizationId;
+    Object.assign(metadataUpdate, getVehicleOrganizationUpdate(body.data));
     if (body.data.chassis !== undefined) metadataUpdate.chassis = body.data.chassis || null;
     if (body.data.simPhone !== undefined) metadataUpdate.sim_phone = body.data.simPhone || null;
     if (body.data.registrationStatus !== undefined) metadataUpdate.registration_status = body.data.registrationStatus;
@@ -1900,62 +1908,14 @@ app.get("/api/reports/summary", requireUser, requirePermission("reports.view"), 
   }
 });
 
-app.get("/api/alerts", requireUser, requirePermission("alerts.view"), async (_req, res) => {
-  try {
-    const appUser = res.locals.appUser;
-    const deviceIds =
-      appUser.role === "developer" || appUser.role === "owner"
-        ? undefined
-        : appUser.deviceIds;
-    res.json(await alertStore.list(deviceIds));
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
-});
+app.get("/api/alerts", requireUser, requirePermission("alerts.view"), eventHandlers.listAlerts);
 
 app.post(
   "/api/alerts/:eventId/ack",
   requireUser,
   requireRole("developer", "owner", "manager"),
   requirePermission("alerts.acknowledge"),
-  async (req, res) => {
-    const eventId = z.coerce.number().int().positive().safeParse(req.params.eventId);
-    if (!eventId.success) return res.status(400).json({ error: "Alerta inválido" });
-    const body = z
-      .object({
-        status: z.enum(["acknowledged", "resolved"]),
-        notes: z.string().max(2000).optional(),
-      })
-      .safeParse(req.body);
-    if (!body.success) return res.status(400).json(body.error.flatten());
-
-    try {
-      const appUser = res.locals.appUser;
-      const allowedDeviceIds =
-        appUser.role === "developer" || appUser.role === "owner"
-          ? undefined
-          : appUser.deviceIds;
-      const updatedAlert = await alertStore.updateStatus(
-        eventId.data,
-        body.data,
-        res.locals.authUser.id,
-        allowedDeviceIds,
-      );
-      await auditAction(
-        `alert_${body.data.status}`,
-        "alert",
-        eventId.data,
-        res.locals.authUser.id,
-        { notes: body.data.notes || null },
-      );
-      res.json(updatedAlert);
-    } catch (error) {
-      if (error instanceof AlertStoreError) {
-        return res.status(error.statusCode).json({ error: error.message });
-      }
-      res.status(500).json({ error: (error as Error).message });
-    }
-  },
+  eventHandlers.acknowledgeAlert,
 );
 
 app.get(
@@ -2021,63 +1981,19 @@ app.get(
   }),
 );
 
-app.get("/api/notifications", requireUser, requirePermission("alerts.view"), async (_req, res) => {
-  try {
-    const appUser = res.locals.appUser;
-    let query = supabaseAdmin
-      .from("notifications")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (appUser.role !== "developer" && appUser.role !== "owner") {
-      if (!appUser.deviceIds.length) return res.json([]);
-      query = query.in("device_id", appUser.deviceIds);
-    }
-    const { data, error } = await query;
-    if (error) throw error;
-    res.json(data || []);
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
-});
+app.get("/api/notifications", requireUser, requirePermission("alerts.view"), eventHandlers.listNotifications);
 
-app.post("/api/notifications/:notificationId/read", requireUser, requirePermission("alerts.view"), async (req, res) => {
-  const notificationId = z.coerce.number().int().positive().safeParse(req.params.notificationId);
-  if (!notificationId.success) return res.status(400).json({ error: "Notificação inválida" });
-
-  try {
-    const appUser = res.locals.appUser;
-    const existing = await supabaseAdmin
-      .from("notifications")
-      .select("device_id, status")
-      .eq("id", notificationId.data)
-      .maybeSingle();
-    if (existing.error) throw existing.error;
-    if (!existing.data) return res.status(404).json({ error: "Notificação não encontrada" });
-    const deviceId = Number(existing.data.device_id);
-    if (!canViewDevice(appUser, deviceId)) {
-      return res.status(403).json({ error: "Acesso negado à notificação" });
-    }
-
-    if (existing.data.status !== "read") {
-      const { data, error } = await supabaseAdmin
-        .from("notifications")
-        .update({ status: "read" })
-        .eq("id", notificationId.data)
-        .eq("device_id", deviceId)
-        .select("id")
-        .maybeSingle();
-      if (error) throw error;
-      if (!data) return res.status(404).json({ error: "Notificação não encontrada" });
-    }
-
-    res.json({ id: notificationId.data, status: "read" });
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
-  }
-});
+app.post("/api/notifications/:notificationId/read", requireUser, requirePermission("alerts.view"), eventHandlers.readNotification);
 
 app.get("/api/live", requireUser, requirePermission("map.view"), async (req, res) => {
+  const appUser = res.locals.appUser as AppUser;
+  let deviceIds: number[] | undefined;
+  try {
+    deviceIds = await getEventDeviceScope(appUser);
+  } catch (error) {
+    return res.status(500).json({ error: (error as Error).message });
+  }
+  if (res.destroyed || req.aborted) return;
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
@@ -2088,7 +2004,7 @@ app.get("/api/live", requireUser, requirePermission("map.view"), async (req, res
   const claims = authorization?.startsWith("Bearer ")
     ? getSessionClaims(authorization.slice("Bearer ".length))
     : null;
-  addLiveClient(res, res.locals.appUser, claims?.sessionId || null);
+  addLiveClient(res, { ...appUser, deviceIds: deviceIds || appUser.deviceIds }, claims?.sessionId || null);
   req.on("close", () => removeLiveClient(res));
 });
 
@@ -2294,7 +2210,7 @@ app.get(
   createUserOverviewHandler({
     supabase: supabaseAdmin,
     getOwnerOrganizationIds: getAuditOwnerOrganizationIds,
-    getOrganizationDeviceIds: getOrganizationGroupDeviceIds,
+    getOrganizationDeviceIds: getOrganizationDevices,
     getDevices: () => traccar.get<Array<{ id: number; name: string }>>("/api/devices"),
   }),
 );
@@ -2465,6 +2381,7 @@ app.put(
         }
       }
 
+      invalidateLiveClientsForUser(userId, body.data.disabled === true);
       await auditAction(
         "user_updated",
         "user",
@@ -2472,7 +2389,6 @@ app.put(
         res.locals.authUser.id,
         body.data,
       );
-      invalidateLiveClientsForUser(userId, body.data.disabled === true);
       res.json({ id: userId, ...body.data });
     } catch (error) {
       invalidateLiveClientsForUser(userId, false);
@@ -2668,11 +2584,17 @@ setInterval(() => {
 }, 15_000);
 
 void connectTraccarSocket(traccar, socketUrl, async (message) => {
-  broadcastLive(message as LiveMessage);
-  if (message.events?.length) {
-    await alertStore.createFromEvents(message.events);
-    await createNotifications(message.events);
-  }
+  await Promise.all([
+    broadcastLive(message as LiveMessage, async (organizationId, deviceIds) =>
+      getOrganizationDevices(await getAuditOwnerOrganizationIds(organizationId), deviceIds),
+    ),
+    (async () => {
+      if (message.events?.length) {
+        await alertStore.createFromEvents(message.events);
+        await createNotifications(message.events);
+      }
+    })(),
+  ]);
 }).catch((error) => {
   console.error(
     "Traccar WebSocket unavailable; REST API remains active:",

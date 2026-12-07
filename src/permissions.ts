@@ -165,20 +165,15 @@ export function filterLiveMessageForUser(
   appUser: PermissionUser,
   message: LiveMessage,
 ): LiveMessage {
-  const permissions = appUser.effectivePermissions;
-  if (!permissions) {
-    if (isAdministrator(appUser.role)) return message;
-  }
-  const canViewMap = !permissions || permissions.includes("map.view");
-  const canViewVehicles = !permissions || permissions.includes("vehicles.view");
-  const canViewAlerts = !permissions || permissions.includes("alerts.view");
-  const administrator = isAdministrator(appUser.role);
+  const canViewMap = hasPermission(appUser, "map.view");
+  const canViewVehicles = hasPermission(appUser, "vehicles.view");
+  const canViewAlerts = hasPermission(appUser, "alerts.view");
 
   const filterItems = (items: unknown[] | undefined, field: "id" | "deviceId") =>
-    items?.filter((item) => {
+    appUser.role === "developer" ? items : items?.filter((item) => {
       const deviceId = getNumericField(item, field);
       return deviceId !== null &&
-        (administrator || canViewDevice(appUser, deviceId));
+        appUser.deviceIds.includes(deviceId);
     });
 
   return {

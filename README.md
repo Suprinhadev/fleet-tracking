@@ -17,3 +17,11 @@ A API de produção é construída a partir desta release (`prod-release-2026120
 `GET /api/access/users/:userId/overview` exige autenticação, papel Developer ou Dono e `users.manage`. Developer tem âmbito global; Dono vê apenas utilizadores não Developer da sua própria organização, tal como em `GET /api/access/users`. IDs inválidos devolvem `400` e utilizadores inexistentes ou fora do âmbito devolvem `404`.
 
 A resposta inclui perfil, contacto e WhatsApp, organização, estado de bloqueio e veículos atribuídos visíveis. Sem `vehicles.view`, `vehicles` é `[]` e `vehiclesRestricted` é `true`; caso contrário é `false`. A lista `recentAudit` contém até 20 ações recentes do utilizador como ator ou entidade `user`, respeitando o âmbito de auditoria existente; sem `audit.view` é `[]`. Os detalhes das ações não são incluídos.
+
+## Isolamento de alertas e live
+
+Em alertas e notificações, Developer mantém acesso global; Dono acede apenas aos veículos ativos associados à sua árvore organizacional e os restantes papéis aos dispositivos atribuídos. Reconhecer/resolver um alerta ou marcar uma notificação fora do âmbito de Dono devolve `404`. As permissões e restrições de papel existentes continuam obrigatórias. O estado de leitura da notificação continua partilhado.
+
+O live aplica as permissões efetivas e só envia eventos com `alerts.view`. O âmbito dos veículos de Dono é revalidado a cada mensagem, incluindo alterações de associação e hierarquia; se a validação falhar, a ligação é fechada. Alterações de permissões continuam a invalidar as ligações live no processo que as executa. O custo das consultas adicionais e o comportamento em múltiplos processos ainda não foram validados em ambiente real.
+
+Na edição de veículos, Dono só pode atualizar veículos associados à sua árvore e os campos de organização enviados têm de pertencer a essa árvore. Quando não são enviados, as organizações existentes são preservadas. A atualização de Traccar e dos metadados continua distribuída e não transacional.

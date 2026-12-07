@@ -1,4 +1,4 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { config } from "../config.js";
 import { AlertStoreError, getAlertStatusConflict } from "../alert-status.js";
 
@@ -11,8 +11,9 @@ type TraccarEvent = {
   attributes?: Record<string, unknown>;
 };
 
-export function createAlertStore() {
-  const supabase = createClient(config.supabaseUrl, config.supabaseServiceRoleKey);
+export function createAlertStore(
+  supabase: SupabaseClient = createClient(config.supabaseUrl, config.supabaseServiceRoleKey),
+) {
 
   return {
     async list(deviceIds?: number[]) {
@@ -55,6 +56,7 @@ export function createAlertStore() {
       update: { status: "acknowledged" | "resolved"; notes?: string },
       userId: string,
       allowedDeviceIds?: number[],
+      forbiddenStatus: 403 | 404 = 403,
     ) {
       let query = supabase
         .from("alerts")
@@ -65,7 +67,10 @@ export function createAlertStore() {
       if (existing.error) throw existing.error;
       if (!existing.data) throw new AlertStoreError(404, "Alerta não encontrado");
       if (allowedDeviceIds && !allowedDeviceIds.includes(Number(existing.data.device_id))) {
-        throw new AlertStoreError(403, "Acesso negado ao veículo");
+        throw new AlertStoreError(
+          forbiddenStatus,
+          forbiddenStatus === 404 ? "Alerta não encontrado" : "Acesso negado ao veículo",
+        );
       }
       const transitionConflict = getAlertStatusConflict(
         existing.data.status,
