@@ -284,6 +284,7 @@ button { cursor: pointer; }
 }
 
 .form-error { margin: 0; color: #ad1823; font-size: 13px; }
+.required-legend { grid-column: 1 / -1; margin: 0; font-size: 12px; }
 
 .login-card .form-error {
   border: 1px solid rgba(255,167,174,.48);

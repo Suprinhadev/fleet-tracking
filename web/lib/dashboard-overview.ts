@@ -4,6 +4,8 @@ type OverviewDevice = {
   id: number;
   name?: string;
   plate?: string | null;
+  status?: string | null;
+  lastUpdate?: string | null;
   registrationStatus?: "active" | "inactive" | "suspended";
 };
 
@@ -11,6 +13,7 @@ type OverviewPosition = {
   id: number;
   deviceId: number;
   fixTime: string;
+  deviceTime?: string | null;
   speed: number;
   latitude?: number;
   longitude?: number;
@@ -56,14 +59,15 @@ export function getOverviewAttentionVehicles(
   return devices
     .flatMap((device) => {
       const position = positionsById.get(device.id);
-      if (getVehicleState(position, now) !== "offline") return [];
+      if (getVehicleState(position, now, undefined, device) !== "offline") return [];
 
-      const fixTime = position ? Date.parse(position.fixTime) : Number.NaN;
+      const lastPositionAt = position?.fixTime || position?.deviceTime || null;
+      const fixTime = lastPositionAt ? Date.parse(lastPositionAt) : Number.NaN;
       return [{
         id: device.id,
         name: device.name || "Veículo sem nome",
         plate: device.plate || null,
-        lastPositionAt: position?.fixTime || null,
+        lastPositionAt,
         offlineDurationMs: Number.isFinite(fixTime)
           ? Math.max(0, now - fixTime)
           : null,
@@ -93,6 +97,7 @@ export function summarizeOverviewFleet(
   now = Date.now(),
 ) {
   const positionsById = new Map(positions.map((position) => [position.deviceId, position]));
+  const devicesById = new Map(devices.map((device) => [device.id, device]));
   const deviceIds = new Set(
     devices.length ? devices.map((device) => device.id) : positions.map((position) => position.deviceId),
   );
@@ -104,7 +109,7 @@ export function summarizeOverviewFleet(
   };
 
   for (const deviceId of deviceIds) {
-    const state = getVehicleState(positionsById.get(deviceId), now);
+    const state = getVehicleState(positionsById.get(deviceId), now, undefined, devicesById.get(deviceId));
     if (state === "moving") counts.moving += 1;
     else if (state === "parked") counts.parked += 1;
     else if (state === "idle") counts.idle += 1;
