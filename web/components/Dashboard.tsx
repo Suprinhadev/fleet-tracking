@@ -85,6 +85,7 @@ import VehicleQuickDetails, {
   type VehicleTechnicalField,
 } from "./VehicleQuickDetails";
 import VehicleProfileView, { type VehicleProfileTab } from "./VehicleProfileView";
+import AccountMenu from "./AccountMenu";
 
 const TrackerMap = dynamic(() => import("./TrackerMap"), { ssr: false });
 
@@ -5007,13 +5008,12 @@ export default function Dashboard() {
               </div>
             )}
           </div>
-          <div className="profile-button">
-            <div className="avatar" aria-hidden="true">{getInitials(profileName)}</div>
-            <div>
-              <strong>{profileName}</strong>
-              <span>{profileRole}</span>
-            </div>
-          </div>
+          <AccountMenu
+            name={profileName}
+            role={profileRole}
+            initials={getInitials(profileName)}
+            onNameChange={setAccessRole}
+          />
         </header>
         {accessBlockedReason && (
           <div className="access-blocked-banner" role="alert">
