@@ -109,7 +109,7 @@ Lista alertas e permite reconhecer/resolver conforme papel.
 
 ### Utilizadores
 
-As mini-abas separam utilizadores e organizações. A lista de utilizadores, atribuições e criação/edição só ficam disponíveis conforme as permissões efectivas. A edição abre um único modal com as abas Utilizador (perfil, estado, segurança e veículos atribuídos) e Permissões (preset, permissões individuais/sensíveis e limite de playback). Dono só recebe utilizadores da sua organização; o backend continua a validar o acesso.
+As mini-abas separam utilizadores e organizações. A lista de utilizadores, atribuições e criação/edição só ficam disponíveis conforme as permissões efectivas. Os indicadores mostram utilizadores ativos, os três presets reais de permissão e veículos atribuídos; o papel de owner é apresentado como Admin sem alterar o valor interno. A edição abre um único modal com as abas Utilizador (perfil, estado, segurança e veículos atribuídos) e Permissões (preset, permissões individuais/sensíveis e limite de playback). Admin só recebe utilizadores da sua organização; o backend continua a validar o acesso.
 
 Programador escolhe um plano ao criar uma organização e pode alterá-lo depois. Dono cria organizações-filhas sem escolher o plano; a filha herda automaticamente o plano da mãe.
 
