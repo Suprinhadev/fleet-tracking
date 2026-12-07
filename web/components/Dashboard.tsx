@@ -85,7 +85,7 @@ import VehicleQuickDetails, {
   type VehicleTechnicalField,
 } from "./VehicleQuickDetails";
 import VehicleProfileView, { type VehicleProfileTab } from "./VehicleProfileView";
-import AccountMenu from "./AccountMenu";
+import AccountMenu, { type Profile } from "./AccountMenu";
 
 const TrackerMap = dynamic(() => import("./TrackerMap"), { ssr: false });
 
@@ -654,6 +654,16 @@ function isNotificationChannelConfig(value: unknown): value is NotificationChann
     typeof channels.whatsapp === "boolean";
 }
 
+function isOwnProfile(value: unknown): value is Profile {
+  if (!value || typeof value !== "object") return false;
+  const profile = value as Record<string, unknown>;
+  return typeof profile.id === "string" &&
+    typeof profile.emailVerificationRequired === "boolean" &&
+    ["displayName", "email", "contact", "whatsapp"].every(
+      (key) => profile[key] === null || typeof profile[key] === "string",
+    );
+}
+
 function getPlatformStatusLabel(status: PlatformCheckStatus) {
   switch (status) {
     case "checking":
@@ -953,6 +963,10 @@ export default function Dashboard() {
     database: PlatformCheckStatus;
   }>({ traccar: "idle", database: "idle" });
   const [platformSettingsRefreshVersion, setPlatformSettingsRefreshVersion] = useState(0);
+  const [settingsProfile, setSettingsProfile] = useState<Profile | null>(null);
+  const [settingsProfileLoading, setSettingsProfileLoading] = useState(false);
+  const [settingsProfileError, setSettingsProfileError] = useState("");
+  const [profileRefreshVersion, setProfileRefreshVersion] = useState(0);
   const notificationWrapRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const closeSidebarButtonRef = useRef<HTMLButtonElement>(null);
@@ -1461,6 +1475,8 @@ export default function Dashboard() {
 
   function clearSessionData() {
     tripLoadRequestRef.current += 1;
+    setSettingsProfile(null);
+    setSettingsProfileError("");
     setDevices([]);
     setPositions([]);
     setSelectedDeviceId(undefined);
@@ -3938,6 +3954,52 @@ export default function Dashboard() {
   ]);
 
   useEffect(() => {
+    if (!supabase || !sessionReady || activeSection !== "settings" || accessRoleCode !== "developer") return;
+
+    let active = true;
+    const controller = new AbortController();
+    setSettingsProfile(null);
+    setSettingsProfileError("");
+    setSettingsProfileLoading(true);
+    const loadProfile = async () => {
+      try {
+        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+        if (!baseUrl) throw new Error("Configuração da API indisponível.");
+        const { data, error } = await supabase.auth.getSession();
+        if (error || !data.session?.access_token) {
+          throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+        }
+        const response = await fetch(`${baseUrl}/api/access/me/profile`, {
+          headers: { Authorization: `Bearer ${data.session.access_token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.status === 401) throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+        if (response.status === 429) throw new Error("Demasiadas tentativas. Aguarde e tente novamente.");
+        if (!response.ok) throw new Error(`Não foi possível carregar o perfil (HTTP ${response.status}).`);
+        const profile: unknown = await response.json();
+        if (!isOwnProfile(profile)) throw new Error("Resposta de perfil inválida.");
+        if (active) setSettingsProfile(profile);
+      } catch (cause) {
+        if (active) setSettingsProfileError(
+          cause instanceof TypeError
+            ? "Falha de comunicação ao carregar o perfil."
+            : cause instanceof SyntaxError
+              ? "Resposta de perfil inválida."
+              : cause instanceof Error ? cause.message : "Não foi possível carregar o perfil.",
+        );
+      } finally {
+        if (active) setSettingsProfileLoading(false);
+      }
+    };
+    void loadProfile();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [accessRoleCode, activeSection, platformSettingsRefreshVersion, profileRefreshVersion, sessionReady, supabase]);
+
+  useEffect(() => {
     if (
       !supabase ||
       !sessionReady ||
@@ -5013,6 +5075,7 @@ export default function Dashboard() {
             role={profileRole}
             initials={getInitials(profileName)}
             onNameChange={setAccessRole}
+            onProfileChange={() => setProfileRefreshVersion((version) => version + 1)}
           />
         </header>
         {accessBlockedReason && (
@@ -7909,6 +7972,20 @@ export default function Dashboard() {
             </div>
           ) : activeSection === "settings" && accessRoleCode === "developer" ? (
             <div className="platform-settings-layout">
+              <section className="settings-profile" aria-labelledby="settings-profile-title">
+                <h2 id="settings-profile-title">Meu perfil</h2>
+                {settingsProfileLoading ? <p role="status">A carregar perfil…</p> : settingsProfile ? (
+                  <>
+                    <dl>
+                      <div><dt>Nome</dt><dd>{settingsProfile.displayName?.trim() || "Não informado"}</dd></div>
+                      <div><dt>Email</dt><dd>{settingsProfile.email?.trim() || "Não informado"}</dd></div>
+                      <div><dt>Contacto</dt><dd>{settingsProfile.contact?.trim() || "Não informado"}</dd></div>
+                      <div><dt>WhatsApp</dt><dd>{settingsProfile.whatsapp?.trim() || "Não informado"}</dd></div>
+                    </dl>
+                    {settingsProfile.emailVerificationRequired && <p>Alteração de email a aguardar confirmação.</p>}
+                  </>
+                ) : settingsProfileError ? <p role="alert">{settingsProfileError}</p> : <p role="status">A carregar perfil…</p>}
+              </section>
               <div className="platform-settings-toolbar">
                 <p>
                   Consulta apenas o estado das configurações existentes. Segredos e URLs dos webhooks não são apresentados nem alterados.
@@ -7962,7 +8039,7 @@ export default function Dashboard() {
                 <article className="platform-setting-card">
                   <span className="platform-setting-icon"><Bell size={18} aria-hidden="true" /></span>
                   <div className="platform-setting-copy">
-                    <h2>Email</h2>
+                    <h2>Notificações por email</h2>
                     <p>{platformChannelsMessage || "Apenas verifica se existe configuração no backend; não testa entregas."}</p>
                   </div>
                   <span className={`platform-status-pill ${
@@ -7978,7 +8055,7 @@ export default function Dashboard() {
                 <article className="platform-setting-card">
                   <span className="platform-setting-icon"><Bell size={18} aria-hidden="true" /></span>
                   <div className="platform-setting-copy">
-                    <h2>WhatsApp</h2>
+                    <h2>Notificações por WhatsApp</h2>
                     <p>{platformChannelsMessage || "Apenas verifica se existe configuração no backend; não testa entregas."}</p>
                   </div>
                   <span className={`platform-status-pill ${
