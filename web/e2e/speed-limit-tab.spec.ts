@@ -3,6 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 type Vehicle = {
   id: number;
   name: string;
+  plate?: string;
   speedLimitKmh?: number | null;
 };
 
@@ -16,10 +17,15 @@ async function mockDashboard(page: Page, options: {
   role?: string;
   permissions?: string[];
   confirmUpdate?: boolean;
+  reconnect?: boolean;
+  trips?: boolean;
 } = {}) {
-  let vehicles = initialVehicles.map((vehicle) => ({ ...vehicle }));
+  let vehicles = initialVehicles.map((vehicle) => ({
+    ...vehicle,
+    ...((options.reconnect || options.trips) && vehicle.id === 101 ? { plate: "MAT-101" } : {}),
+  }));
   const updates: Array<{ id: number; speedLimitKmh: number | null }> = [];
-  await page.addInitScript(() => {
+  await page.addInitScript(({ reconnect }) => {
     localStorage.setItem("sb-127-auth-token", JSON.stringify({
       access_token: "playwright-access-token",
       refresh_token: "playwright-refresh-token",
@@ -37,9 +43,13 @@ async function mockDashboard(page: Page, options: {
       },
     }));
     const originalFetch = window.fetch.bind(window);
+    let attempts = 0;
     window.fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (!url.endsWith("/api/live")) return originalFetch(input, init);
+      attempts += 1;
+      document.documentElement.dataset.testLiveAttempts = String(attempts);
+      if (reconnect && attempts === 1) throw new TypeError("Connection lost");
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           const send = (event: Event) => {
@@ -56,7 +66,7 @@ async function mockDashboard(page: Page, options: {
       });
       return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
     };
-  });
+  }, { reconnect: Boolean(options.reconnect) });
   await page.route("**/mock-supabase/**", (route) => route.fulfill({
     status: 200,
     json: { id: "speed-test", aud: "authenticated", role: "authenticated", email: "speed@example.test" },
@@ -88,6 +98,13 @@ async function mockDashboard(page: Page, options: {
         }
       : path === "/api/devices"
         ? vehicles
+        : path === "/api/reports/trips" && options.trips
+          ? [{ deviceId: 101, startTime: "2026-03-01T10:00:00Z", endTime: "2026-03-01T10:01:00Z", distance: 1000, duration: 60000 }]
+        : path === "/api/reports/route" && options.trips
+          ? [
+              { latitude: -25.96, longitude: 32.58, fixTime: "2026-03-01T10:00:00Z", course: 10, speed: 5 },
+              { latitude: -25.95, longitude: 32.59, fixTime: "2026-03-01T10:01:00Z", course: 20, speed: 5 },
+            ]
         : path === "/api/notifications/channels"
           ? { inApp: true, browser: true, email: false, whatsapp: false }
           : [];
@@ -95,6 +112,67 @@ async function mockDashboard(page: Page, options: {
   });
   return updates;
 }
+
+test("reconnects live updates and preserves the plate of partially updated devices", async ({ page }) => {
+  await mockDashboard(page, { reconnect: true });
+  await openSpeedLimits(page);
+  await expect(page.locator("html")).toHaveAttribute("data-test-live-ready", "true");
+  await expect(page.locator("html")).toHaveAttribute("data-test-live-attempts", "2");
+  await page.evaluate(() => {
+    window.dispatchEvent(new CustomEvent("test-live-event", {
+      detail: { devices: [{ id: 101, name: "Viatura actualizada", status: "online", speedLimitKmh: 75 }] },
+    }));
+  });
+  await expect(page.locator(".speed-rule-workspace .alert-card").filter({ hasText: "MAT-101" })).toContainText("75 km/h");
+});
+
+test("marks the required vehicle and explains missing selection", async ({ page }) => {
+  await mockDashboard(page);
+  await openSpeedLimits(page);
+  await page.getByRole("button", { name: "Configurar limite" }).click();
+  const form = page.locator(".speed-rule-form");
+  await expect(form.locator(".required-legend")).toContainText("* Campo obrigatório");
+  await expect(form.getByLabel("Veículo *")).toHaveAttribute("required", "");
+  await form.getByLabel("Veículo *").selectOption("");
+  await page.getByRole("button", { name: "Guardar regra" }).click();
+  await expect(page.locator(".speed-rule-feedback")).toContainText("Preencha veículo");
+});
+
+test("keeps the plate visible on the playback marker and controls", async ({ page }) => {
+  await mockDashboard(page, { trips: true, permissions: ["map.view", "vehicles.view", "trips.view", "playback.view"] });
+  await page.goto("/?section=trips");
+  await page.locator(".trip-item").first().click();
+  await expect(page.locator(".trip-playback-time")).toContainText("MAT-101");
+  await expect(page.locator(".trip-map-panel .vehicle-marker")).toContainText("MAT-101");
+  await page.getByLabel("Posição da reprodução do trajeto").fill("1");
+  await expect(page.locator(".trip-playback-time")).toContainText("MAT-101");
+  await expect(page.locator(".trip-map-panel .vehicle-marker")).toContainText("MAT-101");
+});
+
+test("marks and validates required vehicle, user and geofence fields", async ({ page }) => {
+  await mockDashboard(page, { permissions: ["map.view", "vehicles.view", "vehicles.create", "users.manage", "geofences.view", "geofences.create"] });
+  await page.goto("/?section=vehicles");
+  await page.getByRole("button", { name: "Novo veículo" }).first().click();
+  const vehicle = page.locator("form.vehicle-form").filter({ has: page.locator('input[name="imei"]') });
+  await expect(vehicle.locator(".required-legend")).toBeVisible();
+  await vehicle.getByRole("button", { name: "Cadastrar veículo" }).click();
+  await expect(vehicle.getByRole("alert")).toContainText("Preencha nome");
+  await page.getByRole("button", { name: "Fechar formulário" }).click();
+
+  await page.getByRole("button", { name: "Utilizadores", exact: true }).click();
+  await page.getByRole("button", { name: "Novo utilizador" }).first().click();
+  const user = page.locator(".user-create-modal form");
+  await expect(user.locator(".required-legend")).toBeVisible();
+  await user.getByRole("button", { name: "Criar utilizador" }).click();
+  await expect(user.getByRole("alert")).toContainText("Preencha nome");
+  await page.getByRole("button", { name: "Fechar criação de utilizador" }).click();
+
+  await page.getByRole("button", { name: "Geocercas", exact: true }).click();
+  const geofence = page.locator(".geofence-form");
+  await expect(geofence.locator(".required-legend")).toBeVisible();
+  await geofence.getByRole("button", { name: /criar geocerca/i }).click();
+  await expect(geofence.getByRole("alert")).toContainText("Preencha nome");
+});
 
 async function openSpeedLimits(page: Page) {
   await page.goto("/?section=alerts");

@@ -79,6 +79,7 @@ import {
   type PlaybackPoint,
 } from "../lib/playback";
 import { hasConfirmedSpeedLimit } from "../lib/speed-limit-response";
+import { mergeDeviceUpdates } from "../lib/device-updates";
 import { knotsToKilometersPerHour } from "../lib/units";
 import VehicleQuickDetails, {
   type VehicleDisplayState,
@@ -217,6 +218,28 @@ function InfoTip({ label, children }: { label: string; children: string }) {
   );
 }
 
+function formValidationMessage(event: React.FormEvent<HTMLFormElement>): string | null {
+  const field = event.target;
+  if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement) ||
+      event.currentTarget.querySelector(":invalid") !== field) return null;
+  const labels: Record<string, string> = {
+    name: "nome", plate: "matrícula", imei: "IMEI", displayName: "nome",
+    email: "email", organizationId: "organização", password: "senha inicial",
+    passwordConfirmation: "confirmação da senha", deviceId: "veículo",
+    speedLimit: "limite de velocidade", role: "papel", disabled: "estado",
+  };
+  const label = labels[field.name] || "campo";
+  if (field.validity.valueMissing) return `Preencha ${label}.`;
+  if (field.validity.tooShort && field instanceof HTMLInputElement) {
+    return `${label} deve ter pelo menos ${field.minLength} caracteres.`;
+  }
+  if (field.validity.typeMismatch) return `Introduza um valor válido para ${label}.`;
+  if (field.validity.rangeUnderflow || field.validity.rangeOverflow || field.validity.stepMismatch) {
+    return `Introduza um valor válido para ${label}.`;
+  }
+  return `Verifique ${label}.`;
+}
+
 function formatReportDateTime(value: string): string {
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp)
@@ -253,6 +276,7 @@ type Position = {
   id: number;
   deviceId: number;
   fixTime: string;
+  deviceTime?: string | null;
   latitude: number;
   longitude: number;
   speed: number;
@@ -502,8 +526,9 @@ type VehicleGroupEditorState = {
 
 function getVehicleDisplayState(
   position: Position | undefined,
+  device?: Device,
 ): VehicleDisplayState {
-  const state = getVehicleState(position);
+  const state = getVehicleState(position, undefined, undefined, device);
   if (state === "stale") return "stale";
   if (state === "gps-invalid" || state === "unknown") return "unknown";
   return state;
@@ -1017,6 +1042,7 @@ export default function Dashboard() {
   const [geofences, setGeofences] = useState<Geofence[]>([]);
   const [geofencesLoading, setGeofencesLoading] = useState(false);
   const [geofenceLoadError, setGeofenceLoadError] = useState("");
+  const [geofenceFormError, setGeofenceFormError] = useState("");
   const [geofenceRefreshVersion, setGeofenceRefreshVersion] = useState(0);
   const [geofenceSelectedDeviceIds, setGeofenceSelectedDeviceIds] = useState<number[]>([]);
   const [geofenceDraftDeviceIds, setGeofenceDraftDeviceIds] = useState<number[]>([]);
@@ -1139,6 +1165,10 @@ export default function Dashboard() {
     [tripRoute],
   );
   const tripPlaybackPoint = tripRoute[tripPlaybackIndex];
+  const tripVehicle = selectedTrip
+    ? devices.find((device) => device.id === selectedTrip.deviceId)
+    : undefined;
+  const tripVehicleLabel = tripVehicle?.plate || tripVehicle?.name || "Veículo";
   const playbackMinDate = useMemo(() => {
     if (accessRoleCode === "developer") return "";
     const mozambiqueNow = new Date(Date.now() + 2 * 60 * 60 * 1000);
@@ -2047,11 +2077,16 @@ export default function Dashboard() {
     const controller = new AbortController();
 
     const connectLive = async () => {
+      let failures = 0;
+      while (!controller.signal.aborted) {
       try {
         const { data } = await supabase.auth.getSession();
         const token = data.session?.access_token;
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-        if (!token || !baseUrl) return;
+        if (!token || !baseUrl) {
+          console.warn("Sessão ou configuração indisponível para a ligação em tempo real.");
+          return;
+        }
 
         const response = await fetch(`${baseUrl}/api/live`, {
           headers: {
@@ -2060,7 +2095,13 @@ export default function Dashboard() {
           },
           signal: controller.signal,
         });
-        if (!response.ok || !response.body) return;
+        if (response.status === 401 || response.status === 403) {
+          console.warn("A ligação em tempo real foi recusada pela API.");
+          return;
+        }
+        if (!response.ok || !response.body) {
+          throw new Error(`Ligação em tempo real indisponível (${response.status}).`);
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -2089,14 +2130,18 @@ export default function Dashboard() {
             try {
               message = JSON.parse(line.slice(6));
             } catch {
+              console.warn("Mensagem em tempo real inválida.");
               continue;
             }
+            failures = 0;
 
             if (message.accessChanged) {
+              controller.abort();
               window.location.reload();
               return;
             }
             if (message.accessRevoked) {
+              controller.abort();
               clearSessionData();
               setAuthError("O acesso desta conta foi revogado. Contacte o administrador.");
               const { error } = await supabase.auth.signOut();
@@ -2106,16 +2151,7 @@ export default function Dashboard() {
             }
 
             if (message.devices?.length) {
-              setDevices((current) => {
-                const map = new Map(current.map((device) => [device.id, device]));
-                for (const device of message.devices || []) {
-                  const previous = map.get(device.id);
-                  map.set(device.id, previous && device.speedLimitKmh === undefined
-                    ? { ...device, speedLimitKmh: previous.speedLimitKmh }
-                    : device);
-                }
-                return Array.from(map.values());
-              });
+              setDevices((current) => mergeDeviceUpdates(current, message.devices || []));
             }
 
             if (message.positions?.length) {
@@ -2141,6 +2177,9 @@ export default function Dashboard() {
             }
           }
         }
+        if (!controller.signal.aborted) {
+          console.warn("A ligação em tempo real terminou; será retomada.");
+        }
       } catch (error) {
         if (!controller.signal.aborted) {
           console.warn(
@@ -2148,6 +2187,19 @@ export default function Dashboard() {
             error,
           );
         }
+      }
+      if (controller.signal.aborted) break;
+      const delay = Math.min(30_000, 1_000 * 2 ** Math.min(failures++, 5));
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(done, delay);
+        function done() {
+          window.clearTimeout(timer);
+          controller.signal.removeEventListener("abort", done);
+          resolve();
+        }
+        controller.signal.addEventListener("abort", done, { once: true });
+        if (controller.signal.aborted) done();
+      });
       }
     };
 
@@ -2837,6 +2889,11 @@ export default function Dashboard() {
       chassis: String(form.get("chassis") || "").trim() || undefined,
       simPhone: String(form.get("simPhone") || "").trim() || undefined,
     };
+    if (!payload.name || !payload.plate || !payload.imei) {
+      setVehicleFormError("Preencha nome, matrícula e IMEI.");
+      setVehicleFormSaving(false);
+      return;
+    }
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -2877,6 +2934,7 @@ export default function Dashboard() {
   async function saveGeofence(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase) return;
+    setGeofenceFormError("");
     const formElement = event.currentTarget;
     const form = new FormData(formElement);
     const rawDeviceIds = form.getAll("deviceIds")
@@ -2894,11 +2952,15 @@ export default function Dashboard() {
       deviceIds: Array.from(new Set(deviceIds)),
     };
     if (!payload.area) {
-      showFeedback("error", "Defina a área da geocerca no mapa antes de guardar.");
+      setGeofenceFormError("Defina a área da geocerca no mapa antes de guardar.");
       return;
     }
     if (!payload.deviceIds.length) {
-      showFeedback("error", "Atribua a geocerca a pelo menos um veículo para que possa gerar eventos.");
+      setGeofenceFormError("Atribua a geocerca a pelo menos um veículo para que possa gerar eventos.");
+      return;
+    }
+    if (payload.name.length < 2) {
+      setGeofenceFormError("O nome deve ter pelo menos 2 caracteres.");
       return;
     }
 
@@ -2995,6 +3057,11 @@ export default function Dashboard() {
         : undefined,
       deviceIds,
     };
+    if (payload.displayName.length < 2) {
+      setUserCreateError("O nome deve ter pelo menos 2 caracteres.");
+      setUserCreateSaving(false);
+      return;
+    }
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -3065,6 +3132,10 @@ export default function Dashboard() {
       disabled: form.get("disabled") === "true",
       deviceIds: Array.from(new Set(deviceIds)),
     };
+    if (payload.displayName.length < 2) {
+      setUserEditError("O nome deve ter pelo menos 2 caracteres.");
+      return;
+    }
     try {
       const { data } = await supabase.auth.getSession();
       const token = data.session?.access_token;
@@ -3309,6 +3380,12 @@ export default function Dashboard() {
       chassis: String(form.get("chassis") || "").trim() || undefined,
       simPhone: String(form.get("simPhone") || "").trim() || undefined,
     };
+
+    if (payload.name.length < 2 || !payload.plate ||
+        (accessRoleCode === "developer" && !payload.imei)) {
+      setVehicleEditError("Preencha nome, matrícula e, quando solicitado, IMEI.");
+      return;
+    }
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -4499,7 +4576,7 @@ export default function Dashboard() {
   });
 
   const vehicleListDevices = searchedDevices.filter((device) => {
-    const state = getVehicleDisplayState(positionsByDevice.get(device.id));
+    const state = getVehicleDisplayState(positionsByDevice.get(device.id), device);
     const matchesState = vehicleListStateFilter === "all" ||
       (vehicleListStateFilter === "offline"
         ? state === "offline" || state === "stale" || state === "unknown"
@@ -4533,7 +4610,7 @@ export default function Dashboard() {
         .includes(mapSearchTerm);
     })
     .filter((device) => {
-      const state = getVehicleDisplayState(positionsByDevice.get(device.id));
+      const state = getVehicleDisplayState(positionsByDevice.get(device.id), device);
       const matchesState = vehicleStateFilter === "all" ||
         (vehicleStateFilter === "offline"
           ? state === "offline" || state === "stale" || state === "unknown"
@@ -4546,8 +4623,8 @@ export default function Dashboard() {
       return matchesState && matchesGroup;
     })
     .sort((left, right) => {
-      const leftState = getVehicleDisplayState(positionsByDevice.get(left.id));
-      const rightState = getVehicleDisplayState(positionsByDevice.get(right.id));
+      const leftState = getVehicleDisplayState(positionsByDevice.get(left.id), left);
+      const rightState = getVehicleDisplayState(positionsByDevice.get(right.id), right);
       if ((leftState === "moving") !== (rightState === "moving")) {
         return leftState === "moving" ? -1 : 1;
       }
@@ -4581,16 +4658,16 @@ export default function Dashboard() {
   })();
   const mapStateCounts = {
     moving: mapScopeDevices.filter((device) =>
-      getVehicleDisplayState(positionsByDevice.get(device.id)) === "moving",
+      getVehicleDisplayState(positionsByDevice.get(device.id), device) === "moving",
     ).length,
     parked: mapScopeDevices.filter((device) =>
-      getVehicleDisplayState(positionsByDevice.get(device.id)) === "parked",
+      getVehicleDisplayState(positionsByDevice.get(device.id), device) === "parked",
     ).length,
     idle: mapScopeDevices.filter((device) =>
-      getVehicleDisplayState(positionsByDevice.get(device.id)) === "idle",
+      getVehicleDisplayState(positionsByDevice.get(device.id), device) === "idle",
     ).length,
     offline: mapScopeDevices.filter((device) => {
-      const state = getVehicleDisplayState(positionsByDevice.get(device.id));
+      const state = getVehicleDisplayState(positionsByDevice.get(device.id), device);
       return state === "offline" || state === "stale" || state === "unknown";
     }).length,
   };
@@ -4857,8 +4934,8 @@ export default function Dashboard() {
   const isMoving = selectedPositionStatus === "moving";
   function renderVehicleQuickDetails(device: Device, compact = false) {
     const position = positionsByDevice.get(device.id);
-    const state = getVehicleDisplayState(position);
-    const positionTime = position?.fixTime || device.lastUpdate;
+    const state = getVehicleDisplayState(position, device);
+    const positionTime = position?.fixTime || position?.deviceTime || undefined;
     const ageMs = positionTime ? Date.now() - Date.parse(positionTime) : NaN;
     const positionIsStale = !Number.isFinite(ageMs) ||
       ageMs < 0 ||
@@ -4881,6 +4958,7 @@ export default function Dashboard() {
           value: `${knotsToKilometersPerHour(position.speed).toFixed(1)} km/h`,
         });
       } else {
+        technicalFields.push({ label: "Velocidade GPS", value: "—" });
         missingTechnicalFields.push("velocidade GPS");
       }
 
@@ -4888,6 +4966,7 @@ export default function Dashboard() {
       if (typeof rssiValue === "number" || typeof rssiValue === "string") {
         technicalFields.push({ label: "Sinal", value: String(rssiValue) });
       } else {
+        technicalFields.push({ label: "Sinal", value: "—" });
         missingTechnicalFields.push("sinal");
       }
 
@@ -4902,6 +4981,7 @@ export default function Dashboard() {
               : ignitionValue,
         });
       } else {
+        technicalFields.push({ label: "Ignição", value: "—" });
         missingTechnicalFields.push("ignição");
       }
 
@@ -4909,6 +4989,7 @@ export default function Dashboard() {
       if (typeof batteryValue === "number" && Number.isFinite(batteryValue)) {
         technicalFields.push({ label: "Bateria", value: `${batteryValue}%` });
       } else {
+        technicalFields.push({ label: "Bateria", value: "—" });
         missingTechnicalFields.push("bateria");
       }
 
@@ -4935,7 +5016,7 @@ export default function Dashboard() {
       }
     }
 
-    const warning = state === "stale"
+    const warning = state === "stale" || (state === "parked" && positionIsStale)
       ? `Última posição recebida ${formatRelativeTime(positionTime).toLocaleLowerCase("pt-MZ")}; estes dados não representam o estado actual.`
       : state === "offline"
         ? positionTime
@@ -4979,7 +5060,7 @@ export default function Dashboard() {
       longitude: position.longitude,
       label: device.plate || device.name,
       course: position.course,
-      state: getVehicleDisplayState(position),
+      state: getVehicleDisplayState(position, device),
       popup: renderVehicleQuickDetails(device, true),
     }];
   });
@@ -5006,9 +5087,9 @@ export default function Dashboard() {
       ? geofenceSelectedDevices[0].plate || geofenceSelectedDevices[0].name
       : `${geofenceSelectedDevices.length} veículos seleccionados`;
   const profileVehicleState = selectedDevice
-    ? getVehicleDisplayState(selectedPosition)
+    ? getVehicleDisplayState(selectedPosition, selectedDevice)
     : "offline";
-  const profilePositionTime = selectedPosition?.fixTime || selectedDevice?.lastUpdate || "";
+  const profilePositionTime = selectedPosition?.fixTime || selectedPosition?.deviceTime || "";
   const profilePositionAge = profilePositionTime
     ? Date.now() - Date.parse(profilePositionTime)
     : NaN;
@@ -5021,7 +5102,8 @@ export default function Dashboard() {
       selectedPosition.speed >= 0
     ? knotsToKilometersPerHour(selectedPosition.speed)
     : null;
-  const profilePositionWarning = profileVehicleState === "stale"
+  const profilePositionWarning = profileVehicleState === "stale" ||
+      (profileVehicleState === "parked" && profilePositionIsStale)
     ? `Última posição ${formatRelativeTime(profilePositionTime).toLocaleLowerCase("pt-MZ")}; estes dados podem não representar o estado actual.`
     : profileVehicleState === "offline"
       ? profilePositionTime
@@ -6308,7 +6390,7 @@ export default function Dashboard() {
                 <div className="vehicle-table">
                   {vehicleListDevices.map((device) => {
                     const position = positionsByDevice.get(device.id);
-                    const state = getVehicleDisplayState(position);
+                    const state = getVehicleDisplayState(position, device);
                     return (
                     <article className={`vehicle-row${device.deletedAt ? " deleted" : ""}`} key={device.id}>
                       <div className="vehicle-row-icon">
@@ -7044,6 +7126,7 @@ export default function Dashboard() {
                       onChange={(event) => setTripPlaybackIndex(Number(event.target.value))}
                     />
                     <div className="trip-playback-time">
+                      <span>{tripVehicleLabel}</span>
                       <strong>
                         {tripPlaybackPoint
                           ? new Date(tripPlaybackPoint.fixTime).toLocaleTimeString("pt-MZ", {
@@ -7091,7 +7174,7 @@ export default function Dashboard() {
                   longitude={selectedTrip && tripPlaybackPoint
                     ? tripPlaybackPoint.longitude
                     : longitude}
-                  name={selectedTrip ? selectedDevice?.name || "Veículo" : "Viagem"}
+                  name={selectedTrip ? tripVehicleLabel : "Viagem"}
                   route={tripRouteCoordinates}
                   fitRoute={Boolean(selectedTrip)}
                   followPosition={!selectedTrip}
@@ -7286,14 +7369,20 @@ export default function Dashboard() {
                   {speedRuleFormOpen && canManageVehicleSpeedRules() && hasAccess("vehicles.view") && (
                     <form
                       className="speed-rule-form"
+                      onInvalid={(event) => {
+                        const message = formValidationMessage(event);
+                        if (message) setSpeedRuleFeedback({ kind: "error", message });
+                      }}
                       onSubmit={(event) => {
                         event.preventDefault();
                         void saveSpeedLimitRule();
                       }}
                     >
+                      <p className="required-legend">* Campo obrigatório</p>
                       <label>
-                        Veículo
+                        Veículo *
                         <select
+                          name="deviceId"
                           value={speedRuleDeviceId}
                           onChange={(event) => {
                             const nextDeviceId = event.target.value;
@@ -7321,6 +7410,7 @@ export default function Dashboard() {
                       <label>
                         Limite de velocidade em km/h
                         <input
+                          name="speedLimit"
                           type="number"
                           min={1}
                           max={300}
@@ -7799,9 +7889,16 @@ export default function Dashboard() {
           ) : activeSection === "geofences" ? (
             <div className="geofence-layout">
               {hasAccess("geofences.create") && (
-                <form className="geofence-form" onSubmit={saveGeofence}>
+                <form className="geofence-form" onSubmit={saveGeofence}
+                  onInvalid={(event) => {
+                    const message = formValidationMessage(event);
+                    if (message) setGeofenceFormError(message);
+                  }}
+                  aria-describedby="geofence-form-error"
+                >
+                  <p className="required-legend">* Campos obrigatórios</p>
                   <label>
-                    Nome
+                    Nome *
                     <input name="name" required minLength={2} placeholder="Ex.: Depósito central" />
                   </label>
                   <div className="geofence-mode-switch" role="group" aria-label="Tipo de área">
@@ -7830,7 +7927,7 @@ export default function Dashboard() {
                   </div>
                   <label className="geofence-area-field">
                     <span>
-                      Área
+                      Área *
                       <InfoTip label="Como definir a área">
                         No modo círculo, clique no mapa para marcar o centro e defina o raio. No modo polígono, clique em pelo menos três pontos para desenhar o perímetro; use Desfazer para remover o último ponto.
                       </InfoTip>
@@ -7843,7 +7940,7 @@ export default function Dashboard() {
                   </label>
                   <div className="geofence-vehicle-field">
                     <span>
-                      Veículos
+                      Veículos *
                       <InfoTip label="Atribuição de veículos">
                         A geocerca só gera eventos para os veículos seleccionados.
                       </InfoTip>
@@ -7963,7 +8060,8 @@ export default function Dashboard() {
                     Descrição
                     <input name="description" placeholder="Descrição opcional" />
                   </label>
-                  <button type="submit" className="primary-button" disabled={!geofenceDraftArea}>
+                  <p id="geofence-form-error" className="form-error" role="alert">{geofenceFormError}</p>
+                  <button type="submit" className="primary-button">
                     Criar geocerca
                   </button>
                 </form>
@@ -8389,17 +8487,17 @@ export default function Dashboard() {
                 </div>
                 <span
                   className={`status ${selectedDevice
-                    ? getVehicleDisplayState(selectedPosition)
+                    ? getVehicleDisplayState(selectedPosition, selectedDevice)
                     : "unknown"}`}
                 >
                   {getVehicleStateIcon(
                     selectedDevice
-                      ? getVehicleDisplayState(selectedPosition)
+                      ? getVehicleDisplayState(selectedPosition, selectedDevice)
                       : "unknown",
                   )}
                   {selectedDevice
                     ? getVehicleDisplayStateLabel(
-                        getVehicleDisplayState(selectedPosition),
+                        getVehicleDisplayState(selectedPosition, selectedDevice),
                       )
                     : "Sem veículos"}
                 </span>
@@ -8550,8 +8648,8 @@ export default function Dashboard() {
                     )}
                     {section.devices.map((device) => {
                     const position = positionsByDevice.get(device.id);
-                    const state = getVehicleDisplayState(position);
-                    const positionTime = position?.fixTime || device.lastUpdate;
+                    const state = getVehicleDisplayState(position, device);
+                    const positionTime = position?.fixTime || position?.deviceTime || undefined;
                     const deviceSpeedKmh = state !== "stale" &&
                         state !== "offline" && state !== "unknown" &&
                         position &&
@@ -8790,7 +8888,13 @@ export default function Dashboard() {
           closeLabel="Fechar formulário"
           onClose={() => setVehicleFormOpen(false)}
         >
-            <form className="vehicle-form" onSubmit={saveVehicle}>
+            <form className="vehicle-form" onSubmit={saveVehicle} aria-describedby="vehicle-create-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setVehicleFormError(message);
+              }}
+            >
+              <p className="required-legend">* Campos obrigatórios</p>
               <label>Nome*<input name="name" required minLength={2} placeholder="Ex.: Veículo executivo" /></label>
               <label>Matrícula*<input name="plate" required maxLength={30} placeholder="Ex.: BAA-123-MC" /></label>
               <label>Marca<input name="brand" placeholder="Ex.: Toyota" /></label>
@@ -8812,7 +8916,7 @@ export default function Dashboard() {
               <label>Chassis<input name="chassis" maxLength={100} /></label>
               <label>SIM / telefone<input name="simPhone" maxLength={50} /></label>
               <label className="vehicle-photo-field">Foto (URL opcional)<input name="photoUrl" type="url" placeholder="https://..." /></label>
-              {vehicleFormError && <p className="form-error">{vehicleFormError}</p>}
+              <p id="vehicle-create-error" className="form-error" role="alert">{vehicleFormError}</p>
               <div className="vehicle-form-actions">
                 <button type="button" className="secondary-button" onClick={() => setVehicleFormOpen(false)}>Cancelar</button>
                 <button type="submit" className="primary-button" disabled={vehicleFormSaving}>
@@ -8830,8 +8934,14 @@ export default function Dashboard() {
           closeLabel="Fechar edição"
           onClose={() => setEditingVehicle(null)}
         >
-            <form className="vehicle-form" onSubmit={updateVehicle}>
-              <label>Nome*<input name="name" required defaultValue={editingVehicle.name} /></label>
+            <form className="vehicle-form" onSubmit={updateVehicle} aria-describedby="vehicle-edit-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setVehicleEditError(message);
+              }}
+            >
+              <p className="required-legend">* Campos obrigatórios</p>
+              <label>Nome*<input name="name" required minLength={2} defaultValue={editingVehicle.name} /></label>
               <label>Matrícula*<input name="plate" required maxLength={30} defaultValue={editingVehicle.plate || ""} /></label>
               <label>Marca<input name="brand" defaultValue={editingVehicle.brand || ""} /></label>
               <label>Modelo<input name="model" defaultValue={editingVehicle.model || ""} /></label>
@@ -8854,7 +8964,7 @@ export default function Dashboard() {
               <label>Cliente / proprietário<input name="ownerName" defaultValue={editingVehicle.ownerName || ""} /></label>
               <label>Cor<input name="color" defaultValue={editingVehicle.color || ""} /></label>
               <label className="vehicle-photo-field">Foto (URL opcional)<input name="photoUrl" type="url" defaultValue={editingVehicle.photoUrl || ""} /></label>
-              {vehicleEditError && <p className="form-error">{vehicleEditError}</p>}
+              <p id="vehicle-edit-error" className="form-error" role="alert">{vehicleEditError}</p>
               <div className="vehicle-form-actions">
                 <button type="button" className="secondary-button" onClick={() => setEditingVehicle(null)}>
                   Cancelar
@@ -8906,14 +9016,20 @@ export default function Dashboard() {
             aria-labelledby="user-edit-tab-user"
             hidden={userEditTab !== "user"}
           >
-            <form className="vehicle-form" onSubmit={updateUser}>
+            <form className="vehicle-form" onSubmit={updateUser} aria-describedby="user-edit-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setUserEditError(message);
+              }}
+            >
+              <p className="required-legend">* Campos obrigatórios</p>
               <label>
-                Nome
-                <input name="displayName" required defaultValue={editingUser.displayName || ""} />
+                Nome *
+                <input name="displayName" required minLength={2} defaultValue={editingUser.displayName || ""} />
               </label>
               <label>
-                Papel
-                <select name="role" defaultValue={editingUser.role}>
+                Papel *
+                <select name="role" required defaultValue={editingUser.role}>
                   <option value="owner">Admin</option>
                   <option value="manager">Gestor</option>
                   <option value="dispatcher">Operador</option>
@@ -8921,8 +9037,8 @@ export default function Dashboard() {
                 </select>
               </label>
               <label>
-                Estado
-                <select name="disabled" defaultValue={editingUser.disabled ? "true" : "false"}>
+                Estado *
+                <select name="disabled" required defaultValue={editingUser.disabled ? "true" : "false"}>
                   <option value="false">Ativo</option>
                   <option value="true">Desativado</option>
                 </select>
@@ -8989,7 +9105,7 @@ export default function Dashboard() {
                   </div>
                 )}
               </fieldset>
-              {userEditError && <p className="form-error">{userEditError}</p>}
+              <p id="user-edit-error" className="form-error" role="alert">{userEditError}</p>
               <div className="vehicle-form-actions">
                 <button type="button" className="secondary-button" onClick={() => setEditingUser(null)}>
                   Cancelar
@@ -9204,19 +9320,25 @@ export default function Dashboard() {
             setUserCreateDeviceIds([]);
           }}
         >
-            <form className="vehicle-form" onSubmit={createUser}>
+            <form className="vehicle-form" onSubmit={createUser} aria-describedby="user-create-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setUserCreateError(message);
+              }}
+            >
+              <p className="required-legend">* Campos obrigatórios</p>
               <label>
-                Nome
+                Nome *
                 <input name="displayName" required minLength={2} maxLength={100} autoComplete="name" />
               </label>
               <label>
-                Email
+                Email *
                 <input name="email" type="email" required autoComplete="email" />
               </label>
               <label>
-                Papel
+                Papel *
                 <span className="user-role-control">
-                  <select name="role" defaultValue="viewer">
+                  <select name="role" required defaultValue="viewer">
                     <option value="owner">Admin</option>
                     <option value="manager">Gestor</option>
                     <option value="dispatcher">Operador</option>
@@ -9229,7 +9351,7 @@ export default function Dashboard() {
               </label>
               {accessRoleCode === "developer" && (
                 <label>
-                  Organização
+                  Organização *
                   <select name="organizationId" required defaultValue="">
                     <option value="" disabled>Escolha uma organização</option>
                     {organizations.map((organization) => (
@@ -9241,7 +9363,7 @@ export default function Dashboard() {
                 </label>
               )}
               <label>
-                Senha inicial
+                Senha inicial *
                 <input
                   name="password"
                   type="password"
@@ -9252,7 +9374,7 @@ export default function Dashboard() {
                 />
               </label>
               <label>
-                Confirmar senha
+                Confirmar senha *
                 <input
                   name="passwordConfirmation"
                   type="password"
@@ -9300,7 +9422,7 @@ export default function Dashboard() {
               <p className="user-password-notice">
                 A conta será ativada imediatamente e não será enviado convite por email. Entregue a senha inicial por um canal seguro.
               </p>
-              {userCreateError && <p className="form-error">{userCreateError}</p>}
+              <p id="user-create-error" className="form-error" role="alert">{userCreateError}</p>
               <div className="vehicle-form-actions">
                 <button
                   type="button"

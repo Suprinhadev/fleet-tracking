@@ -67,7 +67,8 @@ O dashboard:
 
 - Atualiza `/api/devices` e `/api/positions` a cada 10 segundos.
 - Apresenta a idade da última actualização com uma acção manual de actualização; o indicador não expõe detalhes técnicos da ligação.
-- Mantém SSE `/api/live`.
+- Mantém SSE `/api/live`, reconectando após falhas com espera progressiva entre 1 e 30 segundos. Respostas 401/403 interrompem as tentativas.
+- Mescla atualizações parciais de dispositivos sem perder metadados existentes, como matrícula e limite de velocidade.
 - Recarrega a página quando recebe `accessChanged`.
 - Faz logout quando recebe `accessRevoked`.
 - Emite notificação do navegador para eventos live com permissão concedida.
@@ -77,7 +78,7 @@ O dashboard:
 
 ### Visão geral
 
-Organiza a frota em centro de comando, operação, distribuição/viagens, alertas, atenção e gestão/auditoria. Os indicadores operacionais, alertas, viagens e veículos offline respeitam o âmbito de veículos acessíveis; Dono/Programador com `groups.view` podem limitar a visão geral a um grupo. Os estados são calculados a partir de posições recentes e dos atributos Traccar. Os dados administrativos só são consultados para Dono/Programador com permissões efectivas.
+Organiza a frota em centro de comando, operação, distribuição/viagens, alertas, atenção e gestão/auditoria. Os indicadores operacionais, alertas, viagens e veículos offline respeitam o âmbito de veículos acessíveis; Dono/Programador com `groups.view` podem limitar a visão geral a um grupo. Os estados usam o tempo da posição e a comunicação do dispositivo: sem posição ou comunicação recente (30 minutos), o veículo fica offline; velocidade zero sem movimento e com ignição desligada ou ausente indica parado. Uma posição de movimento com mais de 10 minutos não é apresentada como movimento fiável. A validação de segurança do comando de motor continua a exigir um `fixTime` recente. Os dados administrativos só são consultados para Dono/Programador com permissões efectivas.
 
 A distância e as viagens do dia são agregadas usando os endpoints existentes de relatórios Traccar por dispositivo, em lotes pequenos e limitados aos veículos do âmbito actual. Se algum relatório falhar, a distância não é apresentada como um total parcial. Veículos sem posição aparecem como sem sinal; a duração offline é calculada a partir da última posição recebida e não é apresentada como duração de paragem. A página não apresenta módulos de combustível ou temperatura, nem inventa valores quando um relatório falha.
 
@@ -93,6 +94,8 @@ No dashboard, a sidebar usa fundo vinho/carvão, com texto branco e destaque ver
 
 Mostra o veículo seleccionado, marcador de curso/estado e geocercas no mapa. A ficha rápida do marcador é compacta; avisos de posição antiga e de telemetria em falta ficam na expansão do veículo, sem duplicação no popup.
 
+As actualizações dos marcadores interpolam posição e rumo durante um segundo, sem ultrapassar o ponto recebido; uma nova posição cancela a animação anterior. A preferência de movimento reduzido desactiva a interpolação.
+
 Quando não há posição válida, usa coordenadas estáticas Maputo como posição de fallback visual. Isto não representa uma localização confirmada do veículo.
 
 ### Veículos
@@ -101,7 +104,7 @@ Pesquisa, filtro por estado, ficha detalhada em modal, edição/criação/apagam
 
 ### Viagens
 
-Suporta hoje, últimos sete dias, mês civil actual e intervalo personalizado. Opções históricas e datas seleccionáveis seguem `playback.view` e o limite diário efectivo; para utilizadores com limite, o mês só é apresentado quando este cobre o período desde o primeiro dia do mês. Programador mantém o acesso histórico sem limite de plano, conforme a validação do backend. Obtém viagens, pontos da rota e paragens em chamadas separadas. A rota é ajustada ao mapa e pode ser reproduzida com Play/Pause, controlo de posição, velocidade e marcador temporal; os pontos são ordenados por hora e os inválidos são descartados. Velocidade máxima zero no relatório Traccar é tratada como telemetria ausente, não como máximo real de zero.
+Suporta hoje, últimos sete dias, mês civil actual e intervalo personalizado. Opções históricas e datas seleccionáveis seguem `playback.view` e o limite diário efectivo; para utilizadores com limite, o mês só é apresentado quando este cobre o período desde o primeiro dia do mês. Programador mantém o acesso histórico sem limite de plano, conforme a validação do backend. Obtém viagens, pontos da rota e paragens em chamadas separadas. A rota é ajustada ao mapa e pode ser reproduzida com Play/Pause, controlo de posição, velocidade e marcador temporal; a matrícula, ou o nome na sua ausência, acompanha o marcador e os controlos. Os pontos são ordenados por hora e os inválidos são descartados. Velocidade máxima zero no relatório Traccar é tratada como telemetria ausente, não como máximo real de zero.
 
 Utilizadores com `trips.export` podem descarregar um CSV com o resumo e as viagens do veículo/período seleccionado, incluindo paragens da viagem aberta. `reports.export` permite imprimir o relatório ou guardá-lo como PDF através do diálogo do navegador. Os ficheiros não incluem IMEI, chassis ou telefone do SIM; não foi criada uma API de exportação nem uma tabela adicional.
 
@@ -137,7 +140,7 @@ Cada secção mantém estados próprios de loading. Erros são exibidos em banne
 
 ## Formulários
 
-Os formulários usam `FormData` e validação nativa/servidor. Campos principais têm `required`, limites de comprimento e tipos HTML. Zod no backend é a validação autoritativa.
+Os formulários usam `FormData` e validação nativa/servidor. Os campos obrigatórios de veículos, utilizadores, geocercas e regras de velocidade têm asterisco e legenda, com mensagens de validação em português. O limite de velocidade individual pode ficar vazio para remover o limite. Zod no backend é a validação autoritativa.
 
 ## Design
 
