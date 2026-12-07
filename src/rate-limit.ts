@@ -12,6 +12,7 @@ type RateLimitSettings = {
   expensiveReadLimit?: number;
   tripsLimit?: number;
   writeLimit?: number;
+  accountSecurityLimit?: number;
 };
 
 export type ApiRateLimiters = {
@@ -23,7 +24,8 @@ type AuthenticatedRateLimitTier =
   | "standard"
   | "expensiveRead"
   | "trips"
-  | "write";
+  | "write"
+  | "accountSecurity";
 
 const rateLimitMessage = {
   error: "Demasiados pedidos. Tente novamente mais tarde.",
@@ -62,6 +64,16 @@ function getAuthenticatedRateLimitTier(request: Request): AuthenticatedRateLimit
     )
   ) {
     return "expensiveRead";
+  }
+
+  if (
+    method === "POST" &&
+    (
+      routePath === "/api/access/me/password" ||
+      routePath === "/api/access/me/revoke-sessions"
+    )
+  ) {
+    return "accountSecurity";
   }
 
   if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
@@ -119,6 +131,11 @@ export function createApiRateLimiters(
     settings.writeLimit,
     10,
   );
+  const accountSecurityLimit = getLimitFromEnvironment(
+    "RATE_LIMIT_ACCOUNT_SECURITY_PER_MINUTE",
+    settings.accountSecurityLimit,
+    3,
+  );
 
   const createLimiter = (
     limit: number,
@@ -145,6 +162,7 @@ export function createApiRateLimiters(
     expensiveRead: createLimiter(expensiveReadLimit, authenticatedKey),
     trips: createLimiter(tripsLimit, authenticatedKey),
     write: createLimiter(writeLimit, authenticatedKey),
+    accountSecurity: createLimiter(accountSecurityLimit, authenticatedKey),
   };
 
   return {

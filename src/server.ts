@@ -65,6 +65,8 @@ import {
   toVehicleSpeedLimitMetadata,
   withTraccarSpeedLimit,
 } from "./speed-limits.js";
+import { createSelfServiceAccountHandlers } from "./self-service-account-routes.js";
+import { getSessionClaims } from "./session-revocation.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -83,6 +85,98 @@ const supabaseAdmin = createClient(
   config.supabaseUrl,
   config.supabaseServiceRoleKey,
 );
+
+async function updateAuthenticatedAuthProfile(
+  accessToken: string,
+  changes: {
+    email?: string;
+    data?: Record<string, unknown>;
+  },
+) {
+  const response = await fetch(`${config.supabaseUrl}/auth/v1/user`, {
+    method: "PUT",
+    headers: {
+      apikey: config.supabaseAnonKey,
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(changes),
+  });
+  if (!response.ok) {
+    throw new Error("Supabase profile update failed");
+  }
+  return response.json() as Promise<{ new_email?: string }>;
+}
+
+async function verifyCurrentPassword(email: string, password: string) {
+  const response = await fetch(
+    `${config.supabaseUrl}/auth/v1/token?grant_type=password`,
+    {
+      method: "POST",
+      headers: {
+        apikey: config.supabaseAnonKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ email, password }),
+    },
+  );
+  if (!response.ok) return false;
+
+  const session = await response.json() as { access_token?: string };
+  if (session.access_token) {
+    const logoutResponse = await fetch(`${config.supabaseUrl}/auth/v1/logout?scope=local`, {
+      method: "POST",
+      headers: {
+        apikey: config.supabaseAnonKey,
+        Authorization: `Bearer ${session.access_token}`,
+      },
+    });
+    if (!logoutResponse.ok) {
+      throw new Error("Could not close password verification session");
+    }
+  }
+  return true;
+}
+
+async function revokeOwnSessions(
+  userId: string,
+  accessToken: string,
+  keepCurrent: boolean,
+) {
+  const claims = getSessionClaims(accessToken);
+  if (keepCurrent && !claims?.sessionId) {
+    throw new Error("Current application session is not identifiable");
+  }
+
+  const revokedAtMs = keepCurrent && claims
+    ? claims.issuedAt * 1000 - 1
+    : Date.now();
+  const revokedAt = new Date(revokedAtMs).toISOString();
+  const { error: updateError } = await supabaseAdmin
+    .from("app_profiles")
+    .update({ session_revoked_at: revokedAt })
+    .eq("user_id", userId);
+  if (updateError) throw updateError;
+
+  let sessionsQuery = supabaseAdmin
+    .from("app_sessions")
+    .update({ revoked_at: new Date(Date.now()).toISOString() })
+    .eq("user_id", userId)
+    .is("revoked_at", null);
+  if (keepCurrent && claims?.sessionId) {
+    sessionsQuery = sessionsQuery.neq("id", claims.sessionId);
+  }
+  const { error: sessionsError } = await sessionsQuery;
+  if (sessionsError) throw sessionsError;
+
+  invalidateLiveClientsForUser(
+    userId,
+    true,
+    keepCurrent ? claims?.sessionId : null,
+  );
+  return { revokedAt, keptCurrent: keepCurrent };
+}
+
 type TraccarGeofence = { id: number; [key: string]: unknown };
 
 async function getGeofenceDeviceIds(appUser: AppUser): Promise<number[] | undefined> {
@@ -1987,7 +2081,11 @@ app.get("/api/live", requireUser, requirePermission("map.view"), async (req, res
   res.flushHeaders();
   res.write(": connected\n\n");
 
-  addLiveClient(res, res.locals.appUser);
+  const authorization = req.headers.authorization;
+  const claims = authorization?.startsWith("Bearer ")
+    ? getSessionClaims(authorization.slice("Bearer ".length))
+    : null;
+  addLiveClient(res, res.locals.appUser, claims?.sessionId || null);
   req.on("close", () => removeLiveClient(res));
 });
 
@@ -1997,6 +2095,85 @@ app.get(
   async (_req, res) => {
     res.json(res.locals.appUser);
   },
+);
+
+const selfServiceAccountHandlers = createSelfServiceAccountHandlers({
+  async updateProfile(appUser, authUser, accessToken, update) {
+    const metadata = { ...(authUser.user_metadata || {}) };
+    if (update.contact !== undefined) metadata.contact = update.contact;
+    if (update.whatsapp !== undefined) metadata.whatsapp = update.whatsapp;
+
+    const emailChanged = Boolean(
+      update.email &&
+      update.email.toLowerCase() !== (authUser.email || "").toLowerCase(),
+    );
+    if (emailChanged || update.contact !== undefined || update.whatsapp !== undefined) {
+      await updateAuthenticatedAuthProfile(accessToken, {
+        ...(emailChanged ? { email: update.email } : {}),
+        data: metadata,
+      });
+    }
+    if (update.displayName !== undefined) {
+      const { error } = await supabaseAdmin
+        .from("app_profiles")
+        .update({ display_name: update.displayName })
+        .eq("user_id", appUser.id);
+      if (error) throw error;
+    }
+
+    return {
+      id: appUser.id,
+      displayName: update.displayName ?? appUser.displayName,
+      email: authUser.email || null,
+      contact: update.contact !== undefined
+        ? update.contact
+        : typeof metadata.contact === "string"
+          ? metadata.contact
+          : null,
+      whatsapp: update.whatsapp !== undefined
+        ? update.whatsapp
+        : typeof metadata.whatsapp === "string"
+          ? metadata.whatsapp
+          : null,
+      emailVerificationRequired: emailChanged,
+    };
+  },
+  verifyCurrentPassword,
+  async updatePassword(userId, newPassword) {
+    const { data, error } = await supabaseAdmin.auth.admin.updateUserById(
+      userId,
+      { password: newPassword },
+    );
+    if (error || !data.user) {
+      throw new Error("Supabase password update failed");
+    }
+  },
+  revokeSessions: revokeOwnSessions,
+  auditAction,
+});
+
+app.get(
+  "/api/access/me/profile",
+  requireUser,
+  selfServiceAccountHandlers.get,
+);
+
+app.put(
+  "/api/access/me/profile",
+  requireUser,
+  selfServiceAccountHandlers.update,
+);
+
+app.post(
+  "/api/access/me/password",
+  requireUser,
+  selfServiceAccountHandlers.changePassword,
+);
+
+app.post(
+  "/api/access/me/revoke-sessions",
+  requireUser,
+  selfServiceAccountHandlers.revoke,
 );
 
 app.get(

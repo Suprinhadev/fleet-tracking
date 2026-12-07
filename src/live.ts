@@ -3,16 +3,23 @@ import type { AppUser } from "./auth.js";
 import { filterLiveMessageForUser } from "./permissions.js";
 import type { LiveMessage } from "./types.js";
 
-type LiveUser = Pick<AppUser, "id" | "role" | "deviceIds" | "organizationId">;
+type LiveUser = Pick<AppUser, "id" | "role" | "deviceIds" | "organizationId"> & {
+  sessionId: string | null;
+};
 
 const clients = new Map<Response, LiveUser>();
 
-export function addLiveClient(res: Response, appUser: LiveUser) {
+export function addLiveClient(
+  res: Response,
+  appUser: Pick<AppUser, "id" | "role" | "deviceIds" | "organizationId">,
+  sessionId: string | null = null,
+) {
   clients.set(res, {
     id: appUser.id,
     role: appUser.role,
     deviceIds: [...appUser.deviceIds],
     organizationId: appUser.organizationId,
+    sessionId,
   });
   res.on("close", () => clients.delete(res));
 }
@@ -21,13 +28,18 @@ export function removeLiveClient(res: Response) {
   clients.delete(res);
 }
 
-export function invalidateLiveClientsForUser(userId: string, accessRevoked: boolean) {
+export function invalidateLiveClientsForUser(
+  userId: string,
+  accessRevoked: boolean,
+  keepSessionId?: string | null,
+) {
   const message: LiveMessage = accessRevoked
     ? { accessRevoked: true }
     : { accessChanged: true };
   const payload = `data: ${JSON.stringify(message)}\n\n`;
   for (const [response, appUser] of clients) {
     if (appUser.id !== userId) continue;
+    if (keepSessionId && appUser.sessionId === keepSessionId) continue;
     response.write(payload);
     response.end();
     clients.delete(response);

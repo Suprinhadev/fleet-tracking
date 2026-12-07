@@ -106,6 +106,31 @@ test("authenticated limits are per user and per route, with stricter tiers for c
   assert.equal((await send("/api/devices", "user-a", "POST")).status, 429);
 });
 
+test("account security routes use a stricter per-user limit", async (t) => {
+  const app = express();
+  app.use(express.json());
+  const limiters = createApiRateLimiters({
+    windowMs: 60_000,
+    accountSecurityLimit: 1,
+  });
+  const setTestUser: RequestHandler = (_req, res, next) => {
+    res.locals.appUser = { id: "account-user" };
+    next();
+  };
+  const applyAuthenticatedLimit: RequestHandler = (req, res, next) =>
+    limiters.authenticated(req)(req, res, next);
+  app.post(
+    "/api/access/me/password",
+    setTestUser,
+    applyAuthenticatedLimit,
+    (_req, res) => res.sendStatus(204),
+  );
+  const baseUrl = await listen(app, t);
+
+  assert.equal((await fetch(`${baseUrl}/api/access/me/password`, { method: "POST" })).status, 204);
+  assert.equal((await fetch(`${baseUrl}/api/access/me/password`, { method: "POST" })).status, 429);
+});
+
 test("report fan-out limit is configurable and invalid environment values fail clearly", async (t) => {
   const previousTripsLimit = process.env.RATE_LIMIT_TRIPS_PER_MINUTE;
   const previousWriteLimit = process.env.RATE_LIMIT_WRITE_PER_MINUTE;
