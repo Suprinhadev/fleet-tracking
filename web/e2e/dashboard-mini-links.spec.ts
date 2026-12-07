@@ -204,8 +204,8 @@ test("alert category links filter by status and geofence links keep every status
   await expect(page).toHaveURL(/section=alerts&status=open&category=overspeed/);
   await expect(page.locator(".alert-filters select").nth(0)).toHaveValue("open");
   await expect(page.locator(".alert-filters select").nth(1)).toHaveValue("overspeed");
-  await expect(page.locator(".alert-list")).toContainText("overspeed");
-  await expect(page.locator(".alert-list")).not.toContainText("geofenceEnter");
+  await expect(page.locator(".alert-list")).toContainText("Excesso de velocidade");
+  await expect(page.locator(".alert-list")).not.toContainText("Entrada na geocerca");
   await expect(page.locator(".alert-list .alert-card")).toHaveCount(overviewOverspeedCount);
 
   await page.goto("/?section=overview");
@@ -230,14 +230,14 @@ test("alert category links filter by status and geofence links keep every status
   await expect(page).toHaveURL(/section=alerts&category=geofence/);
   expect(new URL(page.url()).searchParams.has("status")).toBe(false);
   await expect(page.locator(".alert-filters select").nth(0)).toHaveValue("all");
-  await expect(page.locator(".alert-list")).toContainText("geofenceEnter");
-  await expect(page.locator(".alert-list")).toContainText("geofenceExit");
+  await expect(page.locator(".alert-list")).toContainText("Entrada na geocerca");
+  await expect(page.locator(".alert-list")).toContainText("Saída da geocerca");
   await expect(page.locator(".alert-list .alert-card")).toHaveCount(geofenceCount);
 
   await page.locator(".alert-filters select").nth(0).selectOption("resolved");
   await expect(page.locator(".alert-filters select").nth(0)).toHaveValue("resolved");
-  await expect(page.locator(".alert-list")).toContainText("geofenceExit");
-  await expect(page.locator(".alert-list")).not.toContainText("geofenceEnter");
+  await expect(page.locator(".alert-list")).toContainText("Saída da geocerca");
+  await expect(page.locator(".alert-list")).not.toContainText("Entrada na geocerca");
   await expect(page.locator(".alert-list .alert-card")).toHaveCount(1);
 });
 
@@ -249,7 +249,7 @@ test("ignores invalid filters in a manually opened alert URL", async ({ page }) 
   await expect(page.locator(".alert-filters select").nth(1)).toHaveValue("all");
   await expect(page.locator(".alert-list .alert-card")).toHaveCount(alerts.length);
   await expect(
-    page.locator(".metric-card").filter({ hasText: "Graves" }).getByRole("link"),
+    page.locator(".metric-card").filter({ hasText: "Velocidade / geocerca abertas" }).getByRole("link"),
   ).toHaveCount(0);
 });
 

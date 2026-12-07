@@ -107,7 +107,9 @@ Utilizadores com `trips.export` podem descarregar um CSV com o resumo e as viage
 
 ### Alertas
 
-Lista alertas e permite reconhecer/resolver conforme papel.
+Lista os até 200 alertas mais recentes, com filtros de estado e categoria. Os tipos conhecidos são apresentados em português; tipos desconhecidos mantêm o nome recebido. O indicador “Velocidade / geocerca abertas” conta eventos abertos dessas duas categorias, não uma severidade atribuída pela API. Reconhecer e resolver exigem `alerts.acknowledge` e papel `developer`, `owner` ou `manager`.
+
+Eventos recebidos pelo live atualizam alertas e notificações sem pedidos simultâneos para a mesma lista. Como o evento pode chegar antes da gravação, são feitas até cinco consultas para confirmar o respetivo ID; se não for confirmado, é mostrado um aviso e a sincronização imediata não é garantida. As listas mantêm os limites dos endpoints.
 
 O sino consulta notificações com `alerts.view` e distingue carregamento, erro com nova tentativa e lista vazia. App reflete o estado devolvido pela API e Navegador a permissão local; Email e WhatsApp indicam apenas a configuração dos webhooks globais da API, não dados do perfil nem confirmação de entrega. Se a consulta dos canais falhar, estes são apresentados como indisponíveis.
 
