@@ -86,6 +86,7 @@ import VehicleQuickDetails, {
 } from "./VehicleQuickDetails";
 import VehicleProfileView, { type VehicleProfileTab } from "./VehicleProfileView";
 import AccountMenu, { type Profile } from "./AccountMenu";
+import UserOverview from "./UserOverview";
 
 const TrackerMap = dynamic(() => import("./TrackerMap"), { ssr: false });
 
@@ -888,12 +889,21 @@ export default function Dashboard() {
     message: string;
   } | null>(null);
   const [fleetUsers, setFleetUsers] = useState<FleetUser[]>([]);
+  const [overviewUserId, setOverviewUserId] = useState<string | null>(null);
+  const overviewUserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersLoadError, setUsersLoadError] = useState("");
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationsLoadError, setOrganizationsLoadError] = useState("");
   const [organizationRefreshVersion, setOrganizationRefreshVersion] = useState(0);
   const [usersActiveTab, setUsersActiveTab] = useState<"users" | "organizations">("users");
+  useEffect(() => {
+    if (activeSection !== "users" ||
+        (accessRoleCode !== "developer" && accessRoleCode !== "owner") ||
+        !effectivePermissions.includes("users.manage") || accessBlockedReason) {
+      setOverviewUserId(null);
+    }
+  }, [activeSection, accessRoleCode, effectivePermissions, accessBlockedReason]);
   const [vehicleGroups, setVehicleGroups] = useState<VehicleGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupsLoadError, setGroupsLoadError] = useState("");
@@ -1357,6 +1367,7 @@ export default function Dashboard() {
 
   function navigateToSection(section: typeof activeSection) {
     if (!canOpenSection(section)) return;
+    setOverviewUserId(null);
     setViewingVehicle(null);
     setActiveSection(section);
     const options: DashboardMiniLinkOptions = { section };
@@ -7506,18 +7517,33 @@ export default function Dashboard() {
                         {user.disabled ? "Desativado" : "Ativo"}
                       </span>
                       {hasAccess("users.manage") && (
-                        <button
-                          type="button"
-                          className="edit-user-button"
-                          onClick={() => {
-                            setUserEditError("");
-                            setUserPermissionsError("");
-                            setUserEditTab("user");
-                            setEditingUser(user);
-                          }}
-                        >
-                          Editar
-                        </button>
+                        <div className="user-card-actions">
+                          {(accessRoleCode === "developer" || accessRoleCode === "owner") &&
+                            effectivePermissions.includes("users.manage") && !accessBlockedReason && (
+                            <button
+                              type="button"
+                              className="edit-user-button"
+                              onClick={(event) => {
+                                overviewUserTriggerRef.current = event.currentTarget;
+                                setOverviewUserId(user.id);
+                              }}
+                            >
+                              Ver ficha
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="edit-user-button"
+                            onClick={() => {
+                              setUserEditError("");
+                              setUserPermissionsError("");
+                              setUserEditTab("user");
+                              setEditingUser(user);
+                            }}
+                          >
+                            Editar
+                          </button>
+                        </div>
                       )}
                     </article>
                   ))}
@@ -8494,6 +8520,22 @@ export default function Dashboard() {
           </div>
         </Drawer>
       )}
+      {overviewUserId && activeSection === "users" &&
+        (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+        effectivePermissions.includes("users.manage") && !accessBlockedReason && (
+          <UserOverview
+            key={overviewUserId}
+            userId={overviewUserId}
+            onClose={() => {
+              setOverviewUserId(null);
+              overviewUserTriggerRef.current?.focus();
+            }}
+            roleLabel={getRoleLabel}
+            actionLabel={getAuditActionLabel}
+            entityLabel={getAuditEntityLabel}
+            formatDate={formatReportDateTime}
+          />
+        )}
       {vehicleFormOpen && (
         <Drawer
           open={vehicleFormOpen}
