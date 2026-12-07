@@ -109,6 +109,8 @@ Utilizadores com `trips.export` podem descarregar um CSV com o resumo e as viage
 
 Lista alertas e permite reconhecer/resolver conforme papel.
 
+O sino consulta notificações com `alerts.view` e distingue carregamento, erro com nova tentativa e lista vazia. App reflete o estado devolvido pela API e Navegador a permissão local; Email e WhatsApp indicam apenas a configuração dos webhooks globais da API, não dados do perfil nem confirmação de entrega. Se a consulta dos canais falhar, estes são apresentados como indisponíveis.
+
 ### Utilizadores
 
 As mini-abas separam utilizadores e organizações. A lista de utilizadores, atribuições e criação/edição só ficam disponíveis conforme as permissões efectivas. Os indicadores mostram utilizadores ativos, os três presets reais de permissão e veículos atribuídos; o papel de owner é apresentado como Admin sem alterar o valor interno. A edição abre um único modal com as abas Utilizador (perfil, estado, segurança e veículos atribuídos) e Permissões (preset, permissões individuais/sensíveis e limite de playback). Admin só recebe utilizadores da sua organização; o backend continua a validar o acesso.
