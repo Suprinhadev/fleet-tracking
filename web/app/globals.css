@@ -3009,8 +3009,14 @@ button { cursor: pointer; }
 }
 
 .user-card {
-  grid-template-columns: 44px minmax(180px, 1fr) auto auto auto;
+  grid-template-columns: 44px minmax(180px, 1fr) auto auto auto auto;
   gap: 12px;
+}
+
+.user-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .user-avatar {
@@ -3637,6 +3643,72 @@ button { cursor: pointer; }
   color: var(--navy);
   font-size: 12px;
   font-weight: 800;
+}
+
+.user-overview {
+  display: grid;
+  gap: 20px;
+  padding: 20px;
+}
+
+.user-overview-section {
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+
+.user-overview-section h3,
+.user-overview-section p,
+.user-overview-section ul {
+  margin: 0;
+}
+
+.user-overview-section h3 {
+  color: var(--navy);
+  font-size: 15px;
+}
+
+.user-overview-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.user-overview-details > div {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px;
+}
+
+.user-overview-details dt,
+.user-overview-audit span,
+.user-overview-audit time {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.user-overview-details dd {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.user-overview-audit {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.user-overview-audit li {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px;
+  overflow-wrap: anywhere;
 }
 
 .user-edit-modal {
@@ -4508,6 +4580,7 @@ button { cursor: pointer; }
   .user-device-picker,
   .user-password-notice { grid-column: 1; }
   .user-card { grid-template-columns: 44px minmax(0, 1fr) auto; }
+  .user-card-actions { grid-column: 2 / -1; }
   .user-device-count { display: none; }
   .alert-card { grid-template-columns: 1fr auto; }
   .alert-actions { grid-column: 1 / -1; }
@@ -4827,6 +4900,13 @@ button { cursor: pointer; }
   animation: dashboard-drawer-in .2s ease-out;
 }
 
+.user-overview-drawer {
+  width: min(600px, 100%);
+  max-width: 100%;
+  box-sizing: border-box;
+  animation: user-overview-drawer-in .2s ease-out;
+}
+
 .confirm-dialog { width: min(440px, 100%); }
 
 .confirm-dialog-content {
@@ -4867,6 +4947,11 @@ button { cursor: pointer; }
 @keyframes dashboard-drawer-in {
   from { transform: translateX(24px); opacity: .8; }
   to { transform: translateX(0); opacity: 1; }
+}
+
+@keyframes user-overview-drawer-in {
+  from { opacity: .8; }
+  to { opacity: 1; }
 }
 
 @media (max-width: 760px) {

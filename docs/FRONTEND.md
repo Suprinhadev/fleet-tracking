@@ -113,6 +113,8 @@ Lista alertas e permite reconhecer/resolver conforme papel.
 
 As mini-abas separam utilizadores e organizações. A lista de utilizadores, atribuições e criação/edição só ficam disponíveis conforme as permissões efectivas. Os indicadores mostram utilizadores ativos, os três presets reais de permissão e veículos atribuídos; o papel de owner é apresentado como Admin sem alterar o valor interno. A edição abre um único modal com as abas Utilizador (perfil, estado, segurança e veículos atribuídos) e Permissões (preset, permissões individuais/sensíveis e limite de playback). Admin só recebe utilizadores da sua organização; o backend continua a validar o acesso.
 
+Programador e Admin com `users.manage` podem abrir a ficha através de `GET /api/access/users/:userId/overview`. A ficha mostra identidade, estado, veículos atribuídos e até 20 ações recentes; o servidor aplica os respetivos âmbitos. Quando `vehiclesRestricted` é verdadeiro, apresenta um aviso de permissão. Uma lista de auditoria vazia não distingue ausência de ações de falta de `audit.view`. Erros permitem nova tentativa e o fecho devolve o foco à ação que abriu a ficha.
+
 Programador escolhe um plano ao criar uma organização e pode alterá-lo depois. Dono cria organizações-filhas sem escolher o plano; a filha herda automaticamente o plano da mãe.
 
 ### Geocercas
