@@ -11,3 +11,9 @@ A API de produção é construída a partir desta release (`prod-release-2026120
 `GET /api/groups` e `GET /api/groups/:groupId` permitem consultar grupos. Developer tem âmbito global; Dono fica limitado à sua árvore de organizações; Gestor e Dispatcher também ficam limitados aos veículos autorizados. As operações de criação e edição continuam restritas a Developer e Dono.
 
 `POST /api/groups` aceita `organizationId`, `name`, `description` opcional e `deviceIds` opcional. `PUT /api/groups/:groupId` actualiza dados e, se enviado, substitui a lista de veículos; `PUT /api/groups/:groupId/devices` mantém-se para substituir apenas essa lista. Um veículo já atribuído a outro grupo devolve `409 Conflict`; as alterações são auditadas com a organização do grupo.
+
+## Overview de utilizador
+
+`GET /api/access/users/:userId/overview` exige autenticação, papel Developer ou Dono e `users.manage`. Developer tem âmbito global; Dono vê apenas utilizadores não Developer da sua própria organização, tal como em `GET /api/access/users`. IDs inválidos devolvem `400` e utilizadores inexistentes ou fora do âmbito devolvem `404`.
+
+A resposta inclui perfil, contacto e WhatsApp, organização, estado de bloqueio e veículos atribuídos visíveis. Sem `vehicles.view`, `vehicles` é `[]` e `vehiclesRestricted` é `true`; caso contrário é `false`. A lista `recentAudit` contém até 20 ações recentes do utilizador como ator ou entidade `user`, respeitando o âmbito de auditoria existente; sem `audit.view` é `[]`. Os detalhes das ações não são incluídos.

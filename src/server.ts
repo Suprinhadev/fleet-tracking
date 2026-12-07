@@ -67,6 +67,7 @@ import {
 } from "./speed-limits.js";
 import { createSelfServiceAccountHandlers } from "./self-service-account-routes.js";
 import { getSessionClaims } from "./session-revocation.js";
+import { createUserOverviewHandler } from "./user-overview-routes.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -254,6 +255,22 @@ async function getOrganizationTreeIds(rootOrganizationId: string): Promise<strin
     return [];
   }
   return getOrganizationSubtreeIds(rootOrganizationId, treeRows);
+}
+
+async function getAuditOwnerOrganizationIds(organizationId: string): Promise<string[]> {
+  const { data, error } = await supabaseAdmin.rpc(
+    "get_organization_tree",
+    { root_organization_id: organizationId },
+  );
+  if (error) throw error;
+  const treeRows = (data || []) as OrganizationTreeRow[];
+  if (
+    treeRows.some((row) => row.depth_limit_exceeded) ||
+    !treeRows.some((row) => row.organization_id === organizationId)
+  ) {
+    throw new Error("Hierarquia da organização inválida para consulta de auditoria.");
+  }
+  return getOrganizationSubtreeIds(organizationId, treeRows);
 }
 
 const reportCache = new Map<string, { expiresAt: number; value: unknown }>();
@@ -1947,21 +1964,7 @@ app.get(
   requireRole("developer", "owner", "manager", "dispatcher"),
   requirePermission("audit.view"),
   createAuditHandler({
-    getOwnerOrganizationIds: async (organizationId) => {
-      const { data, error } = await supabaseAdmin.rpc(
-        "get_organization_tree",
-        { root_organization_id: organizationId },
-      );
-      if (error) throw error;
-      const treeRows = (data || []) as OrganizationTreeRow[];
-      if (
-        treeRows.some((row) => row.depth_limit_exceeded) ||
-        !treeRows.some((row) => row.organization_id === organizationId)
-      ) {
-        throw new Error("Hierarquia da organização inválida para consulta de auditoria.");
-      }
-      return getOrganizationSubtreeIds(organizationId, treeRows);
-    },
+    getOwnerOrganizationIds: getAuditOwnerOrganizationIds,
     getAlertEventIds: async (deviceIds) => {
       const eventIds = new Set<number>();
       const pageSize = 1000;
@@ -2281,6 +2284,19 @@ app.get(
       res.status(500).json({ error: (error as Error).message });
     }
   },
+);
+
+app.get(
+  "/api/access/users/:userId/overview",
+  requireUser,
+  requireRole("developer", "owner"),
+  requirePermission("users.manage"),
+  createUserOverviewHandler({
+    supabase: supabaseAdmin,
+    getOwnerOrganizationIds: getAuditOwnerOrganizationIds,
+    getOrganizationDeviceIds: getOrganizationGroupDeviceIds,
+    getDevices: () => traccar.get<Array<{ id: number; name: string }>>("/api/devices"),
+  }),
 );
 
 app.post(
