@@ -87,7 +87,7 @@ Usa o logo AiConnect como fundo fullscreen, com blur e overlay escuro; o formul�
 
 O login permite mostrar/ocultar a senha, evita submissões duplicadas e apresenta feedback de carregamento/erro. A recuperação envia o pedido por `browserSupabase().auth.resetPasswordForEmail`, sem expor o endpoint administrativo nem a chave service-role; o link regressa à origem actual em `/reset-password`, onde a nova senha é confirmada e actualizada. A senha exige pelo menos 12 caracteres. O endereço de redirecionamento deve estar permitido na configuração de Redirect URLs do Supabase Auth.
 
-No dashboard, a sidebar usa fundo vinho/carvão, com texto branco e destaque vermelho na navegação activa. O logótipo transparente mantém as cores originais da marca, sem cartão branco. O restante fundo mantém-se claro; a transparência/blur fica limitada à topbar, notificações e painéis da visão geral, sem alterar a legibilidade das tabelas e do mapa.
+No dashboard, a sidebar usa fundo vinho/carvão, com texto branco e destaque vermelho na navegação activa. O logótipo mantém as cores originais sobre um cabeçalho branco que ocupa toda a largura da sidebar e se alinha à topbar em desktop e mobile. O restante fundo mantém-se claro; a transparência/blur fica limitada à topbar, notificações e painéis da visão geral, sem alterar a legibilidade das tabelas e do mapa.
 
 ### Mapa
 
