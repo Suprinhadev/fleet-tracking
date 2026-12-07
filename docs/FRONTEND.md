@@ -55,6 +55,8 @@ As definições da plataforma são apenas de leitura e exclusivas do Programador
 
 O logout executa `supabase.auth.signOut()`.
 
+O menu da conta permite editar nome, email, contacto e WhatsApp através de `/api/access/me/profile`, e alterar a password ou solicitar a revogação das outras sessões através das rotas self-service. Uma alteração de email apresenta aviso de confirmação, dependente da configuração do Supabase Auth. A revogação não apaga fisicamente refresh tokens; o comportamento real de sessões e confirmação deve ser validado no ambiente de produção. Erros de rede ou servidor em alterações podem corresponder a operações parcialmente aplicadas.
+
 ## Estado
 
 Não há Redux/Zustand/Context global. `Dashboard.tsx` usa `useState`, `useEffect`, `useMemo` e `useRef`. A única sessão global relevante é a sessão do Supabase.

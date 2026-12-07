@@ -587,8 +587,38 @@ button { cursor: pointer; }
   background: transparent;
   color: var(--ink);
   text-align: left;
-  cursor: default;
+  cursor: pointer;
 }
+
+.account-menu { position: relative; }
+.account-menu-options {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 1500;
+  min-width: 180px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: white;
+  box-shadow: 0 18px 44px rgba(23,26,61,.16);
+}
+.account-menu-options button {
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+}
+.account-menu-options button:hover,
+.account-menu-options button:focus-visible { background: #f3f4f6; }
+.account-drawer { width: min(600px, 100%); }
+.account-panel { padding: 20px; }
+.account-panel .account-password-form { padding: 0; }
+.account-panel > p { line-height: 1.5; }
+.account-notice { grid-column: 1 / -1; color: #475569; font-size: 13px; line-height: 1.5; }
 
 .profile-button .avatar {
   width: 38px;
