@@ -128,7 +128,7 @@ export default function UserOverview({
   }, [userId, attempt]);
 
   return createPortal(
-    <Drawer open title="Ficha do utilizador" closeLabel="Fechar ficha" onClose={onClose}>
+    <Drawer open title="Ficha do utilizador" closeLabel="Fechar ficha" className="user-overview-drawer" onClose={onClose}>
       <div className="user-overview" ref={contentRef}>
         {loading ? <p role="status">A carregar ficha…</p> : error ? (
           <>

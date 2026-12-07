@@ -95,8 +95,9 @@ test("opens overview with profile, vehicles and audit; Escape restores focus", a
   await expect(trigger).toBeFocused();
 });
 
-test("restricted vehicles and missing values are explicit on mobile", async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 812 });
+async function checkRestrictedMobile(page: Page, width: number) {
+  await page.setViewportSize({ width, height: 812 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await mockDashboard(page);
   await page.route(`**/mock-api/api/access/users/${userId}/overview`, (route) =>
     route.fulfill({ status: 200, json: {
@@ -112,14 +113,33 @@ test("restricted vehicles and missing values are explicit on mobile", async ({ p
   await expect(dialog.getByText("Não tens permissão para ver os veículos atribuídos.")).toBeVisible();
   await expect(dialog.getByText("Sem veículos atribuídos")).toHaveCount(0);
   await expect(dialog.getByText("Sem ações recentes registadas")).toBeVisible();
-  const box = await dialog.boundingBox();
-  expect(box).not.toBeNull();
-  expect(box!.x).toBeGreaterThanOrEqual(0);
-  expect(box!.x + box!.width).toBeLessThanOrEqual(375);
+  const boxes = await dialog.evaluate((element: HTMLElement) => {
+    element.style.animation = "none";
+    void element.offsetWidth;
+    element.style.animation = "";
+    const animation = element.getAnimations()[0];
+    if (!animation) throw new Error("Drawer animation not found");
+    animation.pause();
+    return [0, 50, 100, 150, 200].map((time) => {
+      animation.currentTime = time;
+      const box = element.getBoundingClientRect();
+      return { left: box.left, right: box.right };
+    });
+  });
+  for (const box of boxes) {
+    expect(box.left).toBeGreaterThanOrEqual(0);
+    expect(box.right).toBeLessThanOrEqual(width);
+  }
   expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   await dialog.getByRole("button", { name: "Fechar ficha" }).click();
   await expect(trigger).toBeFocused();
-});
+}
+
+for (const width of [375, 320]) {
+  test(`restricted vehicles and mobile layout at ${width}px`, async ({ page }) => {
+    await checkRestrictedMobile(page, width);
+  });
+}
 
 test("404 and network failures remain visible and retry succeeds", async ({ page }) => {
   await mockDashboard(page);
