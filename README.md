@@ -26,6 +26,10 @@ A resposta inclui perfil, contacto e WhatsApp, organização, estado de bloqueio
 
 Em alertas e notificações, Developer mantém acesso global; Dono acede apenas aos veículos ativos associados à sua árvore organizacional e os restantes papéis aos dispositivos atribuídos. Reconhecer/resolver um alerta ou marcar uma notificação fora do âmbito de Dono devolve `404`. As permissões e restrições de papel existentes continuam obrigatórias. O estado de leitura da notificação continua partilhado.
 
-O live aplica as permissões efetivas e só envia eventos com `alerts.view`. O âmbito dos veículos de Dono é revalidado a cada mensagem, incluindo alterações de associação e hierarquia; se a validação falhar, a ligação é fechada. Alterações de permissões continuam a invalidar as ligações live no processo que as executa. O custo das consultas adicionais e o comportamento em múltiplos processos ainda não foram validados em ambiente real.
+`GET /api/positions` usa o mesmo âmbito por dispositivo: Developer global, Dono limitado à árvore organizacional e restantes papéis aos dispositivos atribuídos.
+
+O live aplica as permissões efetivas e só envia eventos com `alerts.view`. O âmbito de Dono é guardado em memória por até 10 segundos e invalidado no processo após alterações de veículos, atribuições ou organizações; consultas em curso anteriores à invalidação não são reutilizadas. Se a consulta falhar, a ligação é fechada. Alterações externas ou realizadas noutro processo só são detetadas após expirar a cache; o comportamento em múltiplos processos não foi validado em ambiente real.
 
 Na edição de veículos, Dono só pode atualizar veículos associados à sua árvore e os campos de organização enviados têm de pertencer a essa árvore. Quando não são enviados, as organizações existentes são preservadas. A atualização de Traccar e dos metadados continua distribuída e não transacional.
+
+Na criação de um veículo, se o Traccar criar o dispositivo mas o registo de metadados falhar, a API responde `502` com `traccarDeviceId`. O dispositivo não é removido automaticamente; é necessária reconciliação antes de voltar a tentar.

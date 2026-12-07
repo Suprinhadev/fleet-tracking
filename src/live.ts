@@ -8,6 +8,51 @@ type LiveUser = Pick<AppUser, "id" | "role" | "deviceIds" | "organizationId" | "
 };
 
 const clients = new Map<Response, LiveUser>();
+const OWNER_SCOPE_TTL_MS = 10_000;
+const ownerScopes = new Map<string, {
+  expiresAt: number;
+  promise: Promise<number[]>;
+}>();
+let ownerScopeGeneration = 0;
+
+export function invalidateOwnerScopeCache() {
+  ownerScopeGeneration++;
+  ownerScopes.clear();
+}
+
+async function getCachedOwnerScope(
+  organizationId: string,
+  getOwnerDeviceIds: (organizationId: string) => Promise<number[]>,
+): Promise<{ deviceIds: number[]; generation: number }> {
+  while (true) {
+    const generation = ownerScopeGeneration;
+    const now = Date.now();
+    for (const [id, entry] of ownerScopes) {
+      if (entry.expiresAt <= now) ownerScopes.delete(id);
+    }
+    let entry = ownerScopes.get(organizationId);
+    if (!entry) {
+      const promise = getOwnerDeviceIds(organizationId);
+      entry = { expiresAt: Number.POSITIVE_INFINITY, promise };
+      ownerScopes.set(organizationId, entry);
+      const currentEntry = entry;
+      void promise.then(
+        () => {
+          if (ownerScopes.get(organizationId) === currentEntry) {
+            currentEntry.expiresAt = Date.now() + OWNER_SCOPE_TTL_MS;
+          }
+        },
+        () => {
+          if (ownerScopes.get(organizationId) === currentEntry) {
+            ownerScopes.delete(organizationId);
+          }
+        },
+      );
+    }
+    const deviceIds = await entry.promise;
+    if (generation === ownerScopeGeneration) return { deviceIds, generation };
+  }
+}
 
 export function addLiveClient(
   res: Response,
@@ -78,34 +123,21 @@ export function invalidateLiveClientsForOrganizations(
 
 export async function broadcastLive(
   message: LiveMessage,
-  getOwnerDeviceIds: (organizationId: string, deviceIds: number[]) => Promise<number[]>,
+  getOwnerDeviceIds: (organizationId: string) => Promise<number[]>,
 ) {
-  const candidates = new Set<number>();
-  for (const [items, field] of [
-    [message.devices, "id"],
-    [message.positions, "deviceId"],
-    [message.events, "deviceId"],
-  ] as const) {
-    for (const item of items || []) {
-      if (typeof item !== "object" || item === null) continue;
-      const id: unknown = Reflect.get(item, field);
-      if (typeof id === "number" && Number.isSafeInteger(id) && id > 0) candidates.add(id);
-    }
-  }
-  const scopes = new Map<string, Promise<number[]>>();
   await Promise.all([...clients].map(async ([client, appUser]) => {
     let scopedUser = appUser;
     if (appUser.role === "owner") {
       const organizationId = appUser.organizationId;
-      let scope = organizationId ? scopes.get(organizationId) : undefined;
-      if (organizationId && !scope) {
-        scope = candidates.size
-          ? getOwnerDeviceIds(organizationId, [...candidates])
-          : Promise.resolve([]);
-        scopes.set(organizationId, scope);
-      }
       try {
-        const currentIds = scope ? await scope : [];
+        let currentIds: number[] = [];
+        if (organizationId) {
+          let scope = await getCachedOwnerScope(organizationId, getOwnerDeviceIds);
+          while (scope.generation !== ownerScopeGeneration) {
+            scope = await getCachedOwnerScope(organizationId, getOwnerDeviceIds);
+          }
+          currentIds = scope.deviceIds;
+        }
         scopedUser = {
           ...appUser,
           deviceIds: currentIds,

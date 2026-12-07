@@ -43,6 +43,7 @@ import type { LiveMessage } from "./types.js";
 import {
   addLiveClient,
   broadcastLive,
+  invalidateOwnerScopeCache,
   invalidateLiveNonDeveloperClients,
   invalidateLiveClientsForOrganizations,
   invalidateLiveClientsForUser,
@@ -55,7 +56,6 @@ import {
 } from "./notifications.js";
 import { getNotificationDeliveryFailureUpdate } from "./notification-delivery.js";
 import {
-  positionQuerySchema,
   reportRangeQuerySchema,
   summaryQuerySchema,
 } from "./report-queries.js";
@@ -75,6 +75,8 @@ import {
   getVehicleOrganizationUpdate,
 } from "./device-scope.js";
 import { createEventHandlers } from "./event-routes.js";
+import { createPositionHandler } from "./position-routes.js";
+import { persistVehicleMetadata } from "./vehicle-creation.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -894,11 +896,14 @@ app.put(
           changed_by_user_id: res.locals.authUser.id,
         },
       );
+      invalidateOwnerScopeCache();
       if (error) throw error;
       await invalidateOrganizationTree(organizationId.data, false);
       res.json(Array.isArray(data) ? data[0] : data);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
+    } finally {
+      invalidateOwnerScopeCache();
     }
   },
 );
@@ -1148,11 +1153,14 @@ app.post(
           plan_inherited: planInherited,
         },
       );
+      invalidateOwnerScopeCache();
       if (error) throw error;
       const organization = Array.isArray(data) ? data[0] : data;
       res.status(201).json({ ...organization, planId, planCode });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
+    } finally {
+      invalidateOwnerScopeCache();
     }
   },
 );
@@ -1229,6 +1237,7 @@ app.put(
         .eq("id", parsedId.data)
         .select("*")
         .maybeSingle();
+      invalidateOwnerScopeCache();
       if (error) throw error;
       if (!data) return res.status(404).json({ error: "Organização não encontrada" });
       if (body.data.status !== undefined || body.data.parentId !== undefined) {
@@ -1250,6 +1259,8 @@ app.put(
       res.json(data);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
+    } finally {
+      invalidateOwnerScopeCache();
     }
   },
 );
@@ -1347,6 +1358,7 @@ app.post(
           updated_at: new Date().toISOString(),
         })
         .eq("traccar_device_id", deviceId.data);
+      invalidateOwnerScopeCache();
       if (updateError) throw updateError;
 
       const { error: historyError } = await supabaseAdmin
@@ -1372,6 +1384,8 @@ app.post(
       res.status(204).send();
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
+    } finally {
+      invalidateOwnerScopeCache();
     }
   },
 );
@@ -1483,9 +1497,8 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
       },
     );
 
-    const { error } = await supabaseAdmin
-      .from("fleet_vehicles")
-      .insert({
+    const saved = await persistVehicleMetadata(res, traccarDevice.id, async () => {
+      const { error } = await supabaseAdmin.from("fleet_vehicles").insert({
         traccar_device_id: traccarDevice.id,
         name: body.data.name,
         plate: body.data.plate || null,
@@ -1503,7 +1516,10 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
         sim_phone: body.data.simPhone || null,
         registration_status: body.data.registrationStatus || "active",
       });
-    if (error) throw error;
+      if (error) throw error;
+    });
+    invalidateOwnerScopeCache();
+    if (!saved) return;
 
     await auditAction(
       "vehicle_created",
@@ -1520,6 +1536,8 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
     });
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
+  } finally {
+    invalidateOwnerScopeCache();
   }
 });
 
@@ -1619,6 +1637,7 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
     const { error } = await supabaseAdmin
       .from("fleet_vehicles")
       .upsert({ traccar_device_id: id, name: traccarUpdate.name, ...metadataUpdate });
+    invalidateOwnerScopeCache();
     if (error) throw error;
 
     await auditAction(
@@ -1631,6 +1650,8 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
     res.json({ id, ...body.data, name: traccarUpdate.name, uniqueId: traccarUpdate.uniqueId });
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
+  } finally {
+    invalidateOwnerScopeCache();
   }
 });
 
@@ -1642,6 +1663,7 @@ app.delete("/api/devices/:deviceId", requireUser, requireRole("developer", "owne
     const id = deviceId.data;
     await traccar.delete(`/api/devices/${id}`);
     await supabaseAdmin.from("fleet_vehicles").delete().eq("traccar_device_id", id);
+    invalidateOwnerScopeCache();
     await supabaseAdmin.from("user_devices").delete().eq("traccar_device_id", id);
 
     await auditAction(
@@ -1653,6 +1675,8 @@ app.delete("/api/devices/:deviceId", requireUser, requireRole("developer", "owne
     res.status(204).send();
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
+  } finally {
+    invalidateOwnerScopeCache();
   }
 });
 
@@ -1764,36 +1788,10 @@ app.post(
   }
 });
 
-app.get("/api/positions", requireUser, requirePermission("map.view"), async (req, res) => {
-  const parsed = positionQuerySchema.safeParse(req.query);
-  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  if (parsed.data.from || parsed.data.to) {
-    if (!parsed.data.from || !parsed.data.to) {
-      return res.status(400).json({ error: "É necessário indicar o intervalo completo" });
-    }
-    const playbackError = getPlaybackRangeError(
-      res.locals.appUser,
-      parsed.data.from,
-      parsed.data.to,
-    );
-    if (playbackError) return res.status(403).json({ error: playbackError });
-  }
-  try {
-    const appUser = res.locals.appUser;
-    const positions = await traccar.get<Array<{ deviceId: number }>>(
-      "/api/positions",
-      parsed.data,
-    );
-    if (appUser.role === "developer" || appUser.role === "owner") {
-      return res.json(positions);
-    }
-    res.json(
-      positions.filter((position) => appUser.deviceIds.includes(position.deviceId)),
-    );
-  } catch (error) {
-    res.status(502).json({ error: (error as Error).message });
-  }
-});
+app.get("/api/positions", requireUser, requirePermission("map.view"), createPositionHandler({
+  getDeviceScope: getEventDeviceScope,
+  getPositions: (query) => traccar.get<Array<{ deviceId: number }>>("/api/positions", query),
+}));
 
 app.get("/api/reports/route", requireUser, requirePermission("trips.view"), async (req, res) => {
   const parsed = reportRangeQuerySchema.safeParse(req.query);
@@ -2585,8 +2583,8 @@ setInterval(() => {
 
 void connectTraccarSocket(traccar, socketUrl, async (message) => {
   await Promise.all([
-    broadcastLive(message as LiveMessage, async (organizationId, deviceIds) =>
-      getOrganizationDevices(await getAuditOwnerOrganizationIds(organizationId), deviceIds),
+    broadcastLive(message as LiveMessage, async (organizationId) =>
+      getOrganizationDevices(await getAuditOwnerOrganizationIds(organizationId)),
     ),
     (async () => {
       if (message.events?.length) {
