@@ -124,6 +124,12 @@ const vehicleTypeOptions: Array<{ value: VehicleType; label: string }> = [
   { value: "van", label: "Carrinha" },
 ];
 
+const permissionPresetOptions = [
+  { value: "consulta", label: "Consulta" },
+  { value: "operacional", label: "Operacional" },
+  { value: "completo", label: "Completo" },
+] as const;
+
 function getVehicleType(device?: Pick<Device, "vehicleType" | "category"> | null): VehicleType {
   const type = device?.vehicleType || device?.category;
   return vehicleTypeOptions.find((option) => option.value === type)?.value || "car";
@@ -134,7 +140,7 @@ function getRoleLabel(role: string): string {
     case "developer":
       return "Programador";
     case "owner":
-      return "Dono";
+      return "Admin";
     case "manager":
       return "Gestor";
     case "dispatcher":
@@ -5278,11 +5284,10 @@ export default function Dashboard() {
               />
             </div>
           ) : activeSection === "users" ? (
-            <div className="metrics">
+            <div className="metrics users-metrics">
               <KpiCard icon={<Users size={18} />} label="Utilizadores ativos" value={usersLoading ? "Carregando" : fleetUsers.filter((user) => !user.disabled).length || (accessLoaded ? 1 : 0)} />
-              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Perfis disponíveis" value="5" />
+              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Perfis de permissão" value={permissionPresetOptions.length} />
               <KpiCard icon={<Navigation size={18} />} tone="amber" label="Veículos atribuídos" value={fleetUsers.length ? new Set(fleetUsers.flatMap((user) => user.deviceIds)).size : (accessLoaded ? accessDeviceIds.length : "Carregando")} />
-              <KpiCard icon={<Users size={18} />} tone="navy" label="Papel atual" value={profileRole} />
             </div>
           ) : activeSection === "geofences" ? (
             <div className="metrics">
@@ -8544,7 +8549,7 @@ export default function Dashboard() {
               <label>
                 Papel
                 <select name="role" defaultValue={editingUser.role}>
-                  <option value="owner">Dono</option>
+                  <option value="owner">Admin</option>
                   <option value="manager">Gestor</option>
                   <option value="dispatcher">Operador</option>
                   <option value="viewer">Visualizador</option>
@@ -8653,9 +8658,11 @@ export default function Dashboard() {
                     Preset
                     <select name="preset" defaultValue={editingUser.preset || ""}>
                       <option value="">Personalizado</option>
-                      <option value="consulta">Consulta</option>
-                      <option value="operacional">Operacional</option>
-                      <option value="completo">Completo</option>
+                      {permissionPresetOptions.map((preset) => (
+                        <option key={preset.value} value={preset.value}>
+                          {preset.label}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <p className="section-note">
@@ -8845,13 +8852,13 @@ export default function Dashboard() {
                 Papel
                 <span className="user-role-control">
                   <select name="role" defaultValue="viewer">
-                    <option value="owner">Dono</option>
+                    <option value="owner">Admin</option>
                     <option value="manager">Gestor</option>
                     <option value="dispatcher">Operador</option>
                     <option value="viewer">Visualizador</option>
                   </select>
                   <InfoTip label="Sobre os papéis">
-                    Dono pode gerir toda a frota. Gestor, operador e visualizador só veem os veículos atribuídos; as permissões são verificadas também no servidor.
+                    Admin pode gerir toda a frota. Gestor, operador e visualizador só veem os veículos atribuídos; as permissões são verificadas também no servidor.
                   </InfoTip>
                 </span>
               </label>
