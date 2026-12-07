@@ -962,6 +962,9 @@ export default function Dashboard() {
   >("all");
   const [auditRefreshVersion, setAuditRefreshVersion] = useState(0);
   const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(true);
+  const [notificationsLoadError, setNotificationsLoadError] = useState("");
+  const [notificationsRefreshVersion, setNotificationsRefreshVersion] = useState(0);
   const [notificationOpen, setNotificationOpen] = useState(false);
   const [platformApiStatus, setPlatformApiStatus] = useState<PlatformCheckStatus>("idle");
   const [platformApiMessage, setPlatformApiMessage] = useState("");
@@ -983,12 +986,9 @@ export default function Dashboard() {
   const sidebarTouchStartRef = useRef<number | null>(null);
   const confirmationResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
   const tripLoadRequestRef = useRef(0);
-  const [notificationChannels, setNotificationChannels] = useState({
-    inApp: true,
-    browser: true,
-    email: false,
-    whatsapp: false,
-  });
+  const [notificationChannels, setNotificationChannels] = useState<NotificationChannelConfig | null>(null);
+  const [notificationChannelsLoading, setNotificationChannelsLoading] = useState(true);
+  const [browserNotificationPermission, setBrowserNotificationPermission] = useState<NotificationPermission | "unsupported">("unsupported");
   const [editingUser, setEditingUser] = useState<FleetUser | null>(null);
   const [userEditTab, setUserEditTab] = useState<"user" | "permissions">("user");
   const [editingVehicle, setEditingVehicle] = useState<Device | null>(null);
@@ -1544,6 +1544,11 @@ export default function Dashboard() {
     setAuditTotal(0);
     setAuditTotalPages(0);
     setNotifications([]);
+    setNotificationsLoading(true);
+    setNotificationsLoadError("");
+    setNotificationChannels(null);
+    setNotificationChannelsLoading(true);
+    setNotificationOpen(false);
     setAlertsLoadError("");
     setDataWarning("");
     setLastDataUpdatedAt(null);
@@ -1563,6 +1568,9 @@ export default function Dashboard() {
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (notificationWrapRef.current?.contains(document.activeElement)) {
+        notificationWrapRef.current.querySelector<HTMLButtonElement>(".notification-button")?.focus();
+      }
       setNotificationOpen(false);
       document.querySelectorAll<HTMLDetailsElement>(".info-tip[open]").forEach((tip) => {
         tip.open = false;
@@ -2114,11 +2122,13 @@ export default function Dashboard() {
 
   async function enableBrowserNotifications() {
     if (!("Notification" in window)) {
+      setBrowserNotificationPermission("unsupported");
       showFeedback("error", "Este navegador não suporta notificações.");
       return;
     }
     try {
       const permission = await Notification.requestPermission();
+      setBrowserNotificationPermission(permission);
       showFeedback(
         permission === "granted" ? "success" : "info",
         permission === "granted"
@@ -3925,41 +3935,105 @@ export default function Dashboard() {
     if (!supabase || !sessionReady || !accessLoaded) return;
     if (!hasAccess("alerts.view")) {
       setNotifications([]);
+      setNotificationsLoading(false);
+      setNotificationsLoadError("Não tens permissão para consultar notificações.");
+      setNotificationChannels(null);
+      setNotificationChannelsLoading(false);
       return;
     }
 
+    let active = true;
+    let inFlight = false;
+    let channelsInFlight = false;
+    const controller = new AbortController();
     const loadNotifications = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const { data } = await supabase.auth.getSession();
+        const { data, error } = await supabase.auth.getSession();
+        if (!active) return;
         const token = data.session?.access_token;
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-        if (!token || !baseUrl) return;
-        const response = await fetch(`${baseUrl}/api/notifications`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: "no-store",
-        });
-        if (response.ok) {
-          setNotifications((await response.json()) as NotificationEntry[]);
+        if (error || !token) throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+        if (!baseUrl) throw new Error("Configuração da API indisponível.");
+        if (!channelsInFlight) {
+          channelsInFlight = true;
+          setNotificationChannelsLoading(true);
+          void (async () => {
+            try {
+              const response = await fetch(`${baseUrl}/api/notifications/channels`, {
+                headers: { Authorization: `Bearer ${token}` },
+                cache: "no-store",
+                signal: controller.signal,
+              });
+              if (!response.ok) throw new Error("Canais de notificação indisponíveis.");
+              const channels: unknown = await response.json();
+              if (!isNotificationChannelConfig(channels)) throw new Error("Resposta de canais inválida.");
+              if (active) setNotificationChannels(channels);
+            } catch {
+              if (active) setNotificationChannels(null);
+            } finally {
+              channelsInFlight = false;
+              if (active) setNotificationChannelsLoading(false);
+            }
+          })();
         }
-        const channelsResponse = await fetch(`${baseUrl}/api/notifications/channels`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: "no-store",
-        });
-        if (channelsResponse.ok) {
-          setNotificationChannels(await channelsResponse.json());
+        try {
+          const response = await fetch(`${baseUrl}/api/notifications`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          if (response.status === 401) throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+          if (response.status === 403) throw new Error("Não tens permissão para consultar notificações.");
+          if (response.status === 429) throw new Error("Demasiadas tentativas. Aguarde e tente novamente.");
+          if (!response.ok) throw new Error(`Não foi possível carregar notificações (HTTP ${response.status}).`);
+          const result: unknown = await response.json();
+          if (!Array.isArray(result)) throw new Error("Resposta de notificações inválida.");
+          if (active) {
+            setNotifications(result as NotificationEntry[]);
+            setNotificationsLoadError("");
+          }
+        } catch (cause) {
+          if (active) {
+            setNotifications([]);
+            setNotificationsLoadError(cause instanceof TypeError
+              ? "Falha de comunicação ao carregar notificações."
+              : cause instanceof SyntaxError
+                ? "Resposta de notificações inválida."
+                : cause instanceof Error ? cause.message : "Não foi possível carregar notificações.");
+          }
+        } finally {
+          if (active) setNotificationsLoading(false);
         }
-      } catch {
-        setNotifications([]);
+      } catch (cause) {
+        if (active) {
+          setNotifications([]);
+          setNotificationsLoadError(cause instanceof TypeError
+            ? "Falha de comunicação ao carregar notificações."
+            : cause instanceof Error ? cause.message : "Não foi possível carregar notificações.");
+          setNotificationsLoading(false);
+          setNotificationChannels(null);
+          setNotificationChannelsLoading(false);
+        }
+      } finally {
+        inFlight = false;
       }
     };
 
+    setNotificationsLoading(true);
     void loadNotifications();
     const interval = window.setInterval(loadNotifications, 15000);
-    return () => window.clearInterval(interval);
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(interval);
+    };
   }, [
     accessLoaded,
     accessRoleCode,
     effectivePermissions,
+    notificationsRefreshVersion,
     sessionReady,
     supabase,
   ]);
@@ -5026,9 +5100,15 @@ export default function Dashboard() {
           </label>
           <div className="notification-wrap" ref={notificationWrapRef}>
             <button
+              type="button"
               className="icon-button notification-button"
-              onClick={() => setNotificationOpen((value) => !value)}
+              onClick={() => {
+                setBrowserNotificationPermission("Notification" in window ? Notification.permission : "unsupported");
+                setNotificationOpen((value) => !value);
+              }}
               aria-label="Abrir notificações"
+              aria-expanded={notificationOpen}
+              aria-controls="notification-panel"
             >
               <Bell size={18} />
               {notifications.filter((notification) => notification.status === "unread").length > 0 && (
@@ -5036,7 +5116,7 @@ export default function Dashboard() {
               )}
             </button>
             {notificationOpen && (
-              <div className="notification-panel">
+              <div id="notification-panel" className="notification-panel" role="region" aria-label="Notificações">
                 <div className="notification-heading">
                   <strong>Notificações</strong>
                   <button type="button" onClick={() => void enableBrowserNotifications()}>
@@ -5044,13 +5124,26 @@ export default function Dashboard() {
                   </button>
                 </div>
                 <div className="notification-channels">
-                  <span>Email: {notificationChannels.email ? "Ativo" : "Não configurado"}</span>
-                  <span>WhatsApp: {notificationChannels.whatsapp ? "Ativo" : "Não configurado"}</span>
+                  <span>App: {notificationChannelsLoading ? "A verificar" : !notificationChannels ? "Indisponível" : notificationChannels.inApp ? "Ativo" : "Indisponível"}</span>
+                  <span>Navegador: {browserNotificationPermission === "granted" ? "Permitido" : browserNotificationPermission === "denied" ? "Bloqueado" : browserNotificationPermission === "default" ? "Por ativar" : "Indisponível"}</span>
+                  <span>Email: {notificationChannelsLoading ? "A verificar" : !notificationChannels ? "Indisponível" : notificationChannels.email ? "Webhook configurado" : "Webhook não configurado"}</span>
+                  <span>WhatsApp: {notificationChannelsLoading ? "A verificar" : !notificationChannels ? "Indisponível" : notificationChannels.whatsapp ? "Webhook configurado" : "Webhook não configurado"}</span>
                   <InfoTip label="Sobre os canais de notificação">
-                    Email e WhatsApp dependem de webhooks configurados no backend. “Ativo” indica configuração disponível, não confirmação de entrega. Notificações do navegador exigem permissão neste dispositivo.
+                    Email e WhatsApp dependem de webhooks configurados na API, não no perfil. A configuração não confirma a entrega. Notificações do navegador exigem permissão neste dispositivo.
                   </InfoTip>
                 </div>
-                {notifications.length === 0 ? (
+                {notificationsLoading ? (
+                  <p className="notification-empty" role="status">A carregar notificações…</p>
+                ) : notificationsLoadError ? (
+                  <div className="notification-error">
+                    <p role="alert">{notificationsLoadError}</p>
+                    <button type="button" className="secondary-button" onClick={() => {
+                      notificationWrapRef.current?.querySelector<HTMLButtonElement>(".notification-button")?.focus();
+                      setNotificationsLoading(true);
+                      setNotificationsRefreshVersion((version) => version + 1);
+                    }}>Tentar novamente</button>
+                  </div>
+                ) : notifications.length === 0 ? (
                   <EmptyState
                     className="notification-empty-state"
                     compact

@@ -540,6 +540,14 @@ button { cursor: pointer; }
   font-size: 12px;
 }
 
+.notification-error {
+  padding: 16px 12px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.notification-error p { color: var(--status-unreliable-text); }
+
 .notification-channels {
   display: flex;
   flex-wrap: wrap;
@@ -4524,6 +4532,8 @@ button { cursor: pointer; }
 
   .main-area { width: 100%; margin-left: 0; }
   .topbar { height: 66px; padding: 0 14px; }
+  .notification-wrap { position: static; }
+  .notification-panel { top: calc(100% - 4px); left: 14px; right: 14px; width: auto; max-height: min(480px, calc(100dvh - 80px)); }
   .menu-button { display: grid; }
   .search-box { width: auto; flex: 1; }
   .profile-button div:nth-child(2), .profile-button > svg { display: none; }
