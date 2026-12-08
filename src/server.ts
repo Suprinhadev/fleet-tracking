@@ -7,15 +7,12 @@ import { requirePermission, requireRole, requireUser, type AppUser } from "./aut
 import { getTrustProxySetting } from "./rate-limit.js";
 import {
   canManageOrganization,
-  canViewDevice,
-  filterAllowedDevices,
   getPlaybackRangeError,
   ROLE_BASE_PERMISSIONS,
 } from "./permissions.js";
 import {
   getOrganizationPlanAccess,
   getOrganizationSubtreeIds,
-  isWithinOrganizationLimit,
   type OrganizationPlanChainRow,
   type OrganizationTreeRow,
 } from "./organization-plans.js";
@@ -35,6 +32,7 @@ import {
   type VehicleGroupRecord,
 } from "./vehicle-group-routes.js";
 import {
+  filterGeofencesByOwnership,
   getGeofencesForUser,
 } from "./geofences.js";
 import { connectTraccarSocket } from "./traccar/socket.js";
@@ -71,13 +69,19 @@ import { getSessionClaims } from "./session-revocation.js";
 import { createUserOverviewHandler } from "./user-overview-routes.js";
 import {
   createDeviceScope,
+  createReportDeviceGuard,
   createOwnerDeviceGuard,
   getOrganizationGroupDeviceIds,
   getVehicleOrganizationUpdate,
 } from "./device-scope.js";
 import { createEventHandlers } from "./event-routes.js";
 import { createPositionHandler } from "./position-routes.js";
+import { createTripsBatchHandler } from "./trips-batch-routes.js";
+import { createTripsBatchScope } from "./trips-batch-scope.js";
+import { createRolePresetHandlers, isEditableRole, resolveRolePreset } from "./role-presets.js";
 import { persistVehicleMetadata } from "./vehicle-creation.js";
+import { provisionOwner } from "./owner-provisioning.js";
+import { createOrganizationQuotaChecker } from "./organization-quota.js";
 import { getAccountLifecycleFields, getAccountStatus } from "./account-status.js";
 import {
   addPendingDeletionFlags,
@@ -197,63 +201,64 @@ async function revokeOwnSessions(
 type TraccarGeofence = { id: number; [key: string]: unknown };
 
 async function getGeofenceDeviceIds(appUser: AppUser): Promise<number[] | undefined> {
-  if (appUser.role === "developer") return undefined;
-
-  if (appUser.role === "owner") {
-    if (!appUser.organizationId) return [];
-
-    const { data: tree, error: treeError } = await supabaseAdmin.rpc(
-      "get_organization_tree",
-      { root_organization_id: appUser.organizationId },
-    );
-    if (treeError) throw treeError;
-
-    const treeRows = (tree || []) as OrganizationTreeRow[];
-    if (treeRows.some((row) => row.depth_limit_exceeded)) {
-      throw new Error("Organization hierarchy exceeds the supported depth");
-    }
-    const organizationIds = getOrganizationSubtreeIds(
-      appUser.organizationId,
-      treeRows,
-    );
-    const ids = organizationIds.join(",");
-    const { data: vehicles, error } = await supabaseAdmin
-      .from("fleet_vehicles")
-      .select("traccar_device_id")
-      .or(
-        `organization_id.in.(${ids}),customer_organization_id.in.(${ids})`,
-      )
-      .is("deleted_at", null);
-    if (error) throw error;
-
-    return [...new Set((vehicles || [])
-      .map((vehicle) => Number(vehicle.traccar_device_id))
-      .filter((deviceId) => Number.isSafeInteger(deviceId) && deviceId > 0))];
-  }
-
-  const deviceIds = [...new Set(appUser.deviceIds)]
-    .filter((deviceId) => Number.isSafeInteger(deviceId) && deviceId > 0);
-  if (!deviceIds.length) return [];
-
-  const { data: vehicles, error } = await supabaseAdmin
-    .from("fleet_vehicles")
-    .select("traccar_device_id, deleted_at")
-    .in("traccar_device_id", deviceIds);
-  if (error) throw error;
-
-  const deletedDeviceIds = new Set((vehicles || [])
-    .filter((vehicle) => Boolean(vehicle.deleted_at))
-    .map((vehicle) => Number(vehicle.traccar_device_id)));
-  return deviceIds.filter((deviceId) => !deletedDeviceIds.has(deviceId));
+  return getEventDeviceScope(appUser);
 }
 
 async function getVisibleGeofences(appUser: AppUser): Promise<TraccarGeofence[]> {
   const deviceIds = await getGeofenceDeviceIds(appUser);
-  return getGeofencesForUser<TraccarGeofence>(
+  const geofences = await getGeofencesForUser<TraccarGeofence>(
     appUser.role,
     deviceIds || [],
     (query) => traccar.get<TraccarGeofence[]>("/api/geofences", query),
   );
+  if (appUser.role === "developer" || !geofences.length) return geofences;
+  const organizationIds = await getUserOrganizationIds(appUser);
+  if (!organizationIds.length) return [];
+  const { data: ownerships, error } = await supabaseAdmin
+    .from("geofence_organizations")
+    .select("traccar_geofence_id, organization_id")
+    .in("traccar_geofence_id", geofences.map((geofence) => geofence.id));
+  if (error) throw error;
+  return filterGeofencesByOwnership(
+    geofences, organizationIds, ownerships || [],
+    await getOrganizationDevices(organizationIds), async (id) => {
+    const [deviceLinks, groupLinks] = await Promise.all([
+      traccar.get<Array<{ deviceId: number }>>("/api/permissions", {
+        deviceId: 0, geofenceId: id,
+      }),
+      traccar.get<Array<{ groupId: number }>>("/api/permissions", {
+        groupId: 0, geofenceId: id,
+      }),
+    ]);
+    return {
+      deviceIds: deviceLinks.map((link) => link.deviceId),
+      groupIds: groupLinks.map((link) => link.groupId),
+    };
+  });
+}
+
+async function resolveGeofenceOrganization(appUser: AppUser, deviceIds: number[]) {
+  if (appUser.role !== "developer") return appUser.organizationId;
+  const { data, error } = await supabaseAdmin.from("fleet_vehicles")
+    .select("traccar_device_id, organization_id")
+    .in("traccar_device_id", deviceIds).is("deleted_at", null);
+  if (error) throw error;
+  if (!data || data.length !== deviceIds.length ||
+      data.some((row) => !row.organization_id)) return null;
+  const roots = await Promise.all([...new Set(data.map((row) => row.organization_id))].map(async (id) => {
+    const { data: root, error: rootError } = await supabaseAdmin.rpc(
+      "role_preset_owner", { p_organization: id },
+    );
+    if (rootError) throw rootError;
+    return typeof root === "string" ? root : null;
+  }));
+  return roots.length && roots.every((root) => root && root === roots[0]) ? roots[0] : null;
+}
+
+async function removeGeofenceOwnership(geofenceId: number) {
+  const { error } = await supabaseAdmin.from("geofence_organizations")
+    .delete().eq("traccar_geofence_id", geofenceId);
+  if (error) throw error;
 }
 
 async function getOrganizationTreeIds(rootOrganizationId: string): Promise<string[]> {
@@ -274,6 +279,13 @@ async function getOrganizationTreeIds(rootOrganizationId: string): Promise<strin
 }
 
 async function getAuditOwnerOrganizationIds(organizationId: string): Promise<string[]> {
+  const { data: ownerOrganizationId, error: ownerError } = await supabaseAdmin.rpc(
+    "role_preset_owner", { p_organization: organizationId },
+  );
+  if (ownerError) throw ownerError;
+  if (ownerOrganizationId !== organizationId) {
+    throw new Error("A organização não define um âmbito de Admin válido.");
+  }
   const { data, error } = await supabaseAdmin.rpc(
     "get_organization_tree",
     { root_organization_id: organizationId },
@@ -287,6 +299,21 @@ async function getAuditOwnerOrganizationIds(organizationId: string): Promise<str
     throw new Error("Hierarquia da organização inválida para consulta de auditoria.");
   }
   return getOrganizationSubtreeIds(organizationId, treeRows);
+}
+
+async function getUserOrganizationIds(user: AppUser): Promise<string[]> {
+  if (!user.organizationId) return [];
+  if (user.role === "owner") return getAuditOwnerOrganizationIds(user.organizationId);
+  const { data, error } = await supabaseAdmin.rpc(
+    "role_preset_owner", { p_organization: user.organizationId },
+  );
+  if (error) throw error;
+  if (typeof data !== "string") return [];
+  const organizations = await getAuditOwnerOrganizationIds(data);
+  if (!organizations.includes(user.organizationId)) {
+    throw new Error("Organização fora do âmbito do Admin.");
+  }
+  return organizations;
 }
 
 const reportCache = new Map<string, { expiresAt: number; value: unknown }>();
@@ -563,10 +590,12 @@ const getOrganizationDevices = (organizationIds: string[], deviceIds?: number[])
 
 const deviceScopeDependencies = {
   getOwnerOrganizationIds: getAuditOwnerOrganizationIds,
+  getUserOrganizationIds,
   getOrganizationDeviceIds: getOrganizationDevices,
 };
 const getEventDeviceScope = createDeviceScope(deviceScopeDependencies);
 const ownerDeviceGuard = createOwnerDeviceGuard(deviceScopeDependencies);
+const reportDeviceGuard = createReportDeviceGuard(getEventDeviceScope);
 const eventHandlers = createEventHandlers({
   supabase: supabaseAdmin,
   alertStore,
@@ -659,8 +688,7 @@ const vehicleGroupHandlers = createVehicleGroupHandlers({
   },
   async getOrganizationScope(appUser) {
     if (appUser.role === "developer") return null;
-    if (!appUser.organizationId) return [];
-    return getOrganizationTreeIds(appUser.organizationId);
+    return getUserOrganizationIds(appUser);
   },
   getOrganizationTree: getOrganizationTreeIds,
   getOrganizationDeviceIds: getOrganizationDevices,
@@ -694,91 +722,12 @@ async function getOrganizationPlanChain(organizationId: string) {
   return result.access;
 }
 
-async function checkOrganizationQuota(
-  organizationId: string,
-  limitName: "organizations" | "users" | "vehicles",
-  requestedCount = 1,
-  excludedDeviceId?: number,
-): Promise<string | null> {
-  const chainResult = await getOrganizationPlanChainData(organizationId);
-  if (!chainResult.access.planAssigned) {
-    return chainResult.access.blockedReason === "suspended"
-      ? "Organização suspensa. Contacte o suporte."
-      : "Organização sem plano. Contacte o suporte.";
-  }
-  const root = chainResult.rows[chainResult.rows.length - 1];
-  if (!root) return "Hierarquia da organização inválida. Contacte o suporte.";
-
-  const { data: treeData, error: treeError } = await supabaseAdmin.rpc(
-    "get_organization_tree",
-    { root_organization_id: root.organization_id },
-  );
-  if (treeError) throw treeError;
-  const tree = (treeData || []) as OrganizationTreeRow[];
-  if (tree.some((row) => row.depth_limit_exceeded)) {
-    return "Hierarquia da organização excede o limite suportado.";
-  }
-  const allTreeIds = getOrganizationSubtreeIds(root.organization_id, tree);
-  let users: Array<{ user_id: string; organization_id: string | null }> = [];
-  let vehicles: Array<{
-    traccar_device_id: number;
-    organization_id: string | null;
-    customer_organization_id: string | null;
-  }> = [];
-
-  if (limitName === "users") {
-    const { data, error } = await supabaseAdmin
-      .from("app_profiles")
-      .select("user_id, organization_id")
-      .in("organization_id", allTreeIds);
-    if (error) throw error;
-    users = data || [];
-  } else if (limitName === "vehicles") {
-    const ids = allTreeIds.join(",");
-    const { data, error } = await supabaseAdmin
-      .from("fleet_vehicles")
-      .select("traccar_device_id, organization_id, customer_organization_id")
-      .or(`organization_id.in.(${ids}),customer_organization_id.in.(${ids})`);
-    if (error) throw error;
-    vehicles = data || [];
-  }
-
-  for (const ancestor of chainResult.rows) {
-    const ancestorIds = new Set(
-      getOrganizationSubtreeIds(ancestor.organization_id, tree),
-    );
-    let currentCount = 0;
-    if (limitName === "organizations") {
-      currentCount = ancestorIds.size - 1;
-    } else if (limitName === "users") {
-      currentCount = users.filter((user) =>
-        user.organization_id && ancestorIds.has(user.organization_id),
-      ).length;
-    } else {
-      const countedDevices = new Set<number>();
-      for (const vehicle of vehicles) {
-        if (
-          (vehicle.organization_id && ancestorIds.has(vehicle.organization_id)) ||
-          (vehicle.customer_organization_id && ancestorIds.has(vehicle.customer_organization_id))
-        ) {
-          countedDevices.add(Number(vehicle.traccar_device_id));
-        }
-      }
-      if (excludedDeviceId !== undefined) countedDevices.delete(excludedDeviceId);
-      currentCount = countedDevices.size;
-    }
-
-    const limit = ancestor.limits &&
-      typeof ancestor.limits === "object" &&
-      !Array.isArray(ancestor.limits)
-      ? Reflect.get(ancestor.limits, limitName)
-      : undefined;
-    if (!isWithinOrganizationLimit(currentCount, requestedCount, limit)) {
-      return `Limite de ${limitName} atingido pelo plano ${ancestor.plan_code || "da organização"}.`;
-    }
-  }
-  return null;
-}
+const checkOrganizationQuota = createOrganizationQuotaChecker({
+  supabase: supabaseAdmin,
+  getPlanChain: getOrganizationPlanChainData,
+  getOwnerOrganizationIds: getAuditOwnerOrganizationIds,
+  getOrganizationTree: getOrganizationTreeIds,
+});
 
 async function invalidateOrganizationTree(
   organizationId: string,
@@ -915,6 +864,16 @@ app.put(
   },
 );
 
+const rolePresetHandlers = createRolePresetHandlers({
+  supabase: supabaseAdmin,
+  getPlanAccess: getOrganizationPlanChain,
+  invalidateLive: invalidateLiveClientsForUser,
+});
+app.get("/api/access/role-presets", requireUser, requireRole("developer", "owner"),
+  requirePermission("users.manage"), rolePresetHandlers.list);
+app.put("/api/access/role-presets/:role", requireUser, requireRole("developer", "owner"),
+  requirePermission("users.manage"), rolePresetHandlers.update);
+
 app.put(
   "/api/access/users/:userId/permissions",
   requireUser,
@@ -1006,15 +965,8 @@ app.get(
         .select("*")
         .order("created_at", { ascending: true });
 
-      if (appUser.role === "owner" && appUser.organizationId) {
-        const { data: tree, error: treeError } = await supabaseAdmin.rpc(
-          "get_organization_tree",
-          { root_organization_id: appUser.organizationId },
-        );
-        if (treeError) throw treeError;
-        const organizationIds = (tree || []).map((row: { organization_id: string }) =>
-          row.organization_id,
-        );
+      if (appUser.role === "owner") {
+        const organizationIds = await getUserOrganizationIds(appUser);
         if (!organizationIds.length) return res.json([]);
         query = query.in("id", organizationIds);
       }
@@ -1079,6 +1031,9 @@ app.post(
     if (!body.success) return res.status(400).json(body.error.flatten());
 
     const appUser = res.locals.appUser;
+    if (appUser.role === "owner" || body.data.parentId) {
+      return res.status(403).json({ error: "Não é permitida a criação de sub-organizações" });
+    }
     try {
       const isOwner = appUser.role === "owner";
       if (isOwner && body.data.planId) {
@@ -1199,37 +1154,13 @@ app.put(
       return res.status(403).json({ error: "Acesso negado à organização" });
     }
     if (body.data.parentId !== undefined) {
-      if (appUser.role !== "developer") {
-        return res.status(403).json({ error: "Só Developer pode alterar a hierarquia" });
-      }
-      if (body.data.parentId === parsedId.data) {
-        return res.status(400).json({ error: "Uma organização não pode ser a sua própria mãe" });
-      }
-      if (body.data.parentId) {
-        const parentAccess = await getOrganizationPlanChain(body.data.parentId);
-        if (!parentAccess.planAssigned) {
-          return res.status(403).json({ error: "A organização-mãe não tem um plano ativo" });
-        }
-        const { data: parentTree, error: treeError } = await supabaseAdmin.rpc(
-          "get_organization_tree",
-          { root_organization_id: body.data.parentId },
-        );
-        if (treeError) throw treeError;
-        if ((parentTree || []).some(
-          (organization: { organization_id: string }) =>
-            organization.organization_id === parsedId.data,
-        )) {
-          return res.status(409).json({ error: "A alteração criaria um ciclo na hierarquia" });
-        }
-      }
+      return res.status(403).json({ error: "Não é permitido alterar a hierarquia de organizações" });
     }
-
     const update: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
     };
     if (body.data.name !== undefined) update.name = body.data.name;
     if (body.data.kind !== undefined) update.kind = body.data.kind;
-    if (body.data.parentId !== undefined) update.parent_id = body.data.parentId;
     if (body.data.contactName !== undefined) update.contact_name = body.data.contactName;
     if (body.data.email !== undefined) update.email = body.data.email;
     if (body.data.phone !== undefined) update.phone = body.data.phone;
@@ -1247,7 +1178,7 @@ app.put(
       invalidateOwnerScopeCache();
       if (error) throw error;
       if (!data) return res.status(404).json({ error: "Organização não encontrada" });
-      if (body.data.status !== undefined || body.data.parentId !== undefined) {
+      if (body.data.status !== undefined) {
         invalidateLiveNonDeveloperClients();
       }
       await auditAction(
@@ -1257,7 +1188,7 @@ app.put(
         res.locals.authUser.id,
         body.data,
       );
-      if (body.data.status !== undefined || body.data.parentId !== undefined) {
+      if (body.data.status !== undefined) {
         await invalidateOrganizationTree(
           parsedId.data,
           body.data.status === "suspended",
@@ -1317,6 +1248,7 @@ app.post(
   requireUser,
   requireRole("developer", "owner"),
   requirePermission("vehicles.edit"),
+  ownerDeviceGuard,
   async (req, res) => {
     const deviceId = z.coerce.number().int().positive().safeParse(req.params.deviceId);
     const body = z.object({
@@ -1327,7 +1259,8 @@ app.post(
     if (!deviceId.success || !body.success) {
       return res.status(400).json({ error: "Dados de atribuição inválidos" });
     }
-    if (!canManageOrganization(res.locals.appUser, body.data.organizationId)) {
+    if (res.locals.appUser.role === "owner" &&
+        !(res.locals.ownerOrganizationIds as string[]).includes(body.data.organizationId)) {
       return res.status(403).json({ error: "Acesso negado à organização" });
     }
     if (res.locals.appUser.role === "owner") {
@@ -1341,6 +1274,16 @@ app.post(
     }
 
     try {
+      if (body.data.responsibleUserId && res.locals.appUser.role === "owner") {
+        const { data: responsible, error: responsibleError } = await supabaseAdmin
+          .from("app_profiles").select("organization_id, role")
+          .eq("user_id", body.data.responsibleUserId).maybeSingle();
+        if (responsibleError) throw responsibleError;
+        if (!responsible || responsible.role === "developer" ||
+            !(res.locals.ownerOrganizationIds as string[]).includes(responsible.organization_id)) {
+          return res.status(403).json({ error: "Responsável fora do âmbito autorizado" });
+        }
+      }
       const { data: vehicle, error: vehicleError } = await supabaseAdmin
         .from("fleet_vehicles")
         .select("traccar_device_id, organization_id")
@@ -1409,7 +1352,9 @@ app.get("/api/notifications/channels", requireUser, requirePermission("alerts.vi
 app.get("/api/devices", requireUser, requirePermission("vehicles.view"), async (_req, res) => {
   try {
     const devices = await traccar.get<Array<{ id: number; name: string; uniqueId?: string }>>("/api/devices");
-    const allowedDevices = filterAllowedDevices(res.locals.appUser, devices);
+    const scopedIds = await getEventDeviceScope(res.locals.appUser);
+    const allowed = scopedIds ? new Set(scopedIds) : null;
+    const allowedDevices = allowed ? devices.filter((device) => allowed.has(device.id)) : devices;
     const deviceIds = allowedDevices.map((device) => device.id);
     if (!deviceIds.length) return res.json([]);
 
@@ -1457,7 +1402,7 @@ app.get("/api/devices", requireUser, requirePermission("vehicles.view"), async (
   },
 );
 
-app.post("/api/devices", requireUser, requireRole("developer", "owner"), requirePermission("vehicles.create"), async (req, res) => {
+app.post("/api/devices", requireUser, requireRole("developer", "owner", "manager"), requirePermission("vehicles.create"), async (req, res) => {
   const body = z
     .object({
       name: z.string().trim().min(2).max(100),
@@ -1480,21 +1425,24 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
   if (!body.success) return res.status(400).json(body.error.flatten());
 
   const appUser = res.locals.appUser;
-  const organizationId = body.data.organizationId ||
-    body.data.customerOrganizationId ||
-    (appUser.role === "owner" ? appUser.organizationId : null);
-  if (appUser.role === "owner" && !organizationId) {
-    return res.status(403).json({ error: "A organização do utilizador não está configurada" });
-  }
-  if (organizationId && !canManageOrganization(appUser, organizationId)) {
-    return res.status(403).json({ error: "Acesso negado à organização" });
-  }
-  if (appUser.role === "owner" && organizationId) {
-    const quotaError = await checkOrganizationQuota(organizationId, "vehicles");
-    if (quotaError) return res.status(403).json({ error: quotaError });
-  }
-
   try {
+    const organizationId = body.data.organizationId ||
+      (appUser.role === "developer" ? body.data.customerOrganizationId || null : appUser.organizationId);
+    if (appUser.role !== "developer") {
+      if (!organizationId) {
+        return res.status(403).json({ error: "A organização do utilizador não está configurada" });
+      }
+      const organizationIds = await getUserOrganizationIds(appUser);
+      if (!organizationIds.includes(organizationId) ||
+          (body.data.customerOrganizationId &&
+            !organizationIds.includes(body.data.customerOrganizationId))) {
+        return res.status(403).json({ error: "Acesso negado à organização" });
+      }
+    }
+    if (organizationId) {
+      const quotaError = await checkOrganizationQuota(organizationId, "vehicles");
+      if (quotaError) return res.status(403).json({ error: quotaError });
+    }
     const traccarDevice = await traccar.post<{ id: number } & Record<string, unknown>>(
       "/api/devices",
       {
@@ -1528,6 +1476,18 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
     invalidateOwnerScopeCache();
     if (!saved) return;
 
+    if (appUser.role === "manager") {
+      const { error } = await supabaseAdmin.from("user_devices").insert({
+        user_id: appUser.id, traccar_device_id: traccarDevice.id,
+      });
+      if (error) {
+        console.error("Vehicle created but manager assignment failed:", error);
+        return res.status(502).json({
+          error: "O veículo foi criado, mas não foi atribuído ao gestor; contacte o suporte antes de repetir.",
+          traccarDeviceId: traccarDevice.id, partial: true,
+        });
+      }
+    }
     await auditAction(
       "vehicle_created",
       "vehicle",
@@ -1584,7 +1544,7 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
     : !canManageOrganization(appUser, organizationId))) {
     return res.status(403).json({ error: "Acesso negado à organização" });
   }
-  if (appUser.role === "owner" && organizationId) {
+  if (organizationId && (appUser.role === "owner" || body.data.organizationId)) {
     const quotaError = await checkOrganizationQuota(
       organizationId,
       "vehicles",
@@ -1662,7 +1622,7 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
   }
 });
 
-app.delete("/api/devices/:deviceId", requireUser, requireRole("developer", "owner"), requirePermission("vehicles.edit"), async (req, res) => {
+app.delete("/api/devices/:deviceId", requireUser, requireRole("developer", "owner"), requirePermission("vehicles.edit"), ownerDeviceGuard, async (req, res) => {
   const deviceId = z.coerce.number().int().positive().safeParse(req.params.deviceId);
   if (!deviceId.success) return res.status(400).json({ error: "Veículo inválido" });
 
@@ -1698,11 +1658,19 @@ app.get("/api/geofences", requireUser, requireRole("developer", "owner", "manage
 app.post(
   "/api/geofences",
   requireUser,
-  requireRole("developer", "owner"),
+  requireRole("developer", "owner", "manager"),
   requirePermission("geofences.create"),
   createGeofenceCreateHandler({
     traccar,
     getGeofenceDeviceIds,
+    resolveOrganizationId: resolveGeofenceOrganization,
+    async recordOwnership(geofenceId, organizationId, userId) {
+      const { error } = await supabaseAdmin.from("geofence_organizations").insert({
+        traccar_geofence_id: geofenceId, organization_id: organizationId, created_by: userId,
+      });
+      if (error) throw error;
+    },
+    removeOwnership: removeGeofenceOwnership,
     auditAction,
   }),
 );
@@ -1715,6 +1683,7 @@ app.delete(
   createGeofenceDeleteHandler({
     traccar,
     getVisibleGeofences,
+    removeOwnership: removeGeofenceOwnership,
     auditAction,
   }),
 );
@@ -1737,6 +1706,7 @@ app.post(
   requireUser,
   requireRole("developer", "owner"),
   requirePermission("engine.remote_command"),
+  ownerDeviceGuard,
   async (req, res) => {
   const deviceId = z.coerce.number().int().positive().safeParse(req.params.deviceId);
   const body = z
@@ -1800,7 +1770,7 @@ app.get("/api/positions", requireUser, requirePermission("map.view"), createPosi
   getPositions: (query) => traccar.get<Array<{ deviceId: number }>>("/api/positions", query),
 }));
 
-app.get("/api/reports/route", requireUser, requirePermission("trips.view"), async (req, res) => {
+app.get("/api/reports/route", requireUser, requirePermission("trips.view"), reportDeviceGuard, async (req, res) => {
   const parsed = reportRangeQuerySchema.safeParse(req.query);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const playbackError = getPlaybackRangeError(
@@ -1809,9 +1779,6 @@ app.get("/api/reports/route", requireUser, requirePermission("trips.view"), asyn
     parsed.data.to,
   );
   if (playbackError) return res.status(403).json({ error: playbackError });
-  if (!canViewDevice(res.locals.appUser, parsed.data.deviceId)) {
-    return res.status(403).json({ error: "Acesso negado ao veículo" });
-  }
   try {
     res.json(await traccar.get("/api/reports/route", parsed.data));
   } catch (error) {
@@ -1819,7 +1786,7 @@ app.get("/api/reports/route", requireUser, requirePermission("trips.view"), asyn
   }
 });
 
-app.get("/api/events", requireUser, requirePermission("alerts.view"), async (req, res) => {
+app.get("/api/events", requireUser, requirePermission("alerts.view"), reportDeviceGuard, async (req, res) => {
   const parsed = reportRangeQuerySchema.safeParse(req.query);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const playbackError = getPlaybackRangeError(
@@ -1828,9 +1795,6 @@ app.get("/api/events", requireUser, requirePermission("alerts.view"), async (req
     parsed.data.to,
   );
   if (playbackError) return res.status(403).json({ error: playbackError });
-  if (!canViewDevice(res.locals.appUser, parsed.data.deviceId)) {
-    return res.status(403).json({ error: "Acesso negado ao veículo" });
-  }
   try {
     res.json(await traccar.get("/api/events", parsed.data));
   } catch (error) {
@@ -1838,7 +1802,22 @@ app.get("/api/events", requireUser, requirePermission("alerts.view"), async (req
   }
 });
 
-app.get("/api/reports/trips", requireUser, requirePermission("trips.view"), async (req, res) => {
+app.get("/api/reports/trips/batch", requireUser, requirePermission("trips.view"), createTripsBatchHandler({
+  getAllowedDeviceIds: createTripsBatchScope({
+    supabase: supabaseAdmin,
+    getOrganizationTree: getAuditOwnerOrganizationIds,
+    async getOrganizationAncestors(id) {
+      const result = await getOrganizationPlanChainData(id);
+      if (result.rows.some((row) => row.cycle_detected || row.depth_limit_exceeded)) {
+        throw new Error("Invalid organization ancestry");
+      }
+      return result.rows.map((row) => row.organization_id);
+    },
+  }),
+  getTrips: (query) => traccar.get("/api/reports/trips", query),
+}));
+
+app.get("/api/reports/trips", requireUser, requirePermission("trips.view"), reportDeviceGuard, async (req, res) => {
   const parsed = reportRangeQuerySchema.safeParse(req.query);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const playbackError = getPlaybackRangeError(
@@ -1847,9 +1826,6 @@ app.get("/api/reports/trips", requireUser, requirePermission("trips.view"), asyn
     parsed.data.to,
   );
   if (playbackError) return res.status(403).json({ error: playbackError });
-  if (!canViewDevice(res.locals.appUser, parsed.data.deviceId)) {
-    return res.status(403).json({ error: "Acesso negado ao veículo" });
-  }
   try {
     const key = reportCacheKey("/api/reports/trips", parsed.data);
     const cached = getCachedReport(key);
@@ -1866,7 +1842,7 @@ app.get("/api/reports/trips", requireUser, requirePermission("trips.view"), asyn
   }
 });
 
-app.get("/api/reports/stops", requireUser, requirePermission("trips.view"), async (req, res) => {
+app.get("/api/reports/stops", requireUser, requirePermission("trips.view"), reportDeviceGuard, async (req, res) => {
   const parsed = reportRangeQuerySchema.safeParse(req.query);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const playbackError = getPlaybackRangeError(
@@ -1875,9 +1851,6 @@ app.get("/api/reports/stops", requireUser, requirePermission("trips.view"), asyn
     parsed.data.to,
   );
   if (playbackError) return res.status(403).json({ error: playbackError });
-  if (!canViewDevice(res.locals.appUser, parsed.data.deviceId)) {
-    return res.status(403).json({ error: "Acesso negado ao veículo" });
-  }
   try {
     const key = reportCacheKey("/api/reports/stops", parsed.data);
     const cached = getCachedReport(key);
@@ -1894,7 +1867,7 @@ app.get("/api/reports/stops", requireUser, requirePermission("trips.view"), asyn
   }
 });
 
-app.get("/api/reports/summary", requireUser, requirePermission("reports.view"), async (req, res) => {
+app.get("/api/reports/summary", requireUser, requirePermission("reports.view"), reportDeviceGuard, async (req, res) => {
   const parsed = summaryQuerySchema.safeParse(req.query);
   if (!parsed.success) return res.status(400).json(parsed.error.flatten());
   const playbackError = getPlaybackRangeError(
@@ -1903,9 +1876,6 @@ app.get("/api/reports/summary", requireUser, requirePermission("reports.view"), 
     parsed.data.to,
   );
   if (playbackError) return res.status(403).json({ error: playbackError });
-  if (!canViewDevice(res.locals.appUser, parsed.data.deviceId)) {
-    return res.status(403).json({ error: "Acesso negado ao veículo" });
-  }
   try {
     res.json(await traccar.get("/api/reports/summary", parsed.data));
   } catch (error) {
@@ -2139,11 +2109,15 @@ app.get(
       const permissionMap = new Map(
         (userPermissions || []).map((permission) => [permission.user_id, permission]),
       );
+      const actorOrganizationIds = await getUserOrganizationIds(appUser);
+      const visibleDeviceIds = appUser.role === "developer"
+        ? null
+        : new Set(await getEventDeviceScope(appUser) || []);
       const organizationIds = Array.from(new Set(
         (profiles || [])
           .filter((profile) =>
             appUser.role === "developer" ||
-            profile.organization_id === appUser.organizationId,
+            (profile.organization_id && actorOrganizationIds.includes(profile.organization_id)),
           )
           .map((profile) => profile.organization_id)
           .filter((id): id is string => Boolean(id)),
@@ -2163,8 +2137,23 @@ app.get(
         if (appUser.role === "developer") return true;
         const profile = profileMap.get(user.id);
         return !!profile && (user.id === appUser.id ||
-          canManageLifecycleTarget(appUser, profile));
+          canManageLifecycleTarget(appUser, profile, actorOrganizationIds));
       });
+      const inheritedPermissions = new Map<string, string[]>();
+      const presetLookups = new Map<string, Promise<string[]>>();
+      await Promise.all(visibleUsers.map(async (user) => {
+        const profile = profileMap.get(user.id);
+        if (!profile || permissionMap.has(user.id) || !isEditableRole(profile.role)) return;
+        const key = `${profile.organization_id || ""}:${profile.role}`;
+        let lookup = presetLookups.get(key);
+        if (!lookup) {
+          lookup = resolveRolePreset(
+            supabaseAdmin, profile.organization_id || null, profile.role,
+          ).then((preset) => preset.permissions);
+          presetLookups.set(key, lookup);
+        }
+        inheritedPermissions.set(user.id, await lookup);
+      }));
       const users = visibleUsers
         .map((user) => {
           const profile = profileMap.get(user.id) as
@@ -2193,12 +2182,14 @@ app.get(
             organizationId: profile?.organization_id || null,
             createdAt: profile?.created_at || user.created_at,
             deviceIds: (assignments || [])
-              .filter((assignment) => assignment.user_id === user.id)
+              .filter((assignment) => assignment.user_id === user.id &&
+                (!visibleDeviceIds || visibleDeviceIds.has(Number(assignment.traccar_device_id))))
               .map((assignment) => Number(assignment.traccar_device_id)),
             preset: permission?.preset || null,
             permissions: Array.isArray(permission?.permissions)
               ? permission.permissions
-              : ROLE_BASE_PERMISSIONS[profile?.role || "viewer"] || [],
+              : inheritedPermissions.get(user.id) ??
+                ROLE_BASE_PERMISSIONS[profile?.role || "viewer"] ?? [],
             sensitivePermissions: Array.isArray(permission?.sensitive_permissions)
               ? permission.sensitive_permissions
               : [],
@@ -2228,6 +2219,7 @@ app.get(
 const accountLifecycle = createAccountLifecycleHandlers({
   supabase: supabaseAdmin,
   invalidateLive: invalidateLiveClientsForUser,
+  getUserOrganizationIds,
 });
 
 for (const action of ["block", "unblock", "delete", "restore"] as const) {
@@ -2245,7 +2237,7 @@ app.post("/api/access/deletion-requests/:requestId/reject", requireUser, account
 app.post(
   "/api/access/users",
   requireUser,
-  requireRole("developer", "owner"),
+  requireRole("developer", "owner", "manager"),
   requirePermission("users.manage"),
   async (req, res) => {
     const body = z
@@ -2256,6 +2248,7 @@ app.post(
         role: z.enum(["owner", "manager", "dispatcher", "viewer"]),
         deviceIds: z.array(z.number().int().positive()).default([]),
         organizationId: z.string().uuid().optional(),
+        planId: z.string().uuid().optional(),
       })
       .safeParse(req.body);
 
@@ -2263,11 +2256,45 @@ app.post(
 
     try {
       const appUser = res.locals.appUser;
-      const organizationId = appUser.role === "owner"
-        ? appUser.organizationId
-        : body.data.organizationId || null;
+      if (appUser.role === "developer" && body.data.role === "owner") {
+        const ownerDetails = {
+          actorId: appUser.id, email: body.data.email, password: body.data.password,
+          displayName: body.data.displayName,
+        };
+        let result;
+        if (body.data.organizationId) {
+          result = await provisionOwner(supabaseAdmin, {
+            ...ownerDetails, organizationId: body.data.organizationId,
+            deviceIds: [...new Set(body.data.deviceIds)],
+          });
+        } else {
+          if (!body.data.planId || body.data.deviceIds.length) {
+            return res.status(400).json({
+              error: "É necessário escolher um plano; atribua veículos após criar o Admin.",
+            });
+          }
+          result = await provisionOwner(supabaseAdmin, {
+            ...ownerDetails, planId: body.data.planId,
+          });
+        }
+        return res.status(result.status).json(result.body);
+      }
+      const organizationId = body.data.organizationId ||
+        (appUser.role === "developer" ? null : appUser.organizationId);
       if (!organizationId) {
         return res.status(400).json({ error: "É necessário escolher uma organização" });
+      }
+      if (appUser.role !== "developer") {
+        const organizationIds = await getUserOrganizationIds(appUser);
+        if (!canManageLifecycleTarget(appUser, {
+          role: body.data.role, organization_id: organizationId,
+        }, organizationIds)) {
+          return res.status(403).json({ error: "Acesso negado ao papel ou à organização" });
+        }
+        const allowed = await getEventDeviceScope(appUser) || [];
+        if (body.data.deviceIds.some((id) => !allowed.includes(id))) {
+          return res.status(403).json({ error: "Acesso negado a um ou mais veículos" });
+        }
       }
       const organizationAccess = await getOrganizationPlanChain(organizationId);
       if (appUser.role !== "developer" && !organizationAccess.planAssigned) {
@@ -2275,10 +2302,8 @@ app.post(
           error: "Organização sem plano ou suspensa. Contacte o suporte.",
         });
       }
-      if (appUser.role === "owner") {
-        const quotaError = await checkOrganizationQuota(organizationId, "users");
-        if (quotaError) return res.status(403).json({ error: quotaError });
-      }
+      const quotaError = await checkOrganizationQuota(organizationId, "users");
+      if (quotaError) return res.status(403).json({ error: quotaError });
 
       const { data, error } = await supabaseAdmin.auth.admin.createUser({
         email: body.data.email,
@@ -2370,11 +2395,18 @@ app.put(
       if (!targetProfile) {
         return res.status(404).json({ error: "Utilizador não encontrado" });
       }
-      if (appUser.role === "owner" &&
-        (!appUser.organizationId ||
-         targetProfile.organization_id !== appUser.organizationId ||
-         targetProfile.role === "developer")) {
-        return res.status(403).json({ error: "Acesso negado ao utilizador" });
+      if (appUser.role !== "developer") {
+        const organizationIds = await getUserOrganizationIds(appUser);
+        if (!canManageLifecycleTarget(appUser, targetProfile, organizationIds) ||
+            (body.data.role && !canManageLifecycleTarget(appUser, {
+              role: body.data.role, organization_id: targetProfile.organization_id,
+            }, organizationIds))) {
+          return res.status(403).json({ error: "Acesso negado ao utilizador ou papel" });
+        }
+        const allowed = await getEventDeviceScope(appUser) || [];
+        if (body.data.deviceIds?.some((id) => !allowed.includes(id))) {
+          return res.status(403).json({ error: "Acesso negado a um ou mais veículos" });
+        }
       }
       if (getAccountStatus(targetProfile) === "deleted") {
         return res.status(409).json({ error: "Restaure a conta eliminada pelo fluxo próprio" });
@@ -2468,7 +2500,8 @@ app.post(
       if (error) throw error;
       if (
         !targetProfile ||
-        targetProfile.organization_id !== appUser.organizationId ||
+        !targetProfile.organization_id ||
+        !(await getUserOrganizationIds(appUser)).includes(targetProfile.organization_id) ||
         targetProfile.role === "developer"
       ) {
         return res.status(403).json({ error: "Acesso negado ao utilizador" });
@@ -2520,7 +2553,8 @@ app.post(
       if (profileError) throw profileError;
       if (appUser.role === "owner" &&
         (!targetProfile ||
-          targetProfile.organization_id !== appUser.organizationId ||
+          !targetProfile.organization_id ||
+          !(await getUserOrganizationIds(appUser)).includes(targetProfile.organization_id) ||
           targetProfile.role === "developer")) {
         return res.status(403).json({ error: "Acesso negado ao utilizador" });
       }
@@ -2580,7 +2614,8 @@ app.post(
         return res.status(404).json({ error: "Utilizador não encontrado" });
       }
       if (appUser.role === "owner" &&
-        (targetProfile.organization_id !== appUser.organizationId ||
+        (!targetProfile.organization_id ||
+          !(await getUserOrganizationIds(appUser)).includes(targetProfile.organization_id) ||
           targetProfile.role === "developer")) {
         return res.status(403).json({ error: "Acesso negado ao utilizador" });
       }
@@ -2631,8 +2666,14 @@ setInterval(() => {
 
 void connectTraccarSocket(traccar, socketUrl, async (message) => {
   await Promise.all([
-    broadcastLive(message as LiveMessage, async (organizationId) =>
-      getOrganizationDevices(await getAuditOwnerOrganizationIds(organizationId)),
+    broadcastLive(message as LiveMessage, async (organizationId) => {
+      const { data: root, error } = await supabaseAdmin.rpc(
+        "role_preset_owner", { p_organization: organizationId },
+      );
+      if (error) throw error;
+      if (typeof root !== "string") return [];
+      return getOrganizationDevices(await getAuditOwnerOrganizationIds(root));
+    },
     ),
     (async () => {
       if (message.events?.length) {

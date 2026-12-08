@@ -2,6 +2,34 @@
 
 A API de produção é construída a partir desta release (`prod-release-20261205`), não do branch `main`. Não usar `main` como fonte de build ou deploy da API de produção.
 
+## Viagens em lote
+
+`GET /api/reports/trips/batch?deviceIds=10&deviceIds=11&from=...&to=...` requer `trips.view`, datas ISO com fuso e entre 1 e 50 IDs positivos. IDs repetidos são deduplicados. O limite de reprodução existente aplica-se ao intervalo completo. Developer tem acesso global; os restantes são limitados à sua frota e, para papéis não administrativos, às atribuições individuais. IDs não autorizados são omitidos e nunca consultados no Traccar.
+
+Nas viagens individuais e em lote, a API transmite `maxSpeed` tal como recebido do Traccar: zero permanece numérico e um campo ausente permanece ausente, sem conversão automática para `null`. O frontend converte nós para km/h e apresenta zero ou ausência como `—`.
+
+As rotas individuais `/api/reports/trips`, `/route`, `/stops`, `/summary` e `/api/events` exigem `deviceId` para utilizadores não-developer; pedidos sem veículo devolvem `400` para impedir consultas globais ao Traccar. O veículo indicado tem de pertencer ao âmbito acessível.
+
+Para evitar cruzamento entre Admins nesta etapa, o âmbito exige um único owner na árvore e utiliza `fleet_vehicles.organization_id` como organização principal; uma associação apenas por `customer_organization_id` não concede acesso. Árvores com owners sobrepostos falham fechadas e exigem reconciliação. Até à simplificação posterior, esta regra pode ser mais restritiva do que outras rotas antigas.
+
+O resultado é `{ "tripsByDevice": { "10": [] }, "failedDeviceIds": [11] }`. Cada consulta falhada ou resposta inválida aparece em `failedDeviceIds`, sem total parcial; a API consulta no máximo quatro dispositivos em simultâneo. Falha de verificação do âmbito devolve `503`. A rota GET usa o rate limit de relatórios existente.
+
+## Presets de papel
+
+`GET /api/access/role-presets` e `PUT /api/access/role-presets/:role` exigem Developer ou Dono e `users.manage`. Os papéis editáveis são `manager`, `dispatcher` e `viewer`. O GET devolve `{ organizationId, presets: [{ role, organizationId, source, permissions }] }`, sendo `source` igual a `base`, `default` ou `organization`. O PUT aceita `{ "permissions": ["map.view"], "organizationId": "uuid-opcional" }` e devolve `{ organizationId, role, permissions, affectedUsersCount, permissionsRemoved }`. No GET, `organizationId` é um parâmetro de query.
+
+Dono só pode indicar a própria organização; Developer pode indicar uma organização ou omiti-la para gerir o padrão global. Uma organização descendente indicada por Developer é resolvida ao seu único Dono. Árvores inválidas, sem Dono identificável para edição, ou com Donos sobrepostos falham fechadas. O preset de um Dono aplica-se também às organizações descendentes. Organizações sem preset próprio herdam o padrão global; na ausência deste usam as permissões base anteriores. Editar o padrão global afecta imediatamente as organizações que ainda o herdam.
+
+Uma linha existente em `user_permissions`, incluindo linhas anteriormente criadas a partir de presets genéricos, é sempre tratada como override e não é alterada. Contas sem linha própria herdam dinamicamente o preset; a lista de utilizadores mostra as permissões herdadas. O plano efectivo continua a filtrar as permissões de cada conta. As permissões do pedido têm de constar da lista atribuível, caber no plano do Dono e, no caso de Dono, nas suas próprias permissões efectivas. As restrições de papel existentes continuam aplicáveis.
+
+`affectedUsersCount` conta os perfis daquele papel sem override cujo preset herdado mudou, incluindo descendentes; não representa necessariamente permissões efectivas alteradas após o filtro do plano. A edição, contagem, revogação de sessões da aplicação e registo em `action_audit` são transaccionais. Ao remover permissões, as sessões dos perfis contados são invalidadas e a API fecha as suas ligações SSE locais; adições não encerram ligações. Ligações SSE existentes só recebem permissões adicionadas ao reconectar. A invalidação SSE é local ao processo e não garante fecho imediato noutras instâncias ou se a resposta da transacção se perder. As operações de edição bloqueiam temporariamente escritas nas tabelas de perfis, permissões e sessões para manter a selecção consistente.
+
+Esta versão requer a migration `021_role_presets.sql` antes de utilizar a API alterada; a autenticação de contas sem override depende das funções nela definidas. A migration foi preparada para revisão, não executada nem validada contra uma base real. Confirmar schema e numeração, fazer um dump do Supabase e obter autorização antes de qualquer aplicação; não reaplicar a 015.
+
+As migrations `022_owner_provisioning.sql` e `023_geofence_ownership.sql` também foram apenas preparadas, sem aplicação ou validação numa base real. Geocercas sem propriedade registada ficam inacessíveis a utilizadores não-developer até reconciliação; também são ocultadas se tiverem associações a grupos ou a veículos fora do âmbito do Admin. A criação de um Admin sem organização exige `planId`; a base é criada transaccionalmente depois do Auth e falhas com resultado indeterminado exigem reconciliação manual.
+
+Ao criar um Admin numa organização existente, esta tem de ser uma raiz ativa com plano ativo e sem outro owner na árvore. Os veículos inicialmente atribuídos têm de pertencer a essa árvore. A verificação é repetida na transação que grava o perfil, atribuições e auditoria; falhas confirmadas compensam a conta Auth. As quotas de utilizadores e veículos contam toda a árvore do Admin, incluindo descendentes, e contam veículos pela organização principal. A verificação de quotas antecede a criação e não constitui uma reserva transacional entre pedidos concorrentes.
+
 ## Supabase Auth
 
 `SUPABASE_ANON_KEY` é obrigatória para iniciar a API. Configure-a com a chave pública `anon` do projeto Supabase, por exemplo `SUPABASE_ANON_KEY=sua-anon-key`. A API envia-a no cabeçalho `apikey` ao atualizar o perfil autenticado, verificar a password atual e terminar a sessão temporária criada nessa verificação. A revogação das sessões da aplicação usa o cliente administrativo, não esta chave.

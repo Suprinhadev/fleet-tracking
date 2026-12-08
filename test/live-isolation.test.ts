@@ -73,7 +73,7 @@ test("live revalidates owner scope after invalidation and fails closed on lookup
   } finally { removeLiveClient(owner.response); }
 });
 
-test("live caches owner scope for 10 seconds and invalidates it on changes", async (t) => {
+test("live revalidates owner scope on every broadcast", async (t) => {
   invalidateOwnerScopeCache();
   let now = 1_000;
   t.mock.method(Date, "now", () => now);
@@ -91,19 +91,45 @@ test("live caches owner scope for 10 seconds and invalidates it on changes", asy
     ids = [20];
     now += 9_999;
     await broadcastLive(message, lookup);
-    assert.equal(calls, 1);
-    assert.deepEqual(JSON.parse(owner.messages[1].slice(6)).positions, [{ deviceId: 10 }]);
+    assert.equal(calls, 2);
+    assert.deepEqual(JSON.parse(owner.messages[1].slice(6)).positions, [{ deviceId: 20 }]);
     now++;
     await broadcastLive(message, lookup);
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
     assert.deepEqual(JSON.parse(owner.messages[2].slice(6)).positions, [{ deviceId: 20 }]);
     ids = [10];
     invalidateOwnerScopeCache();
     await broadcastLive(message, lookup);
-    assert.equal(calls, 3);
+    assert.equal(calls, 4);
     assert.deepEqual(JSON.parse(owner.messages[3].slice(6)).positions, [{ deviceId: 10 }]);
   } finally {
     removeLiveClient(owner.response);
+    invalidateOwnerScopeCache();
+  }
+});
+
+test("live prevents cross-Admin data and rechecks assigned devices after transfer", async () => {
+  invalidateOwnerScopeCache();
+  const adminA = client();
+  const adminB = client();
+  const managerA = client();
+  const base = { effectivePermissions: ["map.view"] };
+  addLiveClient(adminA.response, { ...base, id: "a", role: "owner", organizationId: "a", deviceIds: [] });
+  addLiveClient(adminB.response, { ...base, id: "b", role: "owner", organizationId: "b", deviceIds: [] });
+  addLiveClient(managerA.response, { ...base, id: "ma", role: "manager", organizationId: "a", deviceIds: [10, 20] });
+  let aDevices = [10];
+  const lookup = async (organizationId: string) => organizationId === "a" ? aDevices : [20];
+  const message = { positions: [{ deviceId: 10 }, { deviceId: 20 }] };
+  try {
+    await broadcastLive(message, lookup);
+    assert.deepEqual(JSON.parse(adminA.messages[0].slice(6)).positions, [{ deviceId: 10 }]);
+    assert.deepEqual(JSON.parse(adminB.messages[0].slice(6)).positions, [{ deviceId: 20 }]);
+    assert.deepEqual(JSON.parse(managerA.messages[0].slice(6)).positions, [{ deviceId: 10 }]);
+    aDevices = [];
+    await broadcastLive(message, lookup);
+    assert.deepEqual(JSON.parse(managerA.messages[1].slice(6)).positions, []);
+  } finally {
+    for (const target of [adminA, adminB, managerA]) removeLiveClient(target.response);
     invalidateOwnerScopeCache();
   }
 });

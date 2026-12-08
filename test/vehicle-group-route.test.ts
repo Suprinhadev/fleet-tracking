@@ -257,6 +257,29 @@ async function requestRoute(
   }
 }
 
+test("Admin A and B cannot read or modify each other's groups", async () => {
+  const { store } = makeStore([
+    makeGroup(groupAId, organizationA, [10]),
+    makeGroup(groupBId, organizationB, [20]),
+  ]);
+  const handlers = createVehicleGroupHandlers(makeDependencies(store, []));
+  for (const [own, other, ownGroup, otherGroup] of [
+    [organizationA, organizationB, groupAId, groupBId],
+    [organizationB, organizationA, groupBId, groupAId],
+  ] as const) {
+    const user = makeUser("owner", own);
+    const list = await requestRoute(user, handlers, "GET", "/api/groups", "/api/groups");
+    assert.equal(list.status, 200);
+    assert.deepEqual((list.body as VehicleGroupRecord[]).map((group) => group.id), [ownGroup]);
+    assert.equal((await requestRoute(user, handlers, "GET", "/api/groups/:groupId",
+      `/api/groups/${otherGroup}`)).status, 403);
+    assert.equal((await requestRoute(user, handlers, "PUT", "/api/groups/:groupId",
+      `/api/groups/${otherGroup}`, { name: "Cross" })).status, 403);
+    assert.equal((await requestRoute(user, handlers, "POST", "/api/groups", "/api/groups",
+      { name: "Cross", organizationId: other, deviceIds: [] })).status, 403);
+  }
+});
+
 test("owner creates a group with descendant-organization vehicles and audit scope", async () => {
   const state = makeStore();
   const auditEntries: AuditEntry[] = [];

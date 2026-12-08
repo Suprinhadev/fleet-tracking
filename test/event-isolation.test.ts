@@ -70,11 +70,10 @@ async function setup(currentUser: AppUser) {
           table === "fleet_vehicles" ? "traccar_device_id" : "device_id",
         ));
         if (table === "fleet_vehicles") {
-          const filter = url.searchParams.get("or") || "";
+          const filter = url.searchParams.get("organization_id") || "";
           const rows = vehicles.filter((vehicle) =>
             !vehicle.deleted_at &&
-            (filter.includes(vehicle.organization_id) ||
-              (vehicle.customer_organization_id && filter.includes(vehicle.customer_organization_id))) &&
+            filter.includes(vehicle.organization_id) &&
             (!deviceFilter || deviceFilter.includes(vehicle.traccar_device_id)),
           );
           const offset = Number(url.searchParams.get("offset") || 0);
@@ -116,6 +115,8 @@ async function setup(currentUser: AppUser) {
       assert.equal(id, orgA);
       return [orgA, orgChild];
     },
+    getUserOrganizationIds: async (actor: AppUser) =>
+      actor.organizationId ? [orgA, orgChild] : [],
     getOrganizationDeviceIds: (ids: string[], devices?: number[]) =>
       getOrganizationGroupDeviceIds(supabase, ids, devices),
   };
@@ -164,13 +165,13 @@ async function setup(currentUser: AppUser) {
   };
 }
 
-test("owner sees only active vehicles in its tree, including customer organizations", async () => {
+test("owner sees only active vehicles whose owning organization is in its tree", async () => {
   const app = await setup(user("owner"));
   try {
     const alerts = await (await app.request("/api/alerts")).json() as Array<{ device_id: number }>;
     const notifications = await (await app.request("/api/notifications")).json() as Array<{ device_id: number }>;
-    assert.deepEqual(alerts.map((row) => row.device_id), [10, 11, 12]);
-    assert.deepEqual(notifications.map((row) => row.device_id), [10, 11, 12]);
+    assert.deepEqual(alerts.map((row) => row.device_id), [10, 11]);
+    assert.deepEqual(notifications.map((row) => row.device_id), [10, 11]);
     assert.equal((await app.request("/api/alerts/11/ack", "POST", { status: "acknowledged" })).status, 200);
     assert.equal((await app.request("/api/alerts/20/ack", "POST", { status: "resolved" })).status, 404);
     assert.equal((await app.request("/api/notifications/11/read", "POST")).status, 200);
@@ -195,7 +196,7 @@ test("developer retains global access; restricted roles keep assigned-device sco
     assert.equal((await manager.request("/api/alerts/20/ack", "POST", { status: "resolved" })).status, 403);
     assert.equal((await manager.request("/api/notifications/20/read", "POST")).status, 403);
     assert.equal((await dispatcher.request("/api/alerts/11/ack", "POST", { status: "resolved" })).status, 403);
-    assert.deepEqual((await (await viewer.request("/api/notifications")).json() as Array<{ device_id: number }>).map((row) => row.device_id), [12]);
+    assert.deepEqual((await (await viewer.request("/api/notifications")).json() as Array<{ device_id: number }>).map((row) => row.device_id), []);
   } finally { await Promise.all([developer.close(), manager.close(), dispatcher.close(), viewer.close()]); }
 });
 

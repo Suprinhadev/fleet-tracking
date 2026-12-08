@@ -13,6 +13,7 @@ import {
 import { createApiRateLimiters } from "./rate-limit.js";
 import { getAccountStatus } from "./account-status.js";
 import { getLiveAccessGeneration } from "./live.js";
+import { isEditableRole, resolveRolePreset } from "./role-presets.js";
 
 const supabase = createClient(config.supabaseUrl, config.supabaseServiceRoleKey);
 const apiRateLimiters = createApiRateLimiters();
@@ -113,7 +114,10 @@ async function getAppUser(userId: string): Promise<AppUser | null> {
   const planAssigned = planAccess.planAssigned;
   const accessBlockedReason = planAccess.blockedReason;
 
-  const adjustedPermissions = [
+  const inheritedPreset = !userPermission && isEditableRole(profile.role)
+    ? await resolveRolePreset(supabase, organizationId, profile.role)
+    : null;
+  const adjustedPermissions = inheritedPreset ? inheritedPreset.permissions : [
     ...(Array.isArray(userPermission?.permissions) ? userPermission.permissions : []),
     ...(Array.isArray(userPermission?.sensitive_permissions)
       ? userPermission.sensitive_permissions
@@ -125,7 +129,7 @@ async function getAppUser(userId: string): Promise<AppUser | null> {
     planModules,
     planLimits,
     adjustedPermissions,
-    Boolean(userPermission),
+    Boolean(userPermission || inheritedPreset),
     planAssigned,
   );
 

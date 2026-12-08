@@ -24,9 +24,13 @@ async function setup(currentUser: AppUser, failScope = false) {
       assert.equal(id, "parent");
       return ["parent", "child"];
     },
-    getOrganizationDeviceIds: async (ids) => {
+    getUserOrganizationIds: async () => {
+      if (failScope) throw new Error("scope unavailable");
+      return ["parent", "child"];
+    },
+    getOrganizationDeviceIds: async (ids, deviceIds) => {
       assert.deepEqual(ids, ["parent", "child"]);
-      return [10, 11];
+      return [10, 11].filter((id) => !deviceIds || deviceIds.includes(id));
     },
   });
   const app = express();
@@ -57,7 +61,8 @@ test("positions are scoped by role including an owner's child organization", asy
   for (const [currentUser, expected] of [
     [user("developer"), [10, 11, 20]],
     [user("owner"), [10, 11]],
-    [user("manager", [20]), [20]],
+    [user("manager", [20]), []],
+    [user("manager", [10, 20]), [10]],
     [user("manager"), []],
   ] as const) {
     const api = await setup(currentUser);

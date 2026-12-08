@@ -81,6 +81,9 @@ test("POST /api/geofences sends one permission object per Traccar request", asyn
     "/api/geofences",
     createGeofenceCreateHandler({
       getGeofenceDeviceIds: async () => [12, 34],
+      resolveOrganizationId: async () => "org-a",
+      recordOwnership: async () => {},
+      removeOwnership: async () => {},
       traccar: {
         post: async <T>(path: string) => {
           assert.equal(path, "/api/geofences");
@@ -119,6 +122,9 @@ test("creation route rejects an empty device list before calling Traccar", async
     "/api/geofences",
     createGeofenceCreateHandler({
       getGeofenceDeviceIds: async () => [12, 34],
+      resolveOrganizationId: async () => "org-a",
+      recordOwnership: async () => {},
+      removeOwnership: async () => {},
       traccar: {
         post: async <T>() => {
           traccarCalls++;
@@ -254,6 +260,7 @@ test("owner cannot delete a geofence outside the visible device scope", async ()
     "/api/geofences/55",
     createGeofenceDeleteHandler({
       getVisibleGeofences: async () => [],
+      removeOwnership: async () => {},
       traccar: {
         postNoContent: async () => {},
         delete: async () => {

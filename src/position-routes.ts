@@ -24,6 +24,8 @@ export function createPositionHandler(dependencies: {
     try {
       const deviceIds = await dependencies.getDeviceScope(res.locals.appUser);
       if (deviceIds && !deviceIds.length) return res.json([]);
+      if (deviceIds && parsed.data.deviceId !== undefined &&
+          !deviceIds.includes(parsed.data.deviceId)) return res.json([]);
       const positions = await dependencies.getPositions(parsed.data);
       const allowed = deviceIds && new Set(deviceIds);
       res.json(allowed ? positions.filter((position) => allowed.has(position.deviceId)) : positions);

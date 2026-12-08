@@ -258,7 +258,7 @@ test("server-side query filters include only the selected organization or device
       actorId: "owner",
       organizationIds: ["owner-org", "child-org"],
     }),
-    "organization_id.in.(owner-org,child-org),user_id.eq.owner",
+    "organization_id.in.(owner-org,child-org),and(user_id.eq.owner,organization_id.is.null)",
   );
   assert.equal(
     buildAuditVisibilityFilter({

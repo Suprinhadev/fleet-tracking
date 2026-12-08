@@ -59,7 +59,7 @@ export function buildAuditVisibilityFilter(
   scope: Exclude<AuditVisibilityScope, { kind: "global" }>,
 ): string {
   if (scope.kind === "organization") {
-    const filters = [`user_id.eq.${scope.actorId}`];
+    const filters = [`and(user_id.eq.${scope.actorId},organization_id.is.null)`];
     if (scope.organizationIds.length) {
       filters.unshift(`organization_id.in.(${scope.organizationIds.join(",")})`);
     }

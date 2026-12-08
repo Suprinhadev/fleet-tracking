@@ -13,7 +13,6 @@ let liveAccessGeneration = 0;
 export function getLiveAccessGeneration() {
   return liveAccessGeneration;
 }
-const OWNER_SCOPE_TTL_MS = 10_000;
 const ownerScopes = new Map<string, {
   expiresAt: number;
   promise: Promise<number[]>;
@@ -44,7 +43,7 @@ async function getCachedOwnerScope(
       void promise.then(
         () => {
           if (ownerScopes.get(organizationId) === currentEntry) {
-            currentEntry.expiresAt = Date.now() + OWNER_SCOPE_TTL_MS;
+            currentEntry.expiresAt = Date.now();
           }
         },
         () => {
@@ -133,7 +132,7 @@ export async function broadcastLive(
 ) {
   await Promise.all([...clients].map(async ([client, appUser]) => {
     let scopedUser = appUser;
-    if (appUser.role === "owner") {
+    if (appUser.role !== "developer") {
       const organizationId = appUser.organizationId;
       try {
         let currentIds: number[] = [];
@@ -146,7 +145,9 @@ export async function broadcastLive(
         }
         scopedUser = {
           ...appUser,
-          deviceIds: currentIds,
+          deviceIds: appUser.role === "owner"
+            ? currentIds
+            : appUser.deviceIds.filter((id) => currentIds.includes(id)),
         };
       } catch {
         console.error("Could not verify live owner device scope");

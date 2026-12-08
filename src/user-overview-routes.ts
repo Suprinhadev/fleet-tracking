@@ -33,8 +33,12 @@ export function createUserOverviewHandler(dependencies: OverviewDependencies): R
         .eq("user_id", userId.data)
         .maybeSingle();
       if (profileError) throw profileError;
+      const ownerOrganizationIds = appUser.role === "owner" && appUser.organizationId
+        ? await dependencies.getOwnerOrganizationIds(appUser.organizationId)
+        : [];
       if (appUser.role === "owner" &&
-          (!profile || profile.organization_id !== appUser.organizationId ||
+          (!profile || !profile.organization_id ||
+           !ownerOrganizationIds.includes(profile.organization_id) ||
            profile.role === "developer")) {
         return res.status(404).json({ error: "Utilizador não encontrado" });
       }
@@ -48,10 +52,7 @@ export function createUserOverviewHandler(dependencies: OverviewDependencies): R
 
       const canViewVehicles = hasPermission(appUser, "vehicles.view");
       const canViewAudit = hasPermission(appUser, "audit.view");
-      const organizationIds = appUser.role === "owner" && appUser.organizationId &&
-        (canViewVehicles || canViewAudit)
-        ? await dependencies.getOwnerOrganizationIds(appUser.organizationId)
-        : [];
+      const organizationIds = ownerOrganizationIds;
 
       let organizationName: string | null = null;
       if (profile?.organization_id) {

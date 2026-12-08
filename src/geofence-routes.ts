@@ -10,6 +10,9 @@ import type { TraccarClient } from "./traccar/client.js";
 type GeofenceCreateDependencies = {
   traccar: Pick<TraccarClient, "post" | "postNoContent" | "delete">;
   getGeofenceDeviceIds: (appUser: AppUser) => Promise<number[] | undefined>;
+  resolveOrganizationId: (appUser: AppUser, deviceIds: number[]) => Promise<string | null>;
+  recordOwnership: (geofenceId: number, organizationId: string, userId: string) => Promise<void>;
+  removeOwnership: (geofenceId: number) => Promise<void>;
   auditAction: (
     action: string,
     entityType: string,
@@ -35,7 +38,7 @@ type GeofenceMutationDependencies = {
 type GeofenceDeleteDependencies = Pick<
   GeofenceMutationDependencies,
   "traccar" | "getVisibleGeofences" | "auditAction"
->;
+> & { removeOwnership: (geofenceId: number) => Promise<void> };
 
 export function createGeofenceCreateHandler(
   dependencies: GeofenceCreateDependencies,
@@ -63,6 +66,11 @@ export function createGeofenceCreateHandler(
         res.status(403).json({ error: "Acesso negado a um ou mais veículos" });
         return;
       }
+      const organizationId = await dependencies.resolveOrganizationId(appUser, deviceIds);
+      if (!organizationId) {
+        res.status(403).json({ error: "Os veículos devem pertencer ao mesmo Admin." });
+        return;
+      }
 
       const geofence = await dependencies.traccar.post<
         { id: number } & Record<string, unknown>
@@ -75,6 +83,7 @@ export function createGeofenceCreateHandler(
       });
 
       try {
+        await dependencies.recordOwnership(geofence.id, organizationId, appUser.id);
         await assignGeofenceToDevices(
           deviceIds,
           geofence.id,
@@ -85,6 +94,7 @@ export function createGeofenceCreateHandler(
         console.error("Traccar geofence assignment failed:", error);
         try {
           await dependencies.traccar.delete(`/api/geofences/${geofence.id}`);
+          await dependencies.removeOwnership(geofence.id);
         } catch (cleanupError) {
           console.error("Geofence cleanup failed after assignment error:", cleanupError);
           res.status(502).json({
@@ -212,6 +222,16 @@ export function createGeofenceDeleteHandler(
       }
 
       await dependencies.traccar.delete(`/api/geofences/${geofenceId.data}`);
+      try {
+        await dependencies.removeOwnership(geofenceId.data);
+      } catch (error) {
+        console.error("Geofence deleted but ownership cleanup failed:", error);
+        res.status(502).json({
+          error: "A geocerca foi removida no Traccar, mas a limpeza dos metadados falhou; contacte o suporte.",
+          partial: true,
+        });
+        return;
+      }
       await dependencies.auditAction(
         "geofence_deleted",
         "geofence",

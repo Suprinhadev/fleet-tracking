@@ -2,6 +2,29 @@ export type GeofenceQuery = {
   deviceId: number;
 };
 
+export async function filterGeofencesByOwnership<T extends { id: number }>(
+  geofences: T[],
+  organizationIds: string[],
+  ownerships: Array<{ traccar_geofence_id: number; organization_id: string }>,
+  adminDeviceIds: number[],
+  getLinks: (id: number) => Promise<{ deviceIds: number[]; groupIds: number[] }>,
+): Promise<T[]> {
+  const owned = new Set(ownerships
+    .filter((row) => organizationIds.includes(row.organization_id))
+    .map((row) => Number(row.traccar_geofence_id)));
+  const adminDevices = new Set(adminDeviceIds);
+  const visible: T[] = [];
+  for (const geofence of geofences) {
+    if (!owned.has(geofence.id)) continue;
+    const links = await getLinks(geofence.id);
+    if (links.deviceIds.length && !links.groupIds.length &&
+        links.deviceIds.every((id) => adminDevices.has(id))) {
+      visible.push(geofence);
+    }
+  }
+  return visible;
+}
+
 export async function assignGeofenceToDevices(
   deviceIds: number[],
   geofenceId: number,

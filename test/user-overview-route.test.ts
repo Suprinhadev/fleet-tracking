@@ -88,7 +88,7 @@ async function requestOverview(user: AppUser, options: Options = {}) {
         }
         if (name === "action_audit") {
           const targetFilter = `user_id.eq.${target},and(entity_type.eq.user,entity_id.eq.${target})`;
-          const visibility = `organization_id.in.(${orgA},${orgChild}),user_id.eq.${ownerId}`;
+          const visibility = `organization_id.in.(${orgA},${orgChild}),and(user_id.eq.${ownerId},organization_id.is.null)`;
           assert.equal(url.searchParams.get("or"), user.role === "owner"
             ? `(and(or(${targetFilter}),or(${visibility})))`
             : `(${targetFilter})`);
@@ -139,7 +139,7 @@ async function requestOverview(user: AppUser, options: Options = {}) {
           ];
           const visible = rows.filter((entry) =>
             (entry.user_id === target || (entry.entity_type === "user" && entry.entity_id === target)) &&
-            (user.role === "developer" || entry.user_id === ownerId ||
+            (user.role === "developer" || (entry.user_id === ownerId && !entry.organization_id) ||
               [orgA, orgChild].includes(entry.organization_id || "")),
           ).sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 20);
           return Response.json(visible);
@@ -217,11 +217,16 @@ test("owner sees only scoped assigned vehicles and visible audit before the limi
 });
 
 test("owner receives 404 for another organization, developer or missing profile", async () => {
-  for (const options of [{ profileOrg: orgB }, { profileOrg: orgChild }, { profileRole: "developer" }, { noProfile: true }]) {
+  for (const options of [{ profileOrg: orgB }, { profileRole: "developer" }, { noProfile: true }]) {
     const result = await requestOverview(makeUser("owner"), options);
     assert.equal(result.status, 404);
     assert.ok(!result.calls.some((url) => url.pathname.includes("/auth/")));
   }
+});
+
+test("owner can view a subordinate in an existing child organization", async () => {
+  const result = await requestOverview(makeUser("owner"), { profileOrg: orgChild });
+  assert.equal(result.status, 200);
 });
 
 test("manager, dispatcher and an owner without users.manage receive 403", async () => {

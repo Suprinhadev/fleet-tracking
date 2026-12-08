@@ -17,6 +17,7 @@ type LifecycleResult = {
 type Dependencies = {
   supabase: SupabaseClient;
   invalidateLive: (userId: string, revoked: boolean) => void;
+  getUserOrganizationIds?: (user: AppUser) => Promise<string[]>;
 };
 
 const blockSchema = z.object({
@@ -31,11 +32,15 @@ const rank: Record<AppRole, number> = {
   developer: 4, owner: 3, manager: 2, dispatcher: 1, viewer: 0,
 };
 
-export function canManageLifecycleTarget(actor: AppUser, target: { role: string; organization_id: string | null }) {
+export function canManageLifecycleTarget(
+  actor: AppUser,
+  target: { role: string; organization_id: string | null },
+  organizationIds = actor.organizationId ? [actor.organizationId] : [],
+) {
   if (actor.role === "developer") return true;
   if (!hasPermission(actor, "users.manage") || !actor.organizationId ||
-      actor.organizationId !== target.organization_id || target.role === "developer") return false;
-  if (actor.role === "owner") return true;
+      !target.organization_id || !organizationIds.includes(target.organization_id) ||
+      target.role === "developer") return false;
   return Object.hasOwn(rank, target.role) && rank[actor.role] > rank[target.role as AppRole];
 }
 
@@ -131,7 +136,12 @@ export function createAccountLifecycleHandlers(dependencies: Dependencies) {
       if (error) throw error;
       const target = data as TargetProfile | null;
       if (!target) return { status: 404, body: { error: "Utilizador não encontrado" } };
-      if (!canManageLifecycleTarget(actor, target)) {
+      const organizationIds = actor.role === "developer"
+        ? []
+        : dependencies.getUserOrganizationIds
+          ? await dependencies.getUserOrganizationIds(actor)
+          : actor.organizationId ? [actor.organizationId] : [];
+      if (!canManageLifecycleTarget(actor, target, organizationIds)) {
         return { status: 403, body: { error: "Acesso negado a esta conta" } };
       }
 

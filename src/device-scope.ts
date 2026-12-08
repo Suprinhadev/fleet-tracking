@@ -5,6 +5,7 @@ import type { AppUser } from "./auth.js";
 
 type DeviceScopeDependencies = {
   getOwnerOrganizationIds: (organizationId: string) => Promise<string[]>;
+  getUserOrganizationIds: (user: AppUser) => Promise<string[]>;
   getOrganizationDeviceIds: (organizationIds: string[], deviceIds?: number[]) => Promise<number[]>;
 };
 
@@ -26,14 +27,13 @@ export async function getOrganizationGroupDeviceIds(
   deviceIds?: number[],
 ): Promise<number[]> {
   if (!organizationIds.length || (deviceIds && !deviceIds.length)) return [];
-  const ids = organizationIds.join(",");
   const result = new Set<number>();
   const pageSize = 1000;
   for (let offset = 0; ; offset += pageSize) {
     let query = supabase
       .from("fleet_vehicles")
       .select("traccar_device_id")
-      .or(`organization_id.in.(${ids}),customer_organization_id.in.(${ids})`)
+      .in("organization_id", organizationIds)
       .is("deleted_at", null);
     if (deviceIds) query = query.in("traccar_device_id", deviceIds);
     const { data, error } = await query
@@ -53,10 +53,35 @@ export async function getOrganizationGroupDeviceIds(
 export function createDeviceScope(dependencies: DeviceScopeDependencies) {
   return async (user: AppUser): Promise<number[] | undefined> => {
     if (user.role === "developer") return undefined;
-    if (user.role !== "owner") return user.deviceIds;
     if (!user.organizationId) return [];
-    const organizations = await dependencies.getOwnerOrganizationIds(user.organizationId);
-    return dependencies.getOrganizationDeviceIds(organizations);
+    const organizations = await dependencies.getUserOrganizationIds(user);
+    return dependencies.getOrganizationDeviceIds(
+      organizations,
+      user.role === "owner" ? undefined : user.deviceIds,
+    );
+  };
+}
+
+export function createReportDeviceGuard(
+  getDeviceScope: (user: AppUser) => Promise<number[] | undefined>,
+): RequestHandler {
+  return async (req, res, next) => {
+    const user = res.locals.appUser as AppUser;
+    if (user.role !== "developer" && req.query.deviceId === undefined) {
+      return res.status(400).json({ error: "É necessário indicar o veículo" });
+    }
+    const deviceId = z.coerce.number().int().positive().safeParse(req.query.deviceId);
+    if (!deviceId.success) return next();
+    try {
+      const allowed = await getDeviceScope(user);
+      if (allowed && !allowed.includes(deviceId.data)) {
+        return res.status(403).json({ error: "Acesso negado ao veículo" });
+      }
+      return next();
+    } catch (error) {
+      console.error("Could not verify report device scope:", error);
+      return res.status(503).json({ error: "Não foi possível verificar o acesso ao veículo" });
+    }
   };
 }
 
@@ -68,7 +93,7 @@ export function createOwnerDeviceGuard(dependencies: DeviceScopeDependencies): R
     const organizations = z.object({
       organizationId: z.string().uuid().optional(),
       customerOrganizationId: z.string().uuid().optional(),
-    }).safeParse(req.body);
+    }).safeParse(req.body ?? {});
     if (!deviceId.success || !organizations.success) return next();
     try {
       const ownerOrganizations = user.organizationId
