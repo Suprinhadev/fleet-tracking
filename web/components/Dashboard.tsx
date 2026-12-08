@@ -220,17 +220,18 @@ function InfoTip({ label, children }: { label: string; children: string }) {
 
 function formValidationMessage(event: React.FormEvent<HTMLFormElement>): string | null {
   const field = event.target;
-  if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement) ||
+  if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement || field instanceof HTMLTextAreaElement) ||
       event.currentTarget.querySelector(":invalid") !== field) return null;
   const labels: Record<string, string> = {
     name: "nome", plate: "matrícula", imei: "IMEI", displayName: "nome",
     email: "email", organizationId: "organização", password: "senha inicial",
     passwordConfirmation: "confirmação da senha", deviceId: "veículo",
     speedLimit: "limite de velocidade", role: "papel", disabled: "estado",
+    blockedUntil: "data e hora de expiração", reason: "motivo",
   };
   const label = labels[field.name] || "campo";
   if (field.validity.valueMissing) return `Preencha ${label}.`;
-  if (field.validity.tooShort && field instanceof HTMLInputElement) {
+  if (field.validity.tooShort && (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) {
     return `${label} deve ter pelo menos ${field.minLength} caracteres.`;
   }
   if (field.validity.typeMismatch) return `Introduza um valor válido para ${label}.`;
@@ -440,6 +441,11 @@ type FleetUser = {
   displayName: string | null;
   role: string;
   disabled: boolean;
+  status?: "active" | "disabled" | "deleted";
+  blockedUntil?: string | null;
+  deletedAt?: string | null;
+  deletionReason?: string | null;
+  deletionRequestPending?: boolean;
   createdAt: string;
   deviceIds: number[];
   organizationId?: string | null;
@@ -448,6 +454,28 @@ type FleetUser = {
   sensitivePermissions?: string[];
   playbackMaxDays?: number;
 };
+
+type UserLifecycleStatus = "active" | "disabled" | "deleted";
+type UserLifecycleAction = "block" | "delete" | "restore";
+type DeletionRequest = {
+  id: string;
+  requested_by: string;
+  target_user_id: string;
+  reason: string;
+  status: "pending";
+};
+
+function isDeletionRequest(value: unknown): value is DeletionRequest {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.id === "string" && typeof record.requested_by === "string" &&
+    typeof record.target_user_id === "string" && typeof record.reason === "string" &&
+    record.status === "pending";
+}
+
+function userLifecycleStatus(user: FleetUser): UserLifecycleStatus {
+  return user.status || (user.deletedAt ? "deleted" : user.disabled ? "disabled" : "active");
+}
 
 const userPermissionOptions = [
   ["map.view", "Ver mapa e posições"],
@@ -895,6 +923,7 @@ async function apiFailureMessage(response: Response, fallback: string) {
 export default function Dashboard() {
   const supabase = useMemo(() => browserSupabase(), []);
   const [sessionReady, setSessionReady] = useState(false);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
@@ -999,6 +1028,12 @@ export default function Dashboard() {
   const overviewUserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersLoadError, setUsersLoadError] = useState("");
+  const [usersRefreshVersion, setUsersRefreshVersion] = useState(0);
+  const [userStatusTab, setUserStatusTab] = useState<UserLifecycleStatus>("active");
+  const [lifecycleAction, setLifecycleAction] = useState<{ action: UserLifecycleAction; user: FleetUser } | null>(null);
+  const [lifecycleDuration, setLifecycleDuration] = useState<"temporary" | "indefinite">("indefinite");
+  const [lifecycleError, setLifecycleError] = useState("");
+  const [lifecycleSaving, setLifecycleSaving] = useState(false);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationsLoadError, setOrganizationsLoadError] = useState("");
   const [organizationRefreshVersion, setOrganizationRefreshVersion] = useState(0);
@@ -1072,6 +1107,11 @@ export default function Dashboard() {
   const [notificationsLoading, setNotificationsLoading] = useState(true);
   const [notificationsLoadError, setNotificationsLoadError] = useState("");
   const [notificationsRefreshVersion, setNotificationsRefreshVersion] = useState(0);
+  const [deletionRequests, setDeletionRequests] = useState<DeletionRequest[]>([]);
+  const [deletionRequestsError, setDeletionRequestsError] = useState("");
+  const [deletionRequestsLoading, setDeletionRequestsLoading] = useState(false);
+  const [deletionRequestsRefreshVersion, setDeletionRequestsRefreshVersion] = useState(0);
+  const [reviewingRequestId, setReviewingRequestId] = useState<string | null>(null);
   const notificationLiveRefreshRef = useRef<((events: unknown[]) => void) | null>(null);
   const notificationMutationRef = useRef(0);
   const [notificationOpen, setNotificationOpen] = useState(false);
@@ -1442,6 +1482,15 @@ export default function Dashboard() {
       effectivePermissions.includes(permission);
   }
 
+  function canManageUserLifecycle(user: FleetUser) {
+    if (!sessionUserId || user.id === sessionUserId || accessBlockedReason || !hasAccess("users.manage")) return false;
+    if (accessRoleCode === "developer") return true;
+    if (user.role === "developer") return false;
+    if (accessRoleCode === "owner") return true;
+    const rank: Record<string, number> = { manager: 2, dispatcher: 1, viewer: 0 };
+    return accessRoleCode in rank && user.role in rank && rank[accessRoleCode] > rank[user.role];
+  }
+
   function canManageVehicleSpeedRules() {
     return (
       (accessRoleCode === "developer" || accessRoleCode === "owner") &&
@@ -1610,6 +1659,7 @@ export default function Dashboard() {
     setVehicleIncompleteOnly(false);
     setAccessRole("Não disponível");
     setAccessRoleCode("");
+    setSessionUserId(null);
     setAccessLoaded(false);
     setAccessDeviceIds([]);
     setEffectivePermissions([]);
@@ -1646,6 +1696,8 @@ export default function Dashboard() {
     setTripStops([]);
     setFleetUsers([]);
     setUsersLoadError("");
+    setUsersActiveTab("users");
+    setUserStatusTab("active");
     setGeofences([]);
     setGeofenceLoadError("");
     setGeofenceSelectedDeviceIds([]);
@@ -1657,6 +1709,9 @@ export default function Dashboard() {
     setAuditTotal(0);
     setAuditTotalPages(0);
     setNotifications([]);
+    setDeletionRequests([]);
+    setDeletionRequestsError("");
+    setLifecycleAction(null);
     setNotificationsLoading(true);
     setNotificationsLoadError("");
     setNotificationChannels(null);
@@ -1740,6 +1795,7 @@ export default function Dashboard() {
       try {
         const { data } = await supabase.auth.getSession();
         const token = data.session?.access_token;
+        setSessionUserId(data.session?.user.id || null);
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
         if (!token || !baseUrl) return;
 
@@ -3129,7 +3185,6 @@ export default function Dashboard() {
     const payload = {
       displayName: String(form.get("displayName") || "").trim(),
       role: String(form.get("role") || "") as FleetUser["role"],
-      disabled: form.get("disabled") === "true",
       deviceIds: Array.from(new Set(deviceIds)),
     };
     if (payload.displayName.length < 2) {
@@ -3165,7 +3220,6 @@ export default function Dashboard() {
                 ...user,
                 displayName: payload.displayName,
                 role: payload.role,
-                disabled: payload.disabled,
                 deviceIds: payload.deviceIds,
               }
             : user,
@@ -3176,6 +3230,117 @@ export default function Dashboard() {
       showFeedback("success", "Utilizador atualizado.");
     } catch {
       setUserEditError("Falha de comunicação ao atualizar o utilizador.");
+    }
+  }
+
+  async function changeUserLifecycle(user: FleetUser, action: UserLifecycleAction | "unblock", body: Record<string, unknown>) {
+    if (!supabase || lifecycleSaving) return false;
+    setLifecycleSaving(true);
+    setLifecycleError("");
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) throw new Error("A sessão ou a configuração da API está indisponível.");
+      const response = await fetch(`${baseUrl}/api/access/users/${encodeURIComponent(user.id)}/${action}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      setUsersRefreshVersion((version) => version + 1);
+      setDeletionRequestsRefreshVersion((version) => version + 1);
+      if (!response.ok) {
+        const message = await apiFailureMessage(response, "Não foi possível alterar a conta");
+        setLifecycleError(message);
+        showFeedback("error", message);
+        return false;
+      }
+      const result: unknown = await response.json().catch(() => null);
+      const payload = result && typeof result === "object" ? result as Record<string, unknown> : null;
+      const isRequest = action === "delete" && accessRoleCode !== "developer";
+      const expectedStatus = action === "block" ? "disabled" : action === "delete" ? "deleted" : "active";
+      if (!payload || (isRequest
+        ? response.status !== 202 || payload.status !== "pending" || typeof payload.requestId !== "string"
+        : response.status !== 200 || payload.id !== user.id || payload.status !== expectedStatus)) {
+        throw new Error("Resposta inesperada; confirme o estado da conta e da auditoria antes de repetir.");
+      }
+      showFeedback("success", action === "delete" && accessRoleCode !== "developer"
+        ? "Pedido de eliminação enviado."
+        : action === "block" ? "Utilizador desativado."
+          : action === "unblock" ? "Utilizador reativado."
+            : action === "restore" ? "Utilizador restaurado." : "Utilizador eliminado.");
+      return true;
+    } catch (error) {
+      setUsersRefreshVersion((version) => version + 1);
+      setDeletionRequestsRefreshVersion((version) => version + 1);
+      const message = error instanceof TypeError
+        ? "Falha de comunicação; confirme o estado da conta antes de repetir."
+        : error instanceof Error ? error.message : "Não foi possível alterar a conta.";
+      setLifecycleError(message);
+      showFeedback("error", message);
+      return false;
+    } finally {
+      setLifecycleSaving(false);
+    }
+  }
+
+  async function submitUserLifecycle(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!lifecycleAction) return;
+    const form = new FormData(event.currentTarget);
+    let body: Record<string, unknown>;
+    if (lifecycleAction.action === "block") {
+      const value = String(form.get("blockedUntil") || "");
+      const timestamp = lifecycleDuration === "temporary" ? Date.parse(value) : null;
+      if (timestamp !== null && (!Number.isFinite(timestamp) || timestamp <= Date.now())) {
+        setLifecycleError("Escolha uma data e hora futuras.");
+        return;
+      }
+      body = { blockedUntil: timestamp === null ? null : new Date(timestamp).toISOString() };
+    } else {
+      const reason = String(form.get("reason") || "").trim();
+      if (reason.length < 3 || reason.length > 500) {
+        setLifecycleError("O motivo deve ter entre 3 e 500 caracteres.");
+        return;
+      }
+      body = { reason };
+    }
+    if (await changeUserLifecycle(lifecycleAction.user, lifecycleAction.action, body)) {
+      setLifecycleAction(null);
+    }
+  }
+
+  async function reviewDeletionRequest(request: DeletionRequest, decision: "approve" | "reject") {
+    if (!supabase || reviewingRequestId) return;
+    setReviewingRequestId(request.id);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) throw new Error("A sessão ou a configuração da API está indisponível.");
+      const response = await fetch(`${baseUrl}/api/access/deletion-requests/${encodeURIComponent(request.id)}/${decision}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        showFeedback("error", await apiFailureMessage(response, "Não foi possível rever o pedido"));
+      } else {
+        const result: unknown = await response.json().catch(() => null);
+        const payload = result && typeof result === "object" ? result as Record<string, unknown> : null;
+        if (response.status !== 200 || !payload || payload.requestId !== request.id ||
+            payload.status !== (decision === "approve" ? "approved" : "rejected")) {
+          throw new Error("Resposta inesperada; confirme o estado do pedido e da auditoria antes de repetir.");
+        }
+        showFeedback("success", decision === "approve" ? "Eliminação confirmada." : "Pedido rejeitado.");
+      }
+    } catch (error) {
+      showFeedback("error", error instanceof TypeError
+        ? "Falha de comunicação; confirme o estado do pedido antes de repetir."
+        : error instanceof Error ? error.message : "Não foi possível rever o pedido.");
+    } finally {
+      setUsersRefreshVersion((version) => version + 1);
+      setDeletionRequestsRefreshVersion((version) => version + 1);
+      setReviewingRequestId(null);
     }
   }
 
@@ -3888,7 +4053,7 @@ export default function Dashboard() {
         }
         setFleetUsers((await response.json()) as FleetUser[]);
 
-        if (activeSection !== "users") return;
+        if (activeSection !== "users" || (accessRoleCode !== "developer" && accessRoleCode !== "owner")) return;
         const [organizationsResponse, groupsResponse] = await Promise.all([
           fetch(`${baseUrl}/api/organizations`, {
             headers: { Authorization: `Bearer ${token}` },
@@ -3940,9 +4105,61 @@ export default function Dashboard() {
     activeSection,
     effectivePermissions,
     organizationRefreshVersion,
+    usersRefreshVersion,
     sessionReady,
     supabase,
   ]);
+
+  useEffect(() => {
+    if (!supabase || !sessionReady || !accessLoaded || accessRoleCode !== "developer") {
+      setDeletionRequests([]);
+      setDeletionRequestsError("");
+      setDeletionRequestsLoading(false);
+      return;
+    }
+    let active = true;
+    let inFlight = false;
+    const controller = new AbortController();
+    const loadRequests = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      setDeletionRequestsLoading(true);
+      try {
+        const { data } = await supabase.auth.getSession();
+        const token = data.session?.access_token;
+        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+        if (!token || !baseUrl) throw new Error("A sessão ou a configuração da API está indisponível.");
+        const response = await fetch(`${baseUrl}/api/access/deletion-requests`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(await apiFailureMessage(response, "Não foi possível carregar os pedidos"));
+        const result: unknown = await response.json();
+        if (!Array.isArray(result) || !result.every(isDeletionRequest)) throw new Error("Resposta de pedidos inválida.");
+        if (active) {
+          setDeletionRequests(result);
+          setDeletionRequestsError("");
+        }
+      } catch (error) {
+        if (active && !controller.signal.aborted) {
+          setDeletionRequestsError(error instanceof TypeError
+            ? "Falha de comunicação ao carregar pedidos."
+            : error instanceof Error ? error.message : "Não foi possível carregar os pedidos.");
+        }
+      } finally {
+        inFlight = false;
+        if (active) setDeletionRequestsLoading(false);
+      }
+    };
+    void loadRequests();
+    const interval = window.setInterval(() => void loadRequests(), 15000);
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(interval);
+    };
+  }, [accessLoaded, accessRoleCode, deletionRequestsRefreshVersion, sessionReady, supabase]);
 
   useEffect(() => {
     if (!supabase ||
@@ -5327,8 +5544,10 @@ export default function Dashboard() {
               aria-controls="notification-panel"
             >
               <Bell size={18} />
-              {notifications.filter((notification) => notification.status === "unread").length > 0 && (
-                <span />
+              {notifications.filter((notification) => notification.status === "unread").length + deletionRequests.length > 0 && (
+                <span className="notification-count">
+                  {notifications.filter((notification) => notification.status === "unread").length + deletionRequests.length}
+                </span>
               )}
             </button>
             {notificationOpen && (
@@ -5348,6 +5567,41 @@ export default function Dashboard() {
                     Email e WhatsApp dependem de webhooks configurados na API, não no perfil. A configuração não confirma a entrega. Notificações do navegador exigem permissão neste dispositivo.
                   </InfoTip>
                 </div>
+                {accessRoleCode === "developer" && (
+                  <section className="deletion-request-list" aria-label="Pedidos de eliminação">
+                    <strong>Pedidos de eliminação ({deletionRequests.length})</strong>
+                    {deletionRequestsLoading && deletionRequests.length === 0 && !deletionRequestsError && (
+                      <p role="status">A carregar pedidos…</p>
+                    )}
+                    {deletionRequestsError && (
+                      <div role="alert">
+                        <p>{deletionRequestsError}</p>
+                        <button type="button" className="secondary-button" onClick={() => setDeletionRequestsRefreshVersion((version) => version + 1)}>
+                          Tentar novamente
+                        </button>
+                      </div>
+                    )}
+                    {deletionRequests.map((request) => {
+                      const requester = fleetUsers.find((user) => user.id === request.requested_by);
+                      const target = fleetUsers.find((user) => user.id === request.target_user_id);
+                      return (
+                        <article className="deletion-request-card" key={request.id}>
+                          <span>Pedido por: {requester?.displayName || requester?.email || request.requested_by}</span>
+                          <span>Utilizador: {target?.displayName || target?.email || request.target_user_id}</span>
+                          <span>Motivo: {request.reason}</span>
+                          <div>
+                            <button type="button" className="secondary-button" disabled={Boolean(reviewingRequestId)} onClick={() => void reviewDeletionRequest(request, "approve")}>
+                              Confirmar eliminação
+                            </button>
+                            <button type="button" className="secondary-button" disabled={Boolean(reviewingRequestId)} onClick={() => void reviewDeletionRequest(request, "reject")}>
+                              Rejeitar
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </section>
+                )}
                 {notificationsLoading ? (
                   <p className="notification-empty" role="status">A carregar notificações…</p>
                 ) : notificationsLoadError ? (
@@ -5448,7 +5702,8 @@ export default function Dashboard() {
               >
                 Novo veículo
               </button>
-            ) : activeSection === "users" && hasAccess("users.manage") ? (
+            ) : activeSection === "users" && hasAccess("users.manage") &&
+              (accessRoleCode === "developer" || accessRoleCode === "owner") ? (
               <button
                 type="button"
                 className="primary-button"
@@ -7710,7 +7965,7 @@ export default function Dashboard() {
                   >
                     Utilizadores
                   </button>
-                  <button
+                  {(accessRoleCode === "developer" || accessRoleCode === "owner") && <button
                     type="button"
                     role="tab"
                     aria-selected={usersActiveTab === "organizations"}
@@ -7718,7 +7973,7 @@ export default function Dashboard() {
                     onClick={() => setUsersActiveTab("organizations")}
                   >
                     Organizações
-                  </button>
+                  </button>}
                 </div>
               )}
               {hasAccess("users.manage") && (
@@ -7815,14 +8070,33 @@ export default function Dashboard() {
                   </div>
                 </div>
               )}
+              {usersActiveTab === "users" && (
+                <div className="section-tabs user-status-tabs" role="tablist" aria-label="Estado dos utilizadores">
+                  {([
+                    ["active", "Ativos"],
+                    ["disabled", "Desativados"],
+                    ["deleted", "Removidos"],
+                  ] as const).map(([status, label]) => (
+                    <button key={status} type="button" role="tab" aria-selected={userStatusTab === status}
+                      className={userStatusTab === status ? "active" : ""}
+                      onClick={() => setUserStatusTab(status)}>
+                      {label} ({fleetUsers.filter((user) => userLifecycleStatus(user) === status).length})
+                    </button>
+                  ))}
+                </div>
+              )}
               {usersActiveTab === "users" && (usersLoading ? (
                 <div className="section-placeholder"><p>Carregando utilizadores…</p></div>
-              ) : fleetUsers.length === 0 ? (
+              ) : usersLoadError ? (
+                <EmptyState icon={<Users size={28} />} title="Não foi possível carregar utilizadores"
+                  description={usersLoadError}
+                  action={<button type="button" className="secondary-button" onClick={() => setUsersRefreshVersion((version) => version + 1)}>Tentar novamente</button>} />
+              ) : fleetUsers.filter((user) => userLifecycleStatus(user) === userStatusTab).length === 0 ? (
                 <EmptyState
                   icon={<Users size={28} />}
                   title="Sem utilizadores"
-                  description="Ainda não existem contas para apresentar."
-                  action={hasAccess("users.manage") ? (
+                  description="Não existem contas neste estado."
+                  action={hasAccess("users.manage") && (accessRoleCode === "developer" || accessRoleCode === "owner") ? (
                     <button
                       type="button"
                       className="primary-button"
@@ -7834,7 +8108,7 @@ export default function Dashboard() {
                 />
               ) : (
                 <div className="user-list">
-                  {fleetUsers.map((user) => (
+                  {fleetUsers.filter((user) => userLifecycleStatus(user) === userStatusTab).map((user) => (
                     <article className="user-card" key={user.id}>
                       <div className="user-avatar">
                         {(user.displayName || user.email || "U").charAt(0).toUpperCase()}
@@ -7842,6 +8116,13 @@ export default function Dashboard() {
                       <div className="user-main">
                         <strong>{user.displayName || user.email || "Utilizador"}</strong>
                         <span>{user.email || "Email indisponível"}</span>
+                        {userStatusTab === "disabled" && (
+                          <span>{user.blockedUntil ? `Até ${formatReportDateTime(user.blockedUntil)}` : "Tempo indeterminado"}</span>
+                        )}
+                        {userStatusTab === "deleted" && (
+                          <span>Eliminado: {user.deletedAt ? formatReportDateTime(user.deletedAt) : "—"} · Motivo: {user.deletionReason || "—"}</span>
+                        )}
+                        {user.deletionRequestPending && <span className="user-pending-request">Pedido de eliminação pendente</span>}
                       </div>
                       <span className="user-role">{getRoleLabel(user.role)}</span>
                       <span className="user-device-count">
@@ -7849,8 +8130,8 @@ export default function Dashboard() {
                           ? "Frota completa"
                           : `${user.deviceIds.length} veículo${user.deviceIds.length === 1 ? "" : "s"}`}
                       </span>
-                      <span className={user.disabled ? "user-state disabled" : "user-state"}>
-                        {user.disabled ? "Desativado" : "Ativo"}
+                      <span className={userStatusTab === "active" ? "user-state" : "user-state disabled"}>
+                        {userStatusTab === "active" ? "Ativo" : userStatusTab === "disabled" ? "Desativado" : "Removido"}
                       </span>
                       {hasAccess("users.manage") && (
                         <div className="user-card-actions">
@@ -7867,7 +8148,7 @@ export default function Dashboard() {
                               Ver ficha
                             </button>
                           )}
-                          <button
+                          {(accessRoleCode === "developer" || accessRoleCode === "owner") && userStatusTab !== "deleted" && <button
                             type="button"
                             className="edit-user-button"
                             onClick={() => {
@@ -7878,7 +8159,35 @@ export default function Dashboard() {
                             }}
                           >
                             Editar
-                          </button>
+                          </button>}
+                          {canManageUserLifecycle(user) && userStatusTab === "active" && (
+                            <button type="button" className="edit-user-button" disabled={lifecycleSaving} onClick={() => {
+                              setLifecycleError("");
+                              setLifecycleDuration("indefinite");
+                              setLifecycleAction({ action: "block", user });
+                            }}>Desativar</button>
+                          )}
+                          {canManageUserLifecycle(user) && userStatusTab === "disabled" && (
+                            <button type="button" className="edit-user-button" disabled={lifecycleSaving}
+                              onClick={() => void changeUserLifecycle(user, "unblock", {})}>Reativar</button>
+                          )}
+                          {canManageUserLifecycle(user) && userStatusTab !== "deleted" && (
+                            <button type="button" className="edit-user-button"
+                              disabled={lifecycleSaving || (accessRoleCode !== "developer" && user.deletionRequestPending === true)}
+                              onClick={() => {
+                                setLifecycleError("");
+                                setLifecycleAction({ action: "delete", user });
+                              }}>
+                              {accessRoleCode === "developer" ? "Eliminar" : "Solicitar eliminação"}
+                            </button>
+                          )}
+                          {canManageUserLifecycle(user) && userStatusTab === "deleted" && accessRoleCode === "developer" && (
+                            <button type="button" className="edit-user-button" disabled={lifecycleSaving}
+                              onClick={() => {
+                                setLifecycleError("");
+                                setLifecycleAction({ action: "restore", user });
+                              }}>Restaurar</button>
+                          )}
                         </div>
                       )}
                     </article>
@@ -8976,6 +9285,53 @@ export default function Dashboard() {
             </form>
         </Drawer>
       )}
+      {lifecycleAction && (
+        <Drawer open eyebrow="GESTÃO DE ACESSOS"
+          title={lifecycleAction.action === "block" ? "Desativar utilizador"
+            : lifecycleAction.action === "restore" ? "Restaurar utilizador"
+              : accessRoleCode === "developer" ? "Eliminar utilizador" : "Solicitar eliminação"}
+          closeLabel="Fechar ação" closeDisabled={lifecycleSaving}
+          className="user-lifecycle-modal" onClose={() => setLifecycleAction(null)}>
+          <form className="vehicle-form" onSubmit={(event) => void submitUserLifecycle(event)}
+            aria-describedby="user-lifecycle-error"
+            onInvalid={(event) => {
+              const message = formValidationMessage(event);
+              if (message) setLifecycleError(message);
+            }}>
+            <p className="required-legend">* Campos obrigatórios</p>
+            <p>Utilizador: {lifecycleAction.user.displayName || lifecycleAction.user.email || lifecycleAction.user.id}</p>
+            {lifecycleAction.action === "block" ? (
+              <>
+                <fieldset className="lifecycle-duration">
+                  <legend>Duração da desativação</legend>
+                  <label><input type="radio" name="duration" checked={lifecycleDuration === "temporary"}
+                    onChange={() => setLifecycleDuration("temporary")} /> Tempo determinado</label>
+                  <label><input type="radio" name="duration" checked={lifecycleDuration === "indefinite"}
+                    onChange={() => setLifecycleDuration("indefinite")} /> Tempo indeterminado</label>
+                </fieldset>
+                {lifecycleDuration === "temporary" && (
+                  <label>Data e hora de expiração *
+                    <input type="datetime-local" name="blockedUntil" required />
+                  </label>
+                )}
+              </>
+            ) : (
+              <label>Motivo *
+                <textarea name="reason" required minLength={3} maxLength={500} />
+              </label>
+            )}
+            <p id="user-lifecycle-error" className="form-error" role="alert">{lifecycleError}</p>
+            <div className="vehicle-form-actions">
+              <button type="button" className="secondary-button" disabled={lifecycleSaving} onClick={() => setLifecycleAction(null)}>Cancelar</button>
+              <button type="submit" className="primary-button" disabled={lifecycleSaving}>
+                {lifecycleSaving ? "A guardar…" : lifecycleAction.action === "block" ? "Desativar"
+                  : lifecycleAction.action === "restore" ? "Restaurar"
+                    : accessRoleCode === "developer" ? "Eliminar" : "Solicitar eliminação"}
+              </button>
+            </div>
+          </form>
+        </Drawer>
+      )}
       {editingUser && (
         <Drawer
           open={Boolean(editingUser)}
@@ -9034,13 +9390,6 @@ export default function Dashboard() {
                   <option value="manager">Gestor</option>
                   <option value="dispatcher">Operador</option>
                   <option value="viewer">Visualizador</option>
-                </select>
-              </label>
-              <label>
-                Estado *
-                <select name="disabled" required defaultValue={editingUser.disabled ? "true" : "false"}>
-                  <option value="false">Ativo</option>
-                  <option value="true">Desativado</option>
                 </select>
               </label>
               <fieldset className="user-password-actions">

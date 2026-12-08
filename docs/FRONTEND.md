@@ -124,6 +124,12 @@ As mini-abas separam utilizadores e organizações. A lista de utilizadores, atr
 
 Programador e Admin com `users.manage` podem abrir a ficha através de `GET /api/access/users/:userId/overview`. A ficha mostra identidade, estado, veículos atribuídos e até 20 ações recentes; o servidor aplica os respetivos âmbitos. Quando `vehiclesRestricted` é verdadeiro, apresenta um aviso de permissão. Uma lista de auditoria vazia não distingue ausência de ações de falta de `audit.view`. Erros permitem nova tentativa e o fecho devolve o foco à ação que abriu a ficha.
 
+As abas Ativos, Desativados e Removidos usam o estado efectivo da API e mostram contagens, prazo de desactivação, data/motivo da eliminação e `deletionRequestPending` quando presente. A lista e as operações respeitam o âmbito devolvido pelo servidor; a própria conta não apresenta acções de ciclo de vida. Papéis com `users.manage` podem desactivar por prazo determinado ou indeterminado e reactivar. O prazo é introduzido na hora local e enviado como ISO com fuso UTC.
+
+Programador elimina e restaura directamente com motivo obrigatório; outros papéis autorizados solicitam eliminação e não podem repetir enquanto o pedido estiver pendente. A edição de perfil já não altera o estado da conta: as operações próprias preservam o prazo e o fluxo de auditoria. O sino do Programador consulta pedidos pendentes a cada 15 segundos e permite confirmar ou rejeitar, somando-os ao contador de notificações. Os nomes são obtidos da lista de utilizadores; quando indisponíveis, é mostrado o identificador devolvido pela API. Os dados e o sino são actualizados após as operações; falhas parciais ou de rede são apresentadas sem afirmar sucesso.
+
+Estes fluxos dependem da API de ciclo de vida e do schema de pedidos correspondente, ainda não validados em ambiente real nesta alteração. A aplicação da migration e a publicação da API dependem de autorização separada.
+
 Programador escolhe um plano ao criar uma organização e pode alterá-lo depois. Dono cria organizações-filhas sem escolher o plano; a filha herda automaticamente o plano da mãe.
 
 ### Geocercas
