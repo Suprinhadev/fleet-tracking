@@ -485,6 +485,25 @@ button { cursor: pointer; }
   background: var(--red);
 }
 
+.notification-button .notification-count {
+  top: 2px;
+  right: 0;
+  width: auto;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 3px;
+  display: grid;
+  place-items: center;
+  color: white;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.deletion-request-list { display: grid; gap: 8px; padding: 12px; border-bottom: 1px solid var(--line); }
+.deletion-request-card { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; overflow-wrap: anywhere; font-size: 12px; }
+.deletion-request-card > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.deletion-request-card button { min-width: 0; height: auto; min-height: 36px; padding: 6px 10px; }
+
 .notification-wrap {
   position: relative;
   margin-left: auto;
@@ -2761,6 +2780,9 @@ button { cursor: pointer; }
   margin-bottom: 2px;
 }
 
+.user-status-tabs { flex-wrap: wrap; }
+.user-status-tabs button { padding: 0 10px; }
+
 .vehicles-layout {
   display: grid;
   gap: 14px;
@@ -3036,6 +3058,14 @@ button { cursor: pointer; }
   flex-wrap: wrap;
   gap: 6px;
 }
+
+.user-main { min-width: 0; overflow-wrap: anywhere; }
+.user-main .user-pending-request { color: #8a6316; font-weight: 800; }
+.user-lifecycle-modal .vehicle-form { grid-template-columns: minmax(0, 1fr); }
+.user-lifecycle-modal textarea { width: 100%; min-height: 100px; border: 1px solid var(--line); border-radius: 10px; padding: 10px; font: inherit; resize: vertical; }
+.lifecycle-duration { display: grid; gap: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.lifecycle-duration label { display: flex; align-items: center; gap: 8px; }
+.lifecycle-duration input { width: auto; height: auto; }
 
 .user-avatar {
   width: 44px;
@@ -4599,7 +4629,8 @@ button { cursor: pointer; }
   .user-device-options { grid-template-columns: 1fr; }
   .user-device-picker,
   .user-password-notice { grid-column: 1; }
-  .user-card { grid-template-columns: 44px minmax(0, 1fr) auto; }
+  .user-card { grid-template-columns: 44px minmax(0, 1fr); }
+  .user-card > .user-role, .user-card > .user-state { grid-column: 2; }
   .user-card-actions { grid-column: 2 / -1; }
   .user-device-count { display: none; }
   .alert-card { grid-template-columns: 1fr auto; }
