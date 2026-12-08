@@ -8,6 +8,11 @@ type LiveUser = Pick<AppUser, "id" | "role" | "deviceIds" | "organizationId" | "
 };
 
 const clients = new Map<Response, LiveUser>();
+let liveAccessGeneration = 0;
+
+export function getLiveAccessGeneration() {
+  return liveAccessGeneration;
+}
 const OWNER_SCOPE_TTL_MS = 10_000;
 const ownerScopes = new Map<string, {
   expiresAt: number;
@@ -89,6 +94,7 @@ export function invalidateLiveClientsForUser(
   accessRevoked: boolean,
   keepSessionId?: string | null,
 ) {
+  liveAccessGeneration++;
   const message: LiveMessage = accessRevoked
     ? { accessRevoked: true }
     : { accessChanged: true };

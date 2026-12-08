@@ -47,6 +47,7 @@ import {
   invalidateLiveNonDeveloperClients,
   invalidateLiveClientsForOrganizations,
   invalidateLiveClientsForUser,
+  getLiveAccessGeneration,
   removeLiveClient,
 } from "./live.js";
 import { createClient } from "@supabase/supabase-js";
@@ -77,6 +78,8 @@ import {
 import { createEventHandlers } from "./event-routes.js";
 import { createPositionHandler } from "./position-routes.js";
 import { persistVehicleMetadata } from "./vehicle-creation.js";
+import { getAccountLifecycleFields, getAccountStatus } from "./account-status.js";
+import { canManageLifecycleTarget, createAccountLifecycleHandlers } from "./account-lifecycle-routes.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -1992,6 +1995,9 @@ app.get("/api/live", requireUser, requirePermission("map.view"), async (req, res
     return res.status(500).json({ error: (error as Error).message });
   }
   if (res.destroyed || req.aborted) return;
+  if (res.locals.liveAccessGeneration !== getLiveAccessGeneration()) {
+    return res.status(503).json({ error: "O acesso foi alterado; tente novamente" });
+  }
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
@@ -2096,7 +2102,6 @@ app.post(
 app.get(
   "/api/access/users",
   requireUser,
-  requireRole("developer", "owner"),
   requirePermission("users.manage"),
   async (_req, res) => {
     try {
@@ -2111,7 +2116,7 @@ app.get(
           supabaseAdmin.auth.admin.listUsers(),
           supabaseAdmin
             .from("app_profiles")
-            .select("user_id, role, display_name, disabled, organization_id, created_at"),
+            .select("user_id, role, display_name, disabled, blocked_until, deleted_at, deleted_by, deletion_reason, organization_id, created_at"),
           supabaseAdmin
             .from("user_devices")
             .select("user_id, traccar_device_id"),
@@ -2154,9 +2159,8 @@ app.get(
         .filter((user) => {
           if (appUser.role === "developer") return true;
           const profile = profileMap.get(user.id);
-          return Boolean(profile) &&
-            profile?.organization_id === appUser.organizationId &&
-            profile?.role !== "developer";
+          return !!profile && (user.id === appUser.id ||
+            canManageLifecycleTarget(appUser, profile));
         })
         .map((user) => {
           const profile = profileMap.get(user.id) as
@@ -2164,6 +2168,10 @@ app.get(
                 role: string;
                 display_name: string | null;
                 disabled: boolean;
+                blocked_until: string | null;
+                deleted_at: string | null;
+                deleted_by: string | null;
+                deletion_reason: string | null;
                 organization_id: string | null;
                 created_at: string;
               }
@@ -2177,7 +2185,7 @@ app.get(
             email: user.email,
             displayName: profile?.display_name || null,
             role: profile?.role || "viewer",
-            disabled: profile?.disabled || false,
+            ...getAccountLifecycleFields(profile ?? { disabled: false }),
             organizationId: profile?.organization_id || null,
             createdAt: profile?.created_at || user.created_at,
             deviceIds: (assignments || [])
@@ -2212,6 +2220,23 @@ app.get(
     getDevices: () => traccar.get<Array<{ id: number; name: string }>>("/api/devices"),
   }),
 );
+
+const accountLifecycle = createAccountLifecycleHandlers({
+  supabase: supabaseAdmin,
+  invalidateLive: invalidateLiveClientsForUser,
+});
+
+for (const action of ["block", "unblock", "delete", "restore"] as const) {
+  app.post(
+    `/api/access/users/:userId/${action}`,
+    requireUser,
+    accountLifecycle[action],
+  );
+}
+
+app.get("/api/access/deletion-requests", requireUser, accountLifecycle.listRequests);
+app.post("/api/access/deletion-requests/:requestId/approve", requireUser, accountLifecycle.approveRequest);
+app.post("/api/access/deletion-requests/:requestId/reject", requireUser, accountLifecycle.rejectRequest);
 
 app.post(
   "/api/access/users",
@@ -2330,26 +2355,38 @@ app.put(
 
     const userId = parsedUserId.data;
     const appUser = res.locals.appUser;
-    if (appUser.role === "owner") {
+    let lifecycleChanged = false;
+    try {
       const { data: targetProfile, error } = await supabaseAdmin
         .from("app_profiles")
-        .select("organization_id, role")
+        .select("organization_id, role, disabled, blocked_until, deleted_at")
         .eq("user_id", userId)
         .maybeSingle();
       if (error) throw error;
-      if (
-        !targetProfile ||
-        targetProfile.organization_id !== appUser.organizationId ||
-        targetProfile.role === "developer"
-      ) {
+      if (!targetProfile) {
+        return res.status(404).json({ error: "Utilizador não encontrado" });
+      }
+      if (appUser.role === "owner" &&
+        (!appUser.organizationId ||
+         targetProfile.organization_id !== appUser.organizationId ||
+         targetProfile.role === "developer")) {
         return res.status(403).json({ error: "Acesso negado ao utilizador" });
       }
-    }
-    try {
+      if (getAccountStatus(targetProfile) === "deleted") {
+        return res.status(409).json({ error: "Restaure a conta eliminada pelo fluxo próprio" });
+      }
+      if (body.data.disabled !== undefined &&
+          (body.data.disabled || targetProfile.disabled || targetProfile.blocked_until)) {
+        const lifecycle = await accountLifecycle.change(
+          appUser, userId, body.data.disabled ? "block" : "unblock",
+          { blockedUntil: null },
+        );
+        if (lifecycle.status !== 200) return res.status(lifecycle.status).json(lifecycle.body);
+        lifecycleChanged = true;
+      }
       const profileUpdate: Record<string, unknown> = {};
       if (body.data.displayName !== undefined) profileUpdate.display_name = body.data.displayName;
       if (body.data.role !== undefined) profileUpdate.role = body.data.role;
-      if (body.data.disabled !== undefined) profileUpdate.disabled = body.data.disabled;
 
       if (Object.keys(profileUpdate).length) {
         const { error } = await supabaseAdmin
@@ -2390,6 +2427,13 @@ app.put(
       res.json({ id: userId, ...body.data });
     } catch (error) {
       invalidateLiveClientsForUser(userId, false);
+      if (lifecycleChanged) {
+        console.error("User lifecycle changed but profile update failed:", error);
+        return res.status(500).json({
+          error: "O estado da conta foi alterado, mas os restantes dados não foram guardados; verifique antes de repetir.",
+          partial: true,
+        });
+      }
       res.status(500).json({ error: (error as Error).message });
     }
   },

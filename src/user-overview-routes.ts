@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { AppUser } from "./auth.js";
 import { buildAuditVisibilityFilter } from "./audit-routes.js";
 import { hasPermission } from "./permissions.js";
+import { getAccountStatus } from "./account-status.js";
 
 type OverviewDependencies = {
   supabase: SupabaseClient;
@@ -28,7 +29,7 @@ export function createUserOverviewHandler(dependencies: OverviewDependencies): R
     try {
       const { data: profile, error: profileError } = await dependencies.supabase
         .from("app_profiles")
-        .select("role, display_name, disabled, organization_id")
+        .select("role, display_name, disabled, blocked_until, deleted_at, organization_id")
         .eq("user_id", userId.data)
         .maybeSingle();
       if (profileError) throw profileError;
@@ -148,7 +149,7 @@ export function createUserOverviewHandler(dependencies: OverviewDependencies): R
         role: profile?.role || "viewer",
         organizationId: profile?.organization_id || null,
         organizationName,
-        disabled: profile?.disabled || false,
+        disabled: profile ? getAccountStatus(profile) !== "active" : false,
         vehicles,
         vehiclesRestricted: !canViewVehicles,
         recentAudit,

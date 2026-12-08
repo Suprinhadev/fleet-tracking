@@ -11,6 +11,8 @@ import {
   type OrganizationPlanChainRow,
 } from "./organization-plans.js";
 import { createApiRateLimiters } from "./rate-limit.js";
+import { getAccountStatus } from "./account-status.js";
+import { getLiveAccessGeneration } from "./live.js";
 
 const supabase = createClient(config.supabaseUrl, config.supabaseServiceRoleKey);
 const apiRateLimiters = createApiRateLimiters();
@@ -54,7 +56,7 @@ async function getAppUser(userId: string): Promise<AppUser | null> {
     await Promise.all([
       supabase
         .from("app_profiles")
-        .select("role, display_name, disabled, organization_id, session_revoked_at")
+        .select("role, display_name, disabled, blocked_until, deleted_at, organization_id, session_revoked_at")
         .eq("user_id", userId)
         .maybeSingle(),
       supabase
@@ -140,11 +142,20 @@ async function getAppUser(userId: string): Promise<AppUser | null> {
       ? planPlaybackMaxDays
       : Math.min(planPlaybackMaxDays, requestedPlaybackMaxDays);
 
+  let sessionRevokedAt = typeof profile.session_revoked_at === "string"
+    ? profile.session_revoked_at
+    : null;
+  if (profile.disabled && profile.blocked_until &&
+      getAccountStatus(profile) === "active" &&
+      (!sessionRevokedAt || Date.parse(profile.blocked_until) > Date.parse(sessionRevokedAt))) {
+    sessionRevokedAt = profile.blocked_until;
+  }
+
   return {
     id: userId,
     role: profile.role,
     displayName: profile.display_name || null,
-    disabled: profile.disabled || false,
+    disabled: getAccountStatus(profile) !== "active",
     organizationId,
     deviceIds: (assignments || []).map((row) => Number(row.traccar_device_id)),
     effectivePermissions,
@@ -153,14 +164,12 @@ async function getAppUser(userId: string): Promise<AppUser | null> {
     planLimits,
     planAssigned,
     accessBlockedReason,
-    sessionRevokedAt:
-      typeof profile.session_revoked_at === "string"
-        ? profile.session_revoked_at
-        : null,
+    sessionRevokedAt,
   };
 }
 
 export async function requireUser(req: Request, res: Response, next: NextFunction) {
+  res.locals.liveAccessGeneration = getLiveAccessGeneration();
   const authorization = req.headers.authorization;
   if (!authorization?.startsWith("Bearer ")) {
     return respondWithUnauthenticatedRateLimit(req, res, 401, "Missing bearer token");
