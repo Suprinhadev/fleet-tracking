@@ -4,6 +4,7 @@ const organizationId = "11111111-1111-4111-8111-111111111111";
 const planId = "22222222-2222-4222-8222-222222222222";
 
 async function setup(page: Page, role: "owner" | "developer") {
+  let createdUser: { id: string; email: string; displayName: string; role: string; deviceIds: number[]; organizationId: string; playbackMaxDays: number; sensitivePermissions: string[] } | null = null;
   await page.addInitScript(() => {
     localStorage.setItem("sb-127-auth-token", JSON.stringify({
       access_token: "playwright-access-token", refresh_token: "playwright-refresh-token",
@@ -41,7 +42,13 @@ async function setup(page: Page, role: "owner" | "developer") {
     else if (path === "/api/reports/stops") response = [{ duration: 600000 }];
     else if (path === "/api/access/users" && route.request().method() === "POST") {
       const body = route.request().postDataJSON();
-      response = { id: "new-user", email: body.email, displayName: body.displayName, role: body.role, deviceIds: [], organizationId };
+      createdUser = { id: "new-user", email: body.email, displayName: body.displayName, role: body.role, deviceIds: [], organizationId, playbackMaxDays: 7, sensitivePermissions: [] };
+      response = createdUser;
+    }
+    else if (path === "/api/access/users" && createdUser) response = [createdUser];
+    else if (path === "/api/access/users/new-user/permissions" && route.request().method() === "PUT") {
+      const body = route.request().postDataJSON();
+      response = { permissions: body.permissions, sensitive_permissions: body.sensitivePermissions, playback_max_days: body.playbackMaxDays };
     }
     await route.fulfill({ status: 200, json: response });
   });
@@ -51,6 +58,7 @@ test("batch trips preserve successful vehicles and label partial totals", async 
   await setup(page, "owner");
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
+  await page.locator(".trip-device-picker summary").click();
   await page.getByRole("button", { name: "Todos os veículos visíveis" }).click();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
@@ -78,6 +86,7 @@ test("single vehicle reports include deviceId, stop time and unavailable maximum
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
+  await page.locator(".trip-device-picker summary").click();
   await page.getByLabel("Viatura Norte").uncheck();
   await page.getByLabel("Viatura Sul").check();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips?") && new URL(req.url()).searchParams.get("deviceId") === "102");
@@ -94,6 +103,7 @@ test("all visible vehicles is unavailable above the 50 vehicle limit", async ({ 
   }));
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
+  await page.locator(".trip-device-picker summary").click();
   await expect(page.getByRole("button", { name: "Todos os veículos visíveis" })).toBeDisabled();
   await expect(page.getByText("Mais de 50 veículos visíveis", { exact: false })).toBeVisible();
 });
@@ -108,6 +118,7 @@ test("all visible vehicles sends exactly 50 deviceIds", async ({ page }) => {
   }));
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
+  await page.locator(".trip-device-picker summary").click();
   await page.getByRole("button", { name: "Todos os veículos visíveis" }).click();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
@@ -115,10 +126,27 @@ test("all visible vehicles sends exactly 50 deviceIds", async ({ page }) => {
   await expect(page.getByLabel("Resumo consolidado")).toContainText("Tempo parado: 500 min");
 });
 
+test("compact trip picker remains usable on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await setup(page, "owner");
+  await page.goto("/?section=trips");
+  const picker = page.locator(".trip-device-picker");
+  await expect(picker.locator("summary")).toBeVisible();
+  const closed = await picker.boundingBox();
+  expect(closed?.height).toBeLessThanOrEqual(60);
+  await picker.locator("summary").click();
+  await picker.getByRole("button", { name: "Todos os veículos visíveis" }).click();
+  const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
+  await picker.getByRole("button", { name: "Aplicar veículos" }).click();
+  expect(new URL((await request).url()).searchParams.getAll("deviceIds")).toEqual(["101", "102"]);
+  await expect(picker).not.toHaveAttribute("open");
+});
+
 test("owner edits role presets and cannot create sub-organizations", async ({ page }) => {
   await setup(page, "owner");
   await page.goto("/");
   await page.getByRole("button", { name: "Utilizadores", exact: true }).click();
+  await expect(page.locator(".page-heading").getByRole("button", { name: "Permissões por Papel" })).toBeVisible();
   await page.getByRole("button", { name: "Permissões por Papel" }).click();
   const manager = page.locator("fieldset").filter({ has: page.getByText("Gestor", { exact: true }) });
   await manager.getByLabel("Ver mapa e posições").check();
@@ -129,6 +157,7 @@ test("owner edits role presets and cannot create sub-organizations", async ({ pa
   await page.getByRole("button", { name: "Fechar permissões por papel" }).click();
   await page.getByRole("tab", { name: "Organizações" }).click();
   await expect(page.getByRole("button", { name: "Nova organização" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Permissões por Papel" })).toHaveCount(0);
 });
 
 test("developer creates an Admin with an active plan and no assigned vehicles", async ({ page }) => {
@@ -141,7 +170,11 @@ test("developer creates an Admin with an active plan and no assigned vehicles", 
   await form.locator('[name="email"]').fill("admin@example.test");
   await form.locator('[name="role"]').selectOption("owner");
   await expect(form.getByText("A organização será criada automaticamente", { exact: false })).toBeVisible();
+  await expect(form.getByText("Veículos atribuídos", { exact: true })).toHaveCount(0);
   await expect(form.locator('[name="planId"] option')).toHaveCount(2);
+  const planBox = await form.locator('[name="planId"]').boundingBox();
+  const passwordBox = await form.locator('[name="password"]').boundingBox();
+  expect(planBox && passwordBox && Math.abs(planBox.y - passwordBox.y)).toBeLessThanOrEqual(1);
   await form.locator('[name="planId"]').selectOption(planId);
   await form.locator('[name="password"]').fill("password-12345");
   await form.locator('[name="passwordConfirmation"]').fill("password-12345");
@@ -149,4 +182,80 @@ test("developer creates an Admin with an active plan and no assigned vehicles", 
   await form.getByRole("button", { name: "Criar utilizador" }).click();
   expect((await request).postDataJSON()).toMatchObject({ role: "owner", planId, deviceIds: [] });
   expect((await request).postDataJSON()).not.toHaveProperty("organizationId");
+});
+
+test("developer suspends and reactivates an organization after confirmation", async ({ page }) => {
+  await setup(page, "developer");
+  await page.route(`**/mock-api/api/organizations/${organizationId}`, async (route) => {
+    const body = route.request().postDataJSON();
+    await route.fulfill({ json: { id: organizationId, status: body.status } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Utilizadores", exact: true }).click();
+  await page.getByRole("tab", { name: "Organizações" }).click();
+  const card = page.locator(".organizations-list article").filter({ hasText: "Empresa" });
+  await expect(card.getByRole("button", { name: "Eliminar organização" })).toBeDisabled();
+  await expect(card).toContainText("Eliminação indisponível");
+  await card.getByRole("button", { name: "Suspender" }).click();
+  const suspend = page.waitForRequest((req) => req.url().endsWith(`/api/organizations/${organizationId}`) && req.method() === "PUT");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Suspender", exact: true }).click();
+  expect((await suspend).postDataJSON()).toEqual({ status: "suspended" });
+  await expect(card).toContainText("Suspensa");
+  await card.getByRole("button", { name: "Reativar" }).click();
+  const reactivate = page.waitForRequest((req) => req.url().endsWith(`/api/organizations/${organizationId}`) && req.method() === "PUT");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Reativar", exact: true }).click();
+  expect((await reactivate).postDataJSON()).toEqual({ status: "active" });
+  await expect(card).toContainText("Activa");
+});
+
+async function prepareCustomUser(page: Page) {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Utilizadores", exact: true }).click();
+  await page.getByRole("button", { name: "Novo utilizador", exact: true }).first().click();
+  const form = page.locator(".user-create-modal");
+  await form.locator('[name="displayName"]').fill("Gestor teste");
+  await form.locator('[name="email"]').fill("gestor@example.test");
+  await form.locator('[name="role"]').selectOption("manager");
+  await form.locator('[name="organizationId"]').selectOption(organizationId);
+  await expect(form.getByLabel("Ver viagens e paragens")).toBeChecked();
+  await form.locator('[name="password"]').fill("password-12345");
+  await form.locator('[name="passwordConfirmation"]').fill("password-12345");
+  return form;
+}
+
+test("custom permissions are applied after creation without changing playback limits", async ({ page }) => {
+  await setup(page, "developer");
+  const form = await prepareCustomUser(page);
+  await form.getByLabel("Ver mapa e posições").check();
+  await expect(form).toContainText("a conta é ativada primeiro com o preset");
+  const request = page.waitForRequest((req) => req.url().endsWith("/api/access/users/new-user/permissions") && req.method() === "PUT");
+  await form.getByRole("button", { name: "Criar utilizador" }).click();
+  expect((await request).postDataJSON()).toEqual({
+    preset: null, permissions: ["trips.view", "map.view"], sensitivePermissions: [], playbackMaxDays: 7,
+  });
+  await expect(form).toHaveCount(0);
+});
+
+test("unchanged permissions remain inherited without a per-user update", async ({ page }) => {
+  await setup(page, "developer");
+  let updated = false;
+  await page.route("**/mock-api/api/access/users/new-user/permissions", (route) => {
+    updated = true;
+    return route.fulfill({ json: {} });
+  });
+  const form = await prepareCustomUser(page);
+  await form.getByRole("button", { name: "Criar utilizador" }).click();
+  await expect(form).toHaveCount(0);
+  expect(updated).toBe(false);
+});
+
+test("partial permission failure leaves a persistent warning and prevents duplicate creation", async ({ page }) => {
+  await setup(page, "developer");
+  await page.route("**/mock-api/api/access/users/new-user/permissions", (route) =>
+    route.fulfill({ status: 503, json: { error: "Permissões indisponíveis" } }));
+  const form = await prepareCustomUser(page);
+  await form.getByLabel("Ver mapa e posições").check();
+  await form.getByRole("button", { name: "Criar utilizador" }).click();
+  await expect(form.getByRole("alert").filter({ hasText: "foi criada e está ativa" })).toBeVisible();
+  await expect(form.getByRole("button", { name: "Criar utilizador" })).toHaveCount(0);
 });

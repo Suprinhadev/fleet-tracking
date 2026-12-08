@@ -81,6 +81,7 @@ import {
   type PlaybackPoint,
 } from "../lib/playback";
 import { hasConfirmedSpeedLimit } from "../lib/speed-limit-response";
+import { parseRolePresets, type RolePreset } from "../lib/role-presets";
 import { mergeDeviceUpdates } from "../lib/device-updates";
 import { knotsToKilometersPerHour } from "../lib/units";
 import VehicleQuickDetails, {
@@ -993,6 +994,7 @@ export default function Dashboard() {
   >("today");
   const [trips, setTrips] = useState<TripReport[]>([]);
   const [tripDeviceIds, setTripDeviceIds] = useState<number[] | null>(null);
+  const [tripPickerOpen, setTripPickerOpen] = useState(false);
   const [tripFailedIds, setTripFailedIds] = useState<number[]>([]);
   const [tripStopDuration, setTripStopDuration] = useState<number | null>(null);
   const [tripReportDeviceIds, setTripReportDeviceIds] = useState<number[]>([]);
@@ -1045,6 +1047,7 @@ export default function Dashboard() {
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationsLoadError, setOrganizationsLoadError] = useState("");
   const [organizationRefreshVersion, setOrganizationRefreshVersion] = useState(0);
+  const [organizationStatusSavingId, setOrganizationStatusSavingId] = useState<string | null>(null);
   const [usersActiveTab, setUsersActiveTab] = useState<"users" | "organizations">("users");
   useEffect(() => {
     if (activeSection !== "users" ||
@@ -1078,6 +1081,11 @@ export default function Dashboard() {
   const [userCreateDeviceIds, setUserCreateDeviceIds] = useState<number[]>([]);
   const [userCreateRole, setUserCreateRole] = useState("viewer");
   const [userCreateOrganizationId, setUserCreateOrganizationId] = useState("");
+  const [userCreatePreset, setUserCreatePreset] = useState<{ scope: string; preset: RolePreset; permissions: string[] } | null>(null);
+  const [userCreatePresetLoading, setUserCreatePresetLoading] = useState(false);
+  const [userCreatePresetError, setUserCreatePresetError] = useState("");
+  const [userCreatePresetRefresh, setUserCreatePresetRefresh] = useState(0);
+  const [userCreatePartial, setUserCreatePartial] = useState("");
   const [rolePresetsOpen, setRolePresetsOpen] = useState(false);
   const [vehicleFormOpen, setVehicleFormOpen] = useState(false);
   const [vehicleFormSaving, setVehicleFormSaving] = useState(false);
@@ -1484,6 +1492,8 @@ export default function Dashboard() {
 
   function openUserCreateDrawer() {
     setUserCreateError("");
+    setUserCreatePartial("");
+    setUserCreatePreset(null);
     setUserCreateDeviceIds([]);
     setUserCreateRole("viewer");
     setUserCreateOrganizationId("");
@@ -1808,6 +1818,44 @@ export default function Dashboard() {
     }
     supabase.auth.getSession().then(({ data }) => setSessionReady(Boolean(data.session)));
   }, [supabase]);
+
+  useEffect(() => {
+    setUserCreatePreset(null);
+    setUserCreatePresetError("");
+    setUserCreatePresetLoading(false);
+    if (!userCreateOpen || !supabase || !sessionReady || userCreateRole === "owner" ||
+        (accessRoleCode === "developer" && !userCreateOrganizationId)) return;
+    const client = supabase;
+    const controller = new AbortController();
+    const scope = `${accessRoleCode}:${userCreateOrganizationId}:${userCreateRole}`;
+    async function loadPreset() {
+      setUserCreatePresetLoading(true);
+      try {
+        const { data } = await client.auth.getSession();
+        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+        if (!data.session?.access_token || !baseUrl) throw new Error("Sessão ou API indisponível.");
+        const query = accessRoleCode === "developer"
+          ? `?${new URLSearchParams({ organizationId: userCreateOrganizationId })}` : "";
+        const response = await fetch(`${baseUrl}/api/access/role-presets${query}`, {
+          headers: { Authorization: `Bearer ${data.session.access_token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(await apiFailureMessage(response, "Não foi possível carregar o preset"));
+        const preset = parseRolePresets(await response.json()).find((item) => item.role === userCreateRole);
+        if (!preset) throw new Error("Preset do papel indisponível.");
+        if (!controller.signal.aborted) setUserCreatePreset({ scope, preset, permissions: [...preset.permissions] });
+      } catch (error) {
+        if (!controller.signal.aborted) setUserCreatePresetError(
+          error instanceof Error ? error.message : "Não foi possível carregar o preset.",
+        );
+      } finally {
+        if (!controller.signal.aborted) setUserCreatePresetLoading(false);
+      }
+    }
+    void loadPreset();
+    return () => controller.abort();
+  }, [accessRoleCode, sessionReady, supabase, userCreateOpen, userCreateOrganizationId, userCreateRole, userCreatePresetRefresh]);
 
   useEffect(() => {
     if (!supabase || !sessionReady) return;
@@ -2466,6 +2514,43 @@ export default function Dashboard() {
       showFeedback("success", `Plano ${plan.name} atribuído. O limite do plano-mãe continua aplicado.`);
     } catch {
       showFeedback("error", "Falha de comunicação ao alterar o plano.");
+    }
+  }
+
+  async function changeOrganizationStatus(organization: Organization) {
+    if (!supabase || accessRoleCode !== "developer" || organizationStatusSavingId) return;
+    const status = organization.status === "active" ? "suspended" : "active";
+    if (!await requestConfirmation({
+      title: status === "suspended" ? "Suspender organização" : "Reativar organização",
+      description: status === "suspended"
+        ? `Suspender ${organization.name} bloqueia o acesso dos seus utilizadores. Confirma?`
+        : `Confirma reativar ${organization.name}? Os restantes limites de acesso continuam aplicáveis.`,
+      confirmLabel: status === "suspended" ? "Suspender" : "Reativar",
+      destructive: status === "suspended",
+    })) return;
+    setOrganizationStatusSavingId(organization.id);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!data.session?.access_token || !baseUrl) throw new Error("Sessão ou API indisponível.");
+      const response = await fetch(`${baseUrl}/api/organizations/${encodeURIComponent(organization.id)}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${data.session.access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (!response.ok) throw new Error(await apiFailureMessage(response, "Não foi possível alterar a organização"));
+      const result: unknown = await response.json();
+      if (!result || typeof result !== "object" || !("id" in result) || result.id !== organization.id ||
+          !("status" in result) || result.status !== status) {
+        throw new Error("Resposta inesperada; confirme o estado antes de repetir.");
+      }
+      setOrganizations((current) => current.map((item) => item.id === organization.id ? { ...item, status } : item));
+      showFeedback("success", status === "suspended" ? "Organização suspensa." : "Organização reativada.");
+    } catch (error) {
+      setOrganizationRefreshVersion((version) => version + 1);
+      showFeedback("error", `${error instanceof Error ? error.message : "Falha de comunicação."} Confirme o estado antes de repetir.`);
+    } finally {
+      setOrganizationStatusSavingId(null);
     }
   }
 
@@ -3181,7 +3266,7 @@ export default function Dashboard() {
 
   async function createUser(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase) return;
+    if (!supabase || userCreateSaving || userCreatePartial) return;
     setUserCreateSaving(true);
     setUserCreateError("");
 
@@ -3220,6 +3305,14 @@ export default function Dashboard() {
       return;
     }
 
+    const scope = `${accessRoleCode}:${userCreateOrganizationId}:${userCreateRole}`;
+    const selectedPreset = userCreatePreset?.scope === scope ? userCreatePreset : null;
+    const customPermissions = selectedPreset &&
+      (selectedPreset.permissions.length !== selectedPreset.preset.permissions.length ||
+        selectedPreset.permissions.some((permission) => !selectedPreset.preset.permissions.includes(permission)))
+      ? [...selectedPreset.permissions] : null;
+    let postStarted = false;
+    let createdId: string | null = null;
     try {
       const { data } = await supabase.auth.getSession();
       const token = data.session?.access_token;
@@ -3229,6 +3322,7 @@ export default function Dashboard() {
         return;
       }
 
+      postStarted = true;
       const response = await fetch(`${baseUrl}/api/access/users`, {
         method: "POST",
         headers: {
@@ -3238,7 +3332,13 @@ export default function Dashboard() {
         body: JSON.stringify(payload),
       });
       if (!response.ok) {
-        setUserCreateError(await apiFailureMessage(response, "Não foi possível criar o utilizador"));
+        const message = await apiFailureMessage(response, "Não foi possível criar o utilizador");
+        if (response.status >= 500) {
+          setUserCreatePartial(`${message} Confirme se a conta foi criada antes de repetir.`);
+          setUsersRefreshVersion((version) => version + 1);
+        } else {
+          setUserCreateError(message);
+        }
         return;
       }
 
@@ -3250,6 +3350,10 @@ export default function Dashboard() {
         deviceIds: number[];
         organizationId: string;
       };
+      if (!created || typeof created.id !== "string" || !created.id) {
+        throw new Error("A API não confirmou o identificador da conta.");
+      }
+      createdId = created.id;
       setFleetUsers((current) => [
         ...current,
         {
@@ -3261,14 +3365,61 @@ export default function Dashboard() {
       if (payload.role === "owner" && !payload.organizationId) {
         setOrganizationRefreshVersion((version) => version + 1);
       }
+      if (customPermissions) {
+        const usersResponse = await fetch(`${baseUrl}/api/access/users`, {
+          headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
+        });
+        if (!usersResponse.ok) throw new Error("Não foi possível verificar os limites da nova conta.");
+        const users: unknown = await usersResponse.json();
+        const createdUser: unknown = Array.isArray(users)
+          ? users.find((user: unknown) => user && typeof user === "object" && "id" in user && user.id === createdId)
+          : null;
+        if (!createdUser || typeof createdUser !== "object" ||
+            !("playbackMaxDays" in createdUser) || typeof createdUser.playbackMaxDays !== "number" ||
+            !Number.isInteger(createdUser.playbackMaxDays) || createdUser.playbackMaxDays < 0 || createdUser.playbackMaxDays > 365 ||
+            !("sensitivePermissions" in createdUser) || !Array.isArray(createdUser.sensitivePermissions) ||
+            !createdUser.sensitivePermissions.every((permission: unknown) => typeof permission === "string")) {
+          throw new Error("Não foi possível confirmar os limites e permissões sensíveis da nova conta.");
+        }
+        const permissionsResponse = await fetch(`${baseUrl}/api/access/users/${encodeURIComponent(created.id)}/permissions`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            preset: null,
+            permissions: customPermissions,
+            sensitivePermissions: createdUser.sensitivePermissions,
+            playbackMaxDays: createdUser.playbackMaxDays,
+          }),
+        });
+        if (!permissionsResponse.ok) throw new Error(await apiFailureMessage(permissionsResponse, "Não foi possível aplicar as permissões"));
+        const result: unknown = await permissionsResponse.json();
+        const returnedPermissions = result && typeof result === "object" && "permissions" in result ? result.permissions : null;
+        const returnedSensitive = result && typeof result === "object" && "sensitive_permissions" in result ? result.sensitive_permissions : null;
+        if (!Array.isArray(returnedPermissions) || returnedPermissions.length !== customPermissions.length ||
+            !customPermissions.every((permission) => returnedPermissions.includes(permission)) ||
+            !Array.isArray(returnedSensitive) || returnedSensitive.length !== createdUser.sensitivePermissions.length ||
+            !createdUser.sensitivePermissions.every((permission: string) => returnedSensitive.includes(permission)) ||
+            !result || typeof result !== "object" || !("playback_max_days" in result) ||
+            result.playback_max_days !== createdUser.playbackMaxDays) {
+          throw new Error("A API não confirmou as permissões e os limites pretendidos.");
+        }
+        setUsersRefreshVersion((version) => version + 1);
+      }
       setUserCreateOpen(false);
       setUserCreateDeviceIds([]);
       showFeedback(
         "success",
         "Utilizador criado. A conta já está ativa; partilhe a senha inicial por um canal seguro.",
       );
-    } catch {
-      setUserCreateError("Falha de comunicação ao criar o utilizador.");
+    } catch (error) {
+      if (postStarted) {
+        setUsersRefreshVersion((version) => version + 1);
+        setUserCreatePartial(createdId
+          ? `A conta ${payload.email} foi criada e está ativa, mas as permissões personalizadas não foram confirmadas. ${error instanceof Error ? error.message : ""} Verifique e ajuste as permissões antes de entregar a senha.`
+          : "Não foi possível confirmar a criação. Verifique a lista de utilizadores antes de repetir.");
+      } else {
+        setUserCreateError("Falha de comunicação ao criar o utilizador.");
+      }
     } finally {
       setUserCreateSaving(false);
     }
@@ -5806,15 +5957,17 @@ export default function Dashboard() {
             ) : activeSection === "users" && hasAccess("users.manage") &&
               (accessRoleCode === "developer" || accessRoleCode === "owner") &&
               (usersActiveTab !== "organizations" || accessRoleCode === "developer") ? (
-              <button
-                type="button"
-                className="primary-button"
-                onClick={usersActiveTab === "organizations"
-                  ? () => setOrganizationCreateOpen(true)
-                  : openUserCreateDrawer}
-              >
-                {usersActiveTab === "organizations" ? "Nova organização" : "Novo utilizador"}
-              </button>
+              <>
+                {usersActiveTab === "users" && effectivePermissions.includes("users.manage") && (
+                  <button type="button" className="secondary-button" onClick={() => setRolePresetsOpen(true)}>
+                    Permissões por Papel
+                  </button>
+                )}
+                <button type="button" className="primary-button"
+                  onClick={usersActiveTab === "organizations" ? () => setOrganizationCreateOpen(true) : openUserCreateDrawer}>
+                  {usersActiveTab === "organizations" ? "Nova organização" : "Novo utilizador"}
+                </button>
+              </>
             ) : undefined}
           />
 
@@ -7214,18 +7367,30 @@ export default function Dashboard() {
           ) : activeSection === "trips" ? (
             <div className="trips-layout">
               <aside className="trips-filters">
-                <fieldset className="user-device-picker">
-                  <legend>Veículos do relatório (máximo 50)</legend>
+                <details className="trip-device-picker" open={tripPickerOpen}
+                  onToggle={(event) => setTripPickerOpen(event.currentTarget.open)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      setTripPickerOpen(false);
+                      event.currentTarget.querySelector("summary")?.focus();
+                    }
+                  }}>
+                  <summary className="secondary-button">
+                    Veículos do relatório: {(tripDeviceIds ?? (selectedDevice ? [selectedDevice.id] : [])).length} selecionado(s)
+                    <ChevronDown size={16} aria-hidden="true" />
+                  </summary>
+                  <div className="trip-device-menu">
+                  <p className="section-note">Selecione até 50 veículos.</p>
                   <button type="button" className="secondary-button"
                     disabled={devices.length === 0 || devices.length > 50}
                     onClick={() => setTripDeviceIds(devices.map((device) => device.id))}>
                     Todos os veículos visíveis
                   </button>
                   {devices.length > 50 && <p className="section-note">Mais de 50 veículos visíveis: selecione até 50.</p>}
-                  <div className="user-device-options">
+                  <div className="trip-device-options">
                     {devices.map((device) => {
                       const selected = tripDeviceIds ?? (selectedDevice ? [selectedDevice.id] : []);
-                      return <label className="user-device-option" key={device.id}>
+                      return <label className="geofence-vehicle-option" key={device.id}>
                         <input type="checkbox" checked={selected.includes(device.id)}
                           disabled={!selected.includes(device.id) && selected.length >= 50}
                           onChange={(event) => setTripDeviceIds(event.target.checked
@@ -7234,9 +7399,10 @@ export default function Dashboard() {
                       </label>;
                     })}
                   </div>
-                  <button type="button" className="secondary-button" disabled={tripsLoading}
-                    onClick={() => void loadTrips()}>Aplicar veículos</button>
-                </fieldset>
+                  <button type="button" className="primary-button" disabled={tripsLoading}
+                    onClick={() => { setTripPickerOpen(false); void loadTrips(); }}>Aplicar veículos</button>
+                  </div>
+                </details>
                 <div className="period-tabs">
                   <button
                     className={tripPeriod === "today" ? "active" : ""}
@@ -8133,12 +8299,6 @@ export default function Dashboard() {
                         : "Crie contas e limite os veículos visíveis por utilizador."}
                     </span>
                   </div>
-                  {(accessRoleCode === "developer" || accessRoleCode === "owner") &&
-                    effectivePermissions.includes("users.manage") && (
-                    <button type="button" className="secondary-button" onClick={() => setRolePresetsOpen(true)}>
-                      Permissões por Papel
-                    </button>
-                  )}
                 </div>
               )}
               {hasAccess("users.manage") && usersActiveTab === "organizations" && (
@@ -8194,6 +8354,7 @@ export default function Dashboard() {
                           {organization.planCode || "não atribuído"}
                         </span>
                         {accessRoleCode === "developer" && (
+                          <>
                           <label>
                             Plano
                             <select
@@ -8215,6 +8376,19 @@ export default function Dashboard() {
                               ))}
                             </select>
                           </label>
+                          <div className="organization-actions">
+                            <button type="button" className="secondary-button"
+                              disabled={organizationStatusSavingId !== null}
+                              onClick={() => void changeOrganizationStatus(organization)}>
+                              {organization.status === "active" ? "Suspender" : "Reativar"}
+                            </button>
+                            <button type="button" className="secondary-button" disabled
+                              title="A API não disponibiliza a eliminação de organizações.">
+                              Eliminar organização
+                            </button>
+                            <p className="section-note">Eliminação indisponível nesta API; não é possível confirmar os vínculos de utilizadores e veículos.</p>
+                          </div>
+                          </>
                         )}
                       </article>
                     ))}
@@ -9811,6 +9985,7 @@ export default function Dashboard() {
           title="Novo utilizador"
           closeLabel="Fechar criação de utilizador"
           className="user-create-modal"
+          closeDisabled={userCreateSaving}
           onClose={() => {
             setUserCreateOpen(false);
             setUserCreateError("");
@@ -9824,6 +9999,7 @@ export default function Dashboard() {
               }}
             >
               <p className="required-legend">* Campos obrigatórios</p>
+              <h3 className="user-create-section-title">Dados da conta</h3>
               <label>
                 Nome *
                 <input name="displayName" required minLength={2} maxLength={100} autoComplete="name" />
@@ -9895,7 +10071,8 @@ export default function Dashboard() {
                   autoComplete="new-password"
                 />
               </label>
-              <fieldset className="user-device-picker" disabled={accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId}>
+              {!(accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId) && (
+              <fieldset className="user-device-picker">
                 <legend>
                   Veículos atribuídos
                   <InfoTip label="Sobre veículos atribuídos">
@@ -9930,10 +10107,50 @@ export default function Dashboard() {
                   </div>
                 )}
               </fieldset>
+              )}
+              {userCreateRole !== "owner" && (
+                <fieldset className="user-device-picker" disabled={userCreateSaving || Boolean(userCreatePartial)}>
+                  <legend>Permissões</legend>
+                  {accessRoleCode === "developer" && !userCreateOrganizationId ? (
+                    <p className="section-note">Escolha uma organização para carregar o preset do papel.</p>
+                  ) : userCreatePresetLoading ? (
+                    <p className="section-note">A carregar permissões do papel…</p>
+                  ) : userCreatePresetError ? (
+                    <>
+                      <p className="form-error" role="alert">{userCreatePresetError} A conta será criada com o preset herdado, sem personalização.</p>
+                      <button type="button" className="secondary-button" onClick={() => setUserCreatePresetRefresh((version) => version + 1)}>Tentar novamente</button>
+                    </>
+                  ) : userCreatePreset?.scope === `${accessRoleCode}:${userCreateOrganizationId}:${userCreateRole}` && (
+                    <>
+                      <p className="section-note">O preset é herdado se não alterar as permissões. Se personalizar, a conta é ativada primeiro com o preset e as alterações são aplicadas depois; uma falha pode deixar o acesso herdado ativo.</p>
+                      <div className="user-device-options">
+                        {[...userPermissionOptions.filter(([permission]) => permission !== "engine.remote_command"),
+                          ...userCreatePreset.preset.permissions
+                            .filter((permission) => !userPermissionOptions.some(([key]) => key === permission))
+                            .map((permission) => [permission, permission] as const)].map(([permission, label]) => (
+                          <label className="user-device-option" key={permission}>
+                            <input type="checkbox" checked={userCreatePreset.permissions.includes(permission)}
+                              onChange={(event) => {
+                                const checked = event.target.checked;
+                                setUserCreatePreset((current) => current && ({
+                                  ...current,
+                                  permissions: checked ? [...current.permissions, permission] :
+                                    current.permissions.filter((value) => value !== permission),
+                                }));
+                              }} />
+                            <span><strong>{label}</strong></span>
+                          </label>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </fieldset>
+              )}
               <p className="user-password-notice">
                 A conta será ativada imediatamente e não será enviado convite por email. Entregue a senha inicial por um canal seguro.
               </p>
               <p id="user-create-error" className="form-error" role="alert">{userCreateError}</p>
+              {userCreatePartial && <p className="form-error" role="alert">{userCreatePartial}</p>}
               <div className="vehicle-form-actions">
                 <button
                   type="button"
@@ -9945,13 +10162,13 @@ export default function Dashboard() {
                   }}
                   disabled={userCreateSaving}
                 >
-                  Cancelar
+                  {userCreatePartial ? "Fechar" : "Cancelar"}
                 </button>
-                <button type="submit" className="primary-button" disabled={userCreateSaving ||
+                {!userCreatePartial && <button type="submit" className="primary-button" disabled={userCreateSaving || userCreatePresetLoading ||
                   (accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId &&
                     (planOptionsLoading || Boolean(planOptionsError) || !activePlanOptions.length))}>
                   {userCreateSaving ? "Criando…" : "Criar utilizador"}
-                </button>
+                </button>}
               </div>
             </form>
         </Drawer>

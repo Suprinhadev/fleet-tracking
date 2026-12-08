@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { browserSupabase } from "../lib/supabase";
-import type { EditableRole as Role, RolePreset as Preset } from "../lib/role-presets";
+import { parseRolePresets, type EditableRole as Role, type RolePreset as Preset } from "../lib/role-presets";
 import { Drawer } from "./DashboardUI";
 
 const labels: Record<Role, string> = {
@@ -48,17 +48,8 @@ export default function RolePresets({ role, organizations, options, onClose }: {
           signal: controller.signal,
         });
         if (!response.ok) throw new Error("Não foi possível carregar as permissões por papel.");
-        const result: unknown = await response.json();
-        if (!result || typeof result !== "object" || !("presets" in result) ||
-            !Array.isArray(result.presets) || result.presets.length !== 3 ||
-            !result.presets.every((item: unknown) => {
-              if (!item || typeof item !== "object") return false;
-              const value = item as Record<string, unknown>;
-              return (value.role === "manager" || value.role === "dispatcher" || value.role === "viewer") &&
-                (value.source === "base" || value.source === "default" || value.source === "organization") &&
-                Array.isArray(value.permissions) && value.permissions.every((p: unknown) => typeof p === "string");
-            })) throw new Error("Resposta de permissões por papel inválida.");
-        if (!controller.signal.aborted) setPresets(result.presets as Preset[]);
+        const presets = parseRolePresets(await response.json());
+        if (!controller.signal.aborted) setPresets(presets);
       } catch (failure) {
         if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Falha de comunicação.");
       } finally {

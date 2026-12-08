@@ -164,7 +164,7 @@ test("marks and validates required vehicle, user and geofence fields", async ({ 
   const user = page.locator(".user-create-modal form");
   await expect(user.locator(".required-legend")).toBeVisible();
   await user.getByRole("button", { name: "Criar utilizador" }).click();
-  await expect(user.getByRole("alert")).toContainText("Preencha nome");
+  await expect(user.locator("#user-create-error")).toContainText("Preencha nome");
   await page.getByRole("button", { name: "Fechar criação de utilizador" }).click();
 
   await page.getByRole("button", { name: "Geocercas", exact: true }).click();
