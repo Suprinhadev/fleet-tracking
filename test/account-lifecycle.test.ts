@@ -6,7 +6,7 @@ import express, { type Response as ExpressResponse } from "express";
 import { createClient } from "@supabase/supabase-js";
 import type { AppUser } from "../src/auth.js";
 import { getAccountLifecycleFields, getAccountStatus } from "../src/account-status.js";
-import { createAccountLifecycleHandlers } from "../src/account-lifecycle-routes.js";
+import { addPendingDeletionFlags, createAccountLifecycleHandlers } from "../src/account-lifecycle-routes.js";
 import { addLiveClient, invalidateLiveClientsForUser, removeLiveClient } from "../src/live.js";
 
 const actorId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -158,6 +158,46 @@ test("user list lifecycle fields preserve deletion metadata and expose the effec
     status: "deleted", disabled: true, blockedUntil: null,
     deletedAt: "2026-01-01T00:00:00Z", deletedBy: actorId, deletionReason: "Conta removida",
   });
+});
+
+test("pending deletion lookup only queries visible users and does not expose request details", async () => {
+  const queriedIds: string[][] = [];
+  const supabase = createClient("https://example.invalid", "test", {
+    global: {
+      fetch: async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+        assert.equal(url.pathname, "/rest/v1/user_deletion_requests");
+        assert.equal(url.searchParams.get("select"), "target_user_id");
+        assert.equal(url.searchParams.get("status"), "eq.pending");
+        const filter = url.searchParams.get("target_user_id");
+        assert.ok(filter?.startsWith("in.(") && filter.endsWith(")"));
+        queriedIds.push(filter.slice(4, -1).split(","));
+        return Response.json([{ target_user_id: targetId }], { headers: { "Content-Range": "0-0/1" } });
+      },
+    },
+  });
+  assert.deepEqual(await addPendingDeletionFlags(supabase, [
+    { id: targetId, role: "viewer" }, { id: actorId, role: "manager" },
+  ]), [
+    { id: targetId, role: "viewer", deletionRequestPending: true },
+    { id: actorId, role: "manager", deletionRequestPending: false },
+  ]);
+  assert.deepEqual(queriedIds, [[targetId, actorId]]);
+  assert.deepEqual(await addPendingDeletionFlags(supabase, []), []);
+  assert.equal(queriedIds.length, 1);
+});
+
+test("pending deletion lookup fails closed when the database fails or returns an out-of-scope target", async () => {
+  for (const response of [
+    Response.json({ message: "database error" }, { status: 500 }),
+    Response.json([{ target_user_id: actorId }], { headers: { "Content-Range": "0-0/1" } }),
+    Response.json([{ target_user_id: targetId }], { headers: { "Content-Range": "0-0/2" } }),
+  ]) {
+    const supabase = createClient("https://example.invalid", "test", {
+      global: { fetch: async () => response },
+    });
+    await assert.rejects(addPendingDeletionFlags(supabase, [{ id: targetId }]));
+  }
 });
 
 for (const role of ["developer"] as const) {

@@ -39,6 +39,36 @@ export function canManageLifecycleTarget(actor: AppUser, target: { role: string;
   return Object.hasOwn(rank, target.role) && rank[actor.role] > rank[target.role as AppRole];
 }
 
+async function getPendingDeletionTargetIds(supabase: SupabaseClient, userIds: string[]) {
+  const ids = [...new Set(userIds)];
+  const pendingIds = new Set<string>();
+  for (let offset = 0; offset < ids.length; offset += 200) {
+    const batch = ids.slice(offset, offset + 200);
+    const { data, error, count } = await supabase.from("user_deletion_requests")
+      .select("target_user_id", { count: "exact" }).eq("status", "pending").in("target_user_id", batch);
+    if (error) throw error;
+    if (!data || count === null || count !== data.length) {
+      throw new Error("Could not verify all pending deletion requests");
+    }
+    const allowed = new Set(batch);
+    for (const row of data) {
+      if (typeof row.target_user_id !== "string" || !allowed.has(row.target_user_id)) {
+        throw new Error("Invalid pending deletion request target");
+      }
+      pendingIds.add(row.target_user_id);
+    }
+  }
+  return pendingIds;
+}
+
+export async function addPendingDeletionFlags<T extends { id: string }>(
+  supabase: SupabaseClient,
+  users: T[],
+): Promise<Array<T & { deletionRequestPending: boolean }>> {
+  const pendingIds = await getPendingDeletionTargetIds(supabase, users.map((user) => user.id));
+  return users.map((user) => ({ ...user, deletionRequestPending: pendingIds.has(user.id) }));
+}
+
 export function createAccountLifecycleHandlers(dependencies: Dependencies) {
   const pending = new Set<string>();
   async function synchronize(userId: string, blocking: boolean, until: string | null, revokedAt: string) {

@@ -79,7 +79,11 @@ import { createEventHandlers } from "./event-routes.js";
 import { createPositionHandler } from "./position-routes.js";
 import { persistVehicleMetadata } from "./vehicle-creation.js";
 import { getAccountLifecycleFields, getAccountStatus } from "./account-status.js";
-import { canManageLifecycleTarget, createAccountLifecycleHandlers } from "./account-lifecycle-routes.js";
+import {
+  addPendingDeletionFlags,
+  canManageLifecycleTarget,
+  createAccountLifecycleHandlers,
+} from "./account-lifecycle-routes.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -2155,13 +2159,13 @@ app.get(
           ] as const;
         })),
       );
-      const users = (authUsers?.users || [])
-        .filter((user) => {
-          if (appUser.role === "developer") return true;
-          const profile = profileMap.get(user.id);
-          return !!profile && (user.id === appUser.id ||
-            canManageLifecycleTarget(appUser, profile));
-        })
+      const visibleUsers = (authUsers?.users || []).filter((user) => {
+        if (appUser.role === "developer") return true;
+        const profile = profileMap.get(user.id);
+        return !!profile && (user.id === appUser.id ||
+          canManageLifecycleTarget(appUser, profile));
+      });
+      const users = visibleUsers
         .map((user) => {
           const profile = profileMap.get(user.id) as
             | {
@@ -2201,7 +2205,7 @@ app.get(
             playbackMaxDays: permission?.playback_max_days ?? planPlaybackDays,
           };
         });
-      res.json(users);
+      res.json(await addPendingDeletionFlags(supabaseAdmin, users));
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }
