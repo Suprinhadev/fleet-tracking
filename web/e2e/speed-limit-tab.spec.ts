@@ -98,6 +98,14 @@ async function mockDashboard(page: Page, options: {
         }
       : path === "/api/devices"
         ? vehicles
+        : path === "/api/reports/trips/batch" && options.trips
+          ? {
+              tripsByDevice: Object.fromEntries(new URL(request.url()).searchParams.getAll("deviceIds").map((id) => [
+                id,
+                id === "101" ? [{ deviceId: 101, startTime: "2026-03-01T10:00:00Z", endTime: "2026-03-01T10:01:00Z", distance: 1000, duration: 60000 }] : [],
+              ])),
+              failedDeviceIds: [],
+            }
         : path === "/api/reports/trips" && options.trips
           ? [{ deviceId: 101, startTime: "2026-03-01T10:00:00Z", endTime: "2026-03-01T10:01:00Z", distance: 1000, duration: 60000 }]
         : path === "/api/reports/route" && options.trips

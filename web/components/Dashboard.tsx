@@ -995,6 +995,13 @@ export default function Dashboard() {
   const [trips, setTrips] = useState<TripReport[]>([]);
   const [tripDeviceIds, setTripDeviceIds] = useState<number[] | null>(null);
   const [tripPickerOpen, setTripPickerOpen] = useState(false);
+  const tripPickerRef = useRef<HTMLDetailsElement>(null);
+  const selectedTripDeviceIds = useMemo(() => {
+    const visibleIds = new Set(devices.map((device) => device.id));
+    return tripDeviceIds === null ? [...visibleIds] : tripDeviceIds.filter((id) => visibleIds.has(id));
+  }, [devices, tripDeviceIds]);
+  const selectedTripDeviceSet = useMemo(() => new Set(selectedTripDeviceIds), [selectedTripDeviceIds]);
+  const tripVisibleDeviceIdsSignature = devices.map((device) => device.id).join(",");
   const [tripFailedIds, setTripFailedIds] = useState<number[]>([]);
   const [tripStopDuration, setTripStopDuration] = useState<number | null>(null);
   const [tripReportDeviceIds, setTripReportDeviceIds] = useState<number[]>([]);
@@ -1045,6 +1052,7 @@ export default function Dashboard() {
   const [lifecycleError, setLifecycleError] = useState("");
   const [lifecycleSaving, setLifecycleSaving] = useState(false);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [organizationStatusTab, setOrganizationStatusTab] = useState<"active" | "suspended">("active");
   const [organizationsLoadError, setOrganizationsLoadError] = useState("");
   const [organizationRefreshVersion, setOrganizationRefreshVersion] = useState(0);
   const [organizationStatusSavingId, setOrganizationStatusSavingId] = useState<string | null>(null);
@@ -1693,6 +1701,7 @@ export default function Dashboard() {
     setPlanOptionsLoading(false);
     setPlanOptionsError("");
     setOrganizations([]);
+    setOrganizationStatusTab("active");
     setOrganizationsLoadError("");
     setVehicleGroups([]);
     setGroupsLoadError("");
@@ -1711,6 +1720,7 @@ export default function Dashboard() {
     setAlertGroupFilterId("all");
     setTrips([]);
     setTripDeviceIds(null);
+    setTripPickerOpen(false);
     setTripReportDeviceIds([]);
     setTripFailedIds([]);
     setTripStopDuration(null);
@@ -1753,6 +1763,28 @@ export default function Dashboard() {
     setLastDataUpdatedAt(null);
     setActionFeedback(null);
   }
+
+  useEffect(() => {
+    if (activeSection !== "trips") {
+      setTripDeviceIds(null);
+      setTripPickerOpen(false);
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    if (!tripPickerOpen) return;
+    const closeOnOutside = (event: MouseEvent | TouchEvent) => {
+      if (event.target instanceof Node && !tripPickerRef.current?.contains(event.target)) {
+        setTripPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", closeOnOutside);
+    document.addEventListener("touchstart", closeOnOutside);
+    return () => {
+      document.removeEventListener("mousedown", closeOnOutside);
+      document.removeEventListener("touchstart", closeOnOutside);
+    };
+  }, [tripPickerOpen]);
 
   useEffect(() => {
     const closeOnOutsidePointer = (event: PointerEvent) => {
@@ -2521,11 +2553,11 @@ export default function Dashboard() {
     if (!supabase || accessRoleCode !== "developer" || organizationStatusSavingId) return;
     const status = organization.status === "active" ? "suspended" : "active";
     if (!await requestConfirmation({
-      title: status === "suspended" ? "Suspender organização" : "Reativar organização",
+      title: status === "suspended" ? "Suspender organização" : "Restaurar organização",
       description: status === "suspended"
         ? `Suspender ${organization.name} bloqueia o acesso dos seus utilizadores. Confirma?`
-        : `Confirma reativar ${organization.name}? Os restantes limites de acesso continuam aplicáveis.`,
-      confirmLabel: status === "suspended" ? "Suspender" : "Reativar",
+        : `Confirma restaurar ${organization.name}? Os restantes limites de acesso continuam aplicáveis.`,
+      confirmLabel: status === "suspended" ? "Suspender" : "Restaurar",
       destructive: status === "suspended",
     })) return;
     setOrganizationStatusSavingId(organization.id);
@@ -2545,7 +2577,7 @@ export default function Dashboard() {
         throw new Error("Resposta inesperada; confirme o estado antes de repetir.");
       }
       setOrganizations((current) => current.map((item) => item.id === organization.id ? { ...item, status } : item));
-      showFeedback("success", status === "suspended" ? "Organização suspensa." : "Organização reativada.");
+      showFeedback("success", status === "suspended" ? "Organização suspensa." : "Organização restaurada.");
     } catch (error) {
       setOrganizationRefreshVersion((version) => version + 1);
       showFeedback("error", `${error instanceof Error ? error.message : "Falha de comunicação."} Confirme o estado antes de repetir.`);
@@ -2809,16 +2841,29 @@ export default function Dashboard() {
     return null;
   }
 
+  function clearTripReport() {
+    tripReportRequestRef.current += 1;
+    tripLoadRequestRef.current += 1;
+    setTrips([]);
+    setTripsLoading(false);
+    setTripsLoadError("");
+    setTripStopDuration(null);
+    setTripReportDeviceIds([]);
+    setTripFailedIds([]);
+    setSelectedTrip(null);
+    setTripRoute([]);
+    setTripPlaybackIndex(0);
+    setTripPlaybackPlaying(false);
+    setTripStops([]);
+  }
+
   async function loadTrips() {
-    if (!supabase || !selectedDevice?.id) return;
+    if (!supabase) return;
     const ids = activeSection === "trips"
-      ? (tripDeviceIds ?? [selectedDevice.id]).filter((id) => devices.some((device) => device.id === id))
-      : [selectedDevice.id];
+      ? selectedTripDeviceIds
+      : selectedDevice ? [selectedDevice.id] : [];
     if (!ids.length || ids.length > 50) {
-      tripReportRequestRef.current += 1;
-      setTrips([]);
-      setTripsLoading(false);
-      setTripStopDuration(null);
+      clearTripReport();
       setTripsLoadError("Selecione entre 1 e 50 veículos.");
       return;
     }
@@ -4067,6 +4112,10 @@ export default function Dashboard() {
   }
 
   useEffect(() => {
+    if (activeSection === "trips" && tripPeriod === "custom") clearTripReport();
+  }, [activeSection, tripPeriod]);
+
+  useEffect(() => {
     const profileTripsVisible = Boolean(
       viewingVehicle &&
       vehicleProfileTab === "trips" &&
@@ -4086,7 +4135,7 @@ export default function Dashboard() {
     sessionReady,
     viewingVehicle?.id,
     vehicleProfileTab,
-    devices.length,
+    tripVisibleDeviceIdsSignature,
     effectivePermissions,
   ]);
 
@@ -6070,17 +6119,31 @@ export default function Dashboard() {
               />
             </div>
           ) : activeSection === "trips" ? (
-            <div className="metrics">
+            <div className="metrics trips-metrics">
               <KpiCard
                 icon={<Activity size={18} />}
                 label="Viagens"
-                value={tripsLoading ? "Carregando" : trips.length}
+                value={tripsLoading ? "Carregando" : tripSummary.validCount}
               />
               <KpiCard
                 icon={<Navigation size={18} />}
                 tone="green"
                 label="Distância"
                 value={`${tripSummary.distanceKm.toFixed(2)} km`}
+              />
+              <KpiCard
+                icon={<Clock3 size={18} />}
+                label="Tempo em movimento"
+                value={tripsLoading ? "Carregando" : tripsLoadError || !tripReportDeviceIds.length
+                  ? "—" : `${Math.round(tripSummary.durationMs / 60000)} min`}
+              />
+              <KpiCard
+                icon={<Clock3 size={18} />}
+                label="Tempo parado"
+                value={tripsLoading ? "Carregando" : tripStopDuration === null
+                  ? "—" : `${Math.round(tripStopDuration / 60000)} min`}
+                note={!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 0 && tripStopDuration === null
+                  ? "Dados incompletos" : undefined}
               />
               <KpiCard
                 icon={<CircleGauge size={18} />}
@@ -7367,7 +7430,7 @@ export default function Dashboard() {
           ) : activeSection === "trips" ? (
             <div className="trips-layout">
               <aside className="trips-filters">
-                <details className="trip-device-picker" open={tripPickerOpen}
+                <details ref={tripPickerRef} className="trip-device-picker" open={tripPickerOpen}
                   onToggle={(event) => setTripPickerOpen(event.currentTarget.open)}
                   onKeyDown={(event) => {
                     if (event.key === "Escape") {
@@ -7376,25 +7439,28 @@ export default function Dashboard() {
                     }
                   }}>
                   <summary className="secondary-button">
-                    Veículos do relatório: {(tripDeviceIds ?? (selectedDevice ? [selectedDevice.id] : [])).length} selecionado(s)
+                    Veículos do relatório: {selectedTripDeviceIds.length} selecionado(s)
                     <ChevronDown size={16} aria-hidden="true" />
                   </summary>
                   <div className="trip-device-menu">
                   <p className="section-note">Selecione até 50 veículos.</p>
                   <button type="button" className="secondary-button"
-                    disabled={devices.length === 0 || devices.length > 50}
+                    disabled={devices.length === 0}
                     onClick={() => setTripDeviceIds(devices.map((device) => device.id))}>
-                    Todos os veículos visíveis
+                    Selecionar todos
+                  </button>
+                  <button type="button" className="secondary-button"
+                    onClick={() => setTripDeviceIds([])}>
+                    Desselecionar todos
                   </button>
                   {devices.length > 50 && <p className="section-note">Mais de 50 veículos visíveis: selecione até 50.</p>}
                   <div className="trip-device-options">
                     {devices.map((device) => {
-                      const selected = tripDeviceIds ?? (selectedDevice ? [selectedDevice.id] : []);
                       return <label className="geofence-vehicle-option" key={device.id}>
-                        <input type="checkbox" checked={selected.includes(device.id)}
-                          disabled={!selected.includes(device.id) && selected.length >= 50}
+                        <input type="checkbox" checked={selectedTripDeviceSet.has(device.id)}
+                          disabled={!selectedTripDeviceSet.has(device.id) && selectedTripDeviceIds.length >= 50}
                           onChange={(event) => setTripDeviceIds(event.target.checked
-                            ? [...selected, device.id] : selected.filter((id) => id !== device.id))} />
+                            ? [...selectedTripDeviceIds, device.id] : selectedTripDeviceIds.filter((id) => id !== device.id))} />
                         <span><strong>{device.plate || device.name}</strong></span>
                       </label>;
                     })}
@@ -7485,20 +7551,17 @@ export default function Dashboard() {
 
                 <div className="trip-list">
                   {!tripsLoading && tripsLoadError && <p className="form-error" role="alert">{tripsLoadError}</p>}
-                  {!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 0 && (
-                    <div aria-label="Resumo consolidado">
-                      <p>Viagens válidas: {tripSummary.validCount} · Distância: {tripSummary.distanceKm.toFixed(2)} km</p>
-                      <p>Tempo em movimento: {Math.round(tripSummary.durationMs / 60000)} min · Tempo parado: {tripStopDuration === null ? "—" : `${Math.round(tripStopDuration / 60000)} min`}</p>
-                      {tripStopDuration === null && <p className="section-note">Tempo parado indisponível para o conjunto completo.</p>}
-                      {tripFailedIds.length > 0 && <p className="trip-data-warning" role="status">
-                        Não foi possível obter viagens de: {tripFailedIds.map((id) => devices.find((device) => device.id === id)?.name || `Veículo ${id}`).join(", ")}. Os totais são parciais.
-                      </p>}
-                      {tripReportDeviceIds.length > 1 && <div>
+                  {!tripsLoading && !tripsLoadError && tripFailedIds.length > 0 && (
+                    <p className="trip-data-warning" role="status">
+                      Não foi possível obter viagens de: {tripFailedIds.map((id) => devices.find((device) => device.id === id)?.name || `Veículo ${id}`).join(", ")}. Os totais são parciais.
+                    </p>
+                  )}
+                  {!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 1 && (
+                    <div aria-label="Resumo por veículo">
                         {tripReportDeviceIds.filter((id) => !tripFailedIds.includes(id)).map((id) => {
                           const summary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
                           return <p key={id}><strong>{devices.find((device) => device.id === id)?.name || `Veículo ${id}`}</strong>: {summary.validCount} viagens · {summary.distanceKm.toFixed(2)} km</p>;
                         })}
-                      </div>}
                     </div>
                   )}
                   {(hasAccess("trips.export") || hasAccess("reports.export")) && (
@@ -8305,6 +8368,15 @@ export default function Dashboard() {
                 <div className="organization-group-layout">
                   <div className="organizations-list">
                     <strong>Organizações</strong>
+                    <div className="section-tabs user-status-tabs" role="tablist" aria-label="Estado das organizações">
+                      {([["active", "Ativas"], ["suspended", "Suspensas"]] as const).map(([status, label]) => (
+                        <button key={status} type="button" role="tab" aria-selected={organizationStatusTab === status}
+                          className={organizationStatusTab === status ? "active" : ""}
+                          onClick={() => setOrganizationStatusTab(status)}>
+                          {label} ({organizations.filter((organization) => organization.status === status).length})
+                        </button>
+                      ))}
+                    </div>
                     {organizationsLoadError ? (
                       <EmptyState
                         compact
@@ -8321,13 +8393,15 @@ export default function Dashboard() {
                           </button>
                         )}
                       />
-                    ) : organizations.length === 0 ? (
+                    ) : organizations.filter((organization) => organization.status === organizationStatusTab).length === 0 ? (
                       <EmptyState
                         compact
                         icon={<Users size={24} />}
-                        title="Sem organizações"
-                        description="Ainda não existem organizações para apresentar."
-                        action={accessRoleCode === "developer" && hasAccess("users.manage") ? (
+                        title={organizationStatusTab === "active" ? "Sem organizações ativas" : "Sem organizações suspensas"}
+                        description={organizationStatusTab === "active"
+                          ? "Não existem organizações ativas para apresentar."
+                          : "Não existem organizações suspensas para apresentar."}
+                        action={organizationStatusTab === "active" && accessRoleCode === "developer" && hasAccess("users.manage") ? (
                           <button
                             type="button"
                             className="secondary-button"
@@ -8337,7 +8411,7 @@ export default function Dashboard() {
                           </button>
                         ) : undefined}
                       />
-                    ) : organizations.map((organization) => (
+                    ) : organizations.filter((organization) => organization.status === organizationStatusTab).map((organization) => (
                       <article key={organization.id}>
                         <strong>{organization.name}</strong>
                         <span>
@@ -8380,13 +8454,8 @@ export default function Dashboard() {
                             <button type="button" className="secondary-button"
                               disabled={organizationStatusSavingId !== null}
                               onClick={() => void changeOrganizationStatus(organization)}>
-                              {organization.status === "active" ? "Suspender" : "Reativar"}
+                              {organization.status === "active" ? "Suspender" : "Restaurar"}
                             </button>
-                            <button type="button" className="secondary-button" disabled
-                              title="A API não disponibiliza a eliminação de organizações.">
-                              Eliminar organização
-                            </button>
-                            <p className="section-note">Eliminação indisponível nesta API; não é possível confirmar os vínculos de utilizadores e veículos.</p>
                           </div>
                           </>
                         )}

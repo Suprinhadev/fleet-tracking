@@ -59,18 +59,23 @@ test("batch trips preserve successful vehicles and label partial totals", async 
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
   await page.locator(".trip-device-picker summary").click();
-  await page.getByRole("button", { name: "Todos os veículos visíveis" }).click();
+  await expect(page.getByLabel("Viatura Norte")).toBeChecked();
+  await expect(page.getByLabel("Viatura Sul")).toBeChecked();
+  await page.getByRole("button", { name: "Selecionar todos", exact: true }).click();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
   const url = new URL((await request).url());
   expect(url.searchParams.getAll("deviceIds")).toEqual(["101", "102"]);
-  const summary = page.getByLabel("Resumo consolidado");
-  await expect(summary).toContainText("Viagens válidas: 1");
-  await expect(summary).toContainText("Distância: 5.00 km");
-  await expect(summary).toContainText("Tempo em movimento: 60 min");
-  await expect(summary).toContainText("Tempo parado: —");
-  await expect(summary).toContainText("Viatura Sul");
-  await expect(summary).toContainText("totais são parciais");
+  await expect(page.locator(".trips-metrics .metric-card").filter({
+    has: page.locator(".metric-card-label").filter({ hasText: /^Viagens$/ }),
+  })).toContainText("1");
+  await expect(page.locator(".trips-metrics .metric-card").filter({
+    has: page.locator(".metric-card-label").filter({ hasText: /^Distância$/ }),
+  })).toContainText("5.00 km");
+  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo em movimento" })).toContainText("60 min");
+  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo parado" })).toContainText("—");
+  await expect(page.getByRole("status").filter({ hasText: "Viatura Sul" })).toContainText("totais são parciais");
+  await expect(page.getByLabel("Resumo consolidado")).toHaveCount(0);
   await expect(page.locator(".trip-item").filter({ hasText: "Viatura Norte" })).toContainText("Máx. 18.5 km/h");
   await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
 });
@@ -92,19 +97,24 @@ test("single vehicle reports include deviceId, stop time and unavailable maximum
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips?") && new URL(req.url()).searchParams.get("deviceId") === "102");
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
   expect(new URL((await request).url()).searchParams.get("deviceId")).toBe("102");
-  await expect(page.getByLabel("Resumo consolidado")).toContainText("Tempo parado: 10 min");
+  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo parado" })).toContainText("10 min");
   await expect(page.locator(".trip-item")).toContainText("Máx. — km/h");
 });
 
-test("all visible vehicles is unavailable above the 50 vehicle limit", async ({ page }) => {
+test("all visible vehicles are selected above the limit without sending an oversized batch", async ({ page }) => {
   await setup(page, "owner");
   await page.route("**/mock-api/api/devices", (route) => route.fulfill({
     json: Array.from({ length: 51 }, (_, index) => ({ id: index + 1, name: `Veículo ${index + 1}` })),
   }));
+  let batchRequests = 0;
+  page.on("request", (request) => { if (request.url().includes("/api/reports/trips/batch")) batchRequests += 1; });
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
+  await expect(page.getByText("Selecione entre 1 e 50 veículos.")).toBeVisible();
   await page.locator(".trip-device-picker summary").click();
-  await expect(page.getByRole("button", { name: "Todos os veículos visíveis" })).toBeDisabled();
+  await expect(page.locator(".trip-device-picker input:checked")).toHaveCount(51);
+  expect(batchRequests).toBe(0);
+  await expect(page.getByRole("button", { name: "Selecionar todos", exact: true })).toBeEnabled();
   await expect(page.getByText("Mais de 50 veículos visíveis", { exact: false })).toBeVisible();
 });
 
@@ -119,11 +129,11 @@ test("all visible vehicles sends exactly 50 deviceIds", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
   await page.locator(".trip-device-picker summary").click();
-  await page.getByRole("button", { name: "Todos os veículos visíveis" }).click();
+  await page.getByRole("button", { name: "Selecionar todos", exact: true }).click();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
   expect(new URL((await request).url()).searchParams.getAll("deviceIds")).toHaveLength(50);
-  await expect(page.getByLabel("Resumo consolidado")).toContainText("Tempo parado: 500 min");
+  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo parado" })).toContainText("500 min");
 });
 
 test("compact trip picker remains usable on a narrow screen", async ({ page }) => {
@@ -135,11 +145,37 @@ test("compact trip picker remains usable on a narrow screen", async ({ page }) =
   const closed = await picker.boundingBox();
   expect(closed?.height).toBeLessThanOrEqual(60);
   await picker.locator("summary").click();
-  await picker.getByRole("button", { name: "Todos os veículos visíveis" }).click();
+  await picker.getByRole("button", { name: "Selecionar todos", exact: true }).click();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
   await picker.getByRole("button", { name: "Aplicar veículos" }).click();
   expect(new URL((await request).url()).searchParams.getAll("deviceIds")).toEqual(["101", "102"]);
   await expect(picker).not.toHaveAttribute("open");
+});
+
+test("trip picker supports clear, select all, outside click and resets on reopening trips", async ({ page }) => {
+  await setup(page, "owner");
+  await page.goto("/");
+  await page.getByRole("button", { name: "Viagens", exact: true }).click();
+  const picker = page.locator(".trip-device-picker");
+  await expect(picker.locator("summary")).toContainText("2 selecionado(s)");
+  await picker.locator("summary").click();
+  await picker.getByRole("button", { name: "Desselecionar todos" }).click();
+  await expect(picker.locator("input:checked")).toHaveCount(0);
+  await expect(picker).toHaveAttribute("open", "");
+  await picker.getByRole("button", { name: "Aplicar veículos" }).click();
+  await expect(page.getByText("Selecione entre 1 e 50 veículos.")).toBeVisible();
+  await expect(page.getByLabel("Resumo por veículo")).toHaveCount(0);
+  await picker.locator("summary").click();
+  await picker.getByRole("button", { name: "Selecionar todos", exact: true }).click();
+  await expect(picker.locator("input:checked")).toHaveCount(2);
+  await page.locator(".page-heading h1").click();
+  await expect(picker).not.toHaveAttribute("open");
+  await picker.locator("summary").click();
+  await page.getByLabel("Viatura Norte").uncheck();
+  await expect(picker.locator("summary")).toContainText("1 selecionado(s)");
+  await page.getByRole("button", { name: "Utilizadores", exact: true }).click();
+  await page.getByRole("button", { name: "Viagens", exact: true }).click();
+  await expect(picker.locator("summary")).toContainText("2 selecionado(s)");
 });
 
 test("owner edits role presets and cannot create sub-organizations", async ({ page }) => {
@@ -194,17 +230,22 @@ test("developer suspends and reactivates an organization after confirmation", as
   await page.getByRole("button", { name: "Utilizadores", exact: true }).click();
   await page.getByRole("tab", { name: "Organizações" }).click();
   const card = page.locator(".organizations-list article").filter({ hasText: "Empresa" });
-  await expect(card.getByRole("button", { name: "Eliminar organização" })).toBeDisabled();
-  await expect(card).toContainText("Eliminação indisponível");
+  await expect(page.getByRole("button", { name: "Eliminar organização" })).toHaveCount(0);
+  await expect(page.getByText("Eliminação indisponível", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "Ativas (1)" })).toHaveAttribute("aria-selected", "true");
   await card.getByRole("button", { name: "Suspender" }).click();
   const suspend = page.waitForRequest((req) => req.url().endsWith(`/api/organizations/${organizationId}`) && req.method() === "PUT");
   await page.getByRole("alertdialog").getByRole("button", { name: "Suspender", exact: true }).click();
   expect((await suspend).postDataJSON()).toEqual({ status: "suspended" });
+  await expect(card).toHaveCount(0);
+  await page.getByRole("tab", { name: "Suspensas (1)" }).click();
   await expect(card).toContainText("Suspensa");
-  await card.getByRole("button", { name: "Reativar" }).click();
+  await card.getByRole("button", { name: "Restaurar" }).click();
   const reactivate = page.waitForRequest((req) => req.url().endsWith(`/api/organizations/${organizationId}`) && req.method() === "PUT");
-  await page.getByRole("alertdialog").getByRole("button", { name: "Reativar", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Restaurar", exact: true }).click();
   expect((await reactivate).postDataJSON()).toEqual({ status: "active" });
+  await expect(card).toHaveCount(0);
+  await page.getByRole("tab", { name: "Ativas (1)" }).click();
   await expect(card).toContainText("Activa");
 });
 
