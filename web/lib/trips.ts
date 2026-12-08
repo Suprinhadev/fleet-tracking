@@ -14,6 +14,20 @@ export type TripReport = {
   endPositionId?: number;
 };
 
+export type ReportRange = { deviceId: number; from: string; to: string };
+export type TripsBatchResponse = {
+  tripsByDevice: Record<string, unknown[]>;
+  failedDeviceIds: number[];
+};
+
+export function reportRangeParams(range: ReportRange): URLSearchParams {
+  return new URLSearchParams({
+    deviceId: String(range.deviceId),
+    from: range.from,
+    to: range.to,
+  });
+}
+
 export type TripReportCsvOptions = {
   deviceName: string;
   plate?: string | null;
@@ -213,6 +227,7 @@ export function summarizeTripReports(trips: TripReport[]) {
     validCount: validTrips.length,
     invalidCount: trips.length - validTrips.length,
     distanceKm: totalDistanceMeters / 1000,
+    durationMs: totalDurationMs,
     averageSpeedKmh: totalDurationMs > 0
       ? totalDistanceMeters * 3600 / totalDurationMs
       : null,

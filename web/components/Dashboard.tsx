@@ -70,8 +70,10 @@ import {
 import {
   buildTripReportCsv,
   normalizeTripReports,
+  reportRangeParams,
   summarizeTripReports,
   type TripReport,
+  type TripsBatchResponse,
 } from "../lib/trips";
 import {
   InvalidPlaybackPayloadError,
@@ -88,6 +90,7 @@ import VehicleQuickDetails, {
 import VehicleProfileView, { type VehicleProfileTab } from "./VehicleProfileView";
 import AccountMenu, { type Profile } from "./AccountMenu";
 import UserOverview from "./UserOverview";
+import RolePresets from "./RolePresets";
 
 const TrackerMap = dynamic(() => import("./TrackerMap"), { ssr: false });
 
@@ -989,6 +992,11 @@ export default function Dashboard() {
     "today" | "week" | "month" | "custom"
   >("today");
   const [trips, setTrips] = useState<TripReport[]>([]);
+  const [tripDeviceIds, setTripDeviceIds] = useState<number[] | null>(null);
+  const [tripFailedIds, setTripFailedIds] = useState<number[]>([]);
+  const [tripStopDuration, setTripStopDuration] = useState<number | null>(null);
+  const [tripReportDeviceIds, setTripReportDeviceIds] = useState<number[]>([]);
+  const tripReportRequestRef = useRef(0);
   const [overviewTrips, setOverviewTrips] = useState<TripReport[]>([]);
   const [overviewTripsLoading, setOverviewTripsLoading] = useState(false);
   const [overviewTripsError, setOverviewTripsError] = useState("");
@@ -1068,6 +1076,9 @@ export default function Dashboard() {
   const [userCreateSaving, setUserCreateSaving] = useState(false);
   const [userCreateError, setUserCreateError] = useState("");
   const [userCreateDeviceIds, setUserCreateDeviceIds] = useState<number[]>([]);
+  const [userCreateRole, setUserCreateRole] = useState("viewer");
+  const [userCreateOrganizationId, setUserCreateOrganizationId] = useState("");
+  const [rolePresetsOpen, setRolePresetsOpen] = useState(false);
   const [vehicleFormOpen, setVehicleFormOpen] = useState(false);
   const [vehicleFormSaving, setVehicleFormSaving] = useState(false);
   const [vehicleFormError, setVehicleFormError] = useState("");
@@ -1474,6 +1485,8 @@ export default function Dashboard() {
   function openUserCreateDrawer() {
     setUserCreateError("");
     setUserCreateDeviceIds([]);
+    setUserCreateRole("viewer");
+    setUserCreateOrganizationId("");
     setUserCreateOpen(true);
   }
 
@@ -1648,6 +1661,7 @@ export default function Dashboard() {
 
   function clearSessionData() {
     tripLoadRequestRef.current += 1;
+    tripReportRequestRef.current += 1;
     setSettingsProfile(null);
     setSettingsProfileError("");
     setDevices([]);
@@ -1686,6 +1700,13 @@ export default function Dashboard() {
     setAlertCategoryFilter("all");
     setAlertGroupFilterId("all");
     setTrips([]);
+    setTripDeviceIds(null);
+    setTripReportDeviceIds([]);
+    setTripFailedIds([]);
+    setTripStopDuration(null);
+    setTripsLoading(false);
+    setTripsLoadError("");
+    setRolePresetsOpen(false);
     setOverviewTrips([]);
     setOverviewTripsError("");
     setSelectedTrip(null);
@@ -2351,7 +2372,7 @@ export default function Dashboard() {
 
   async function createOrganization(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase) return;
+    if (!supabase || accessRoleCode !== "developer") return;
     const form = event.currentTarget;
     const formData = new FormData(form);
     setOrganizationCreateError("");
@@ -2705,19 +2726,40 @@ export default function Dashboard() {
 
   async function loadTrips() {
     if (!supabase || !selectedDevice?.id) return;
+    const ids = activeSection === "trips"
+      ? (tripDeviceIds ?? [selectedDevice.id]).filter((id) => devices.some((device) => device.id === id))
+      : [selectedDevice.id];
+    if (!ids.length || ids.length > 50) {
+      tripReportRequestRef.current += 1;
+      setTrips([]);
+      setTripsLoading(false);
+      setTripStopDuration(null);
+      setTripsLoadError("Selecione entre 1 e 50 veículos.");
+      return;
+    }
+    const reportRequest = ++tripReportRequestRef.current;
     tripLoadRequestRef.current += 1;
     const { data } = await supabase.auth.getSession();
+    if (reportRequest !== tripReportRequestRef.current) return;
     const token = data.session?.access_token;
     const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
     if (!token || !baseUrl) {
-      showFeedback("error", "A sessão ou a configuração da API está indisponível.");
+      const message = "A sessão ou a configuração da API está indisponível.";
+      setTripsLoading(false);
+      setTripsLoadError(message);
+      showFeedback("error", message);
       return;
     }
 
     const range = getTripRange();
-    if (!range) return;
+    if (!range) {
+      setTripsLoading(false);
+      return;
+    }
     setTripsLoading(true);
     setTripsLoadError("");
+    setTripFailedIds([]);
+    setTripStopDuration(null);
     setSelectedTrip(null);
     setTripRoute([]);
     setTripPlaybackIndex(0);
@@ -2725,41 +2767,92 @@ export default function Dashboard() {
     setTripStops([]);
 
     try {
-      const params = new URLSearchParams({
-        deviceId: String(selectedDevice.id),
-        from: range.from,
-        to: range.to,
-      });
+      const params = ids.length === 1
+        ? reportRangeParams({ deviceId: ids[0], ...range })
+        : new URLSearchParams({ from: range.from, to: range.to });
+      if (ids.length > 1) ids.forEach((id) => params.append("deviceIds", String(id)));
       const response = await fetch(
-        `${baseUrl}/api/reports/trips?${params.toString()}`,
+        `${baseUrl}/api/reports/trips${ids.length > 1 ? "/batch" : ""}?${params.toString()}`,
         {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
         },
       );
+      if (reportRequest !== tripReportRequestRef.current) return;
       if (!response.ok) {
         setTrips([]);
         const message = await apiFailureMessage(response, "Não foi possível carregar as viagens");
+        if (reportRequest !== tripReportRequestRef.current) return;
         setTripsLoadError(message);
         showFeedback("error", message);
         return;
       }
       const report: unknown = await response.json();
-      if (!Array.isArray(report)) {
-        setTrips([]);
-        const message = "O relatório devolveu um formato de viagens inesperado.";
-        setTripsLoadError(message);
-        showFeedback("error", message);
-        return;
+      if (reportRequest !== tripReportRequestRef.current) return;
+      let reports: unknown[];
+      let failedIds: number[] = [];
+      let successfulIds = ids;
+      if (ids.length === 1 && Array.isArray(report)) {
+        reports = report;
+      } else if (ids.length > 1 && report && typeof report === "object" &&
+        "tripsByDevice" in report && "failedDeviceIds" in report &&
+        report.tripsByDevice && typeof report.tripsByDevice === "object" &&
+        !Array.isArray(report.tripsByDevice) && Array.isArray(report.failedDeviceIds) &&
+        report.failedDeviceIds.every((id: unknown) => typeof id === "number" && ids.includes(id)) &&
+        Object.entries(report.tripsByDevice).every(([id, value]) => ids.includes(Number(id)) && Array.isArray(value))) {
+        const batch = report as TripsBatchResponse;
+        failedIds = batch.failedDeviceIds;
+        successfulIds = ids.filter((id) => Object.prototype.hasOwnProperty.call(batch.tripsByDevice, String(id)));
+        const omittedIds = ids.filter((id) => !successfulIds.includes(id) && !failedIds.includes(id));
+        failedIds = [...failedIds, ...omittedIds];
+        reports = successfulIds.flatMap((id) => batch.tripsByDevice[String(id)].map((trip) =>
+          trip && typeof trip === "object" && !("deviceId" in trip) ? { ...trip, deviceId: id } : trip));
+      } else {
+        throw new TypeError("Formato de viagens inesperado.");
       }
-      setTrips(normalizeTripReports(report));
+      setTrips(normalizeTripReports(reports));
+      setTripReportDeviceIds(ids);
+      setTripFailedIds(failedIds);
+      let stopDuration = 0;
+      let stopsFailed = failedIds.length > 0;
+      for (let offset = 0; offset < successfulIds.length; offset += 4) {
+        const results = await Promise.all(successfulIds.slice(offset, offset + 4).map(async (deviceId) => {
+          try {
+            const stopResponse = await fetch(`${baseUrl}/api/reports/stops?${reportRangeParams({ deviceId, ...range })}`, {
+              headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
+            });
+            if (!stopResponse.ok) return null;
+            const stops: unknown = await stopResponse.json();
+            if (!Array.isArray(stops)) return null;
+            let total = 0;
+            for (const stop of stops) {
+              if (!stop || typeof stop !== "object") return null;
+              const duration = typeof stop.duration === "number" ? stop.duration :
+                Date.parse(stop.endTime) - Date.parse(stop.startTime);
+              if (!Number.isFinite(duration) || duration < 0) return null;
+              total += duration;
+            }
+            return total;
+          } catch {
+            return null;
+          }
+        }));
+        if (reportRequest !== tripReportRequestRef.current) return;
+        for (const result of results) {
+          if (result === null) stopsFailed = true;
+          else stopDuration += result;
+        }
+      }
+      setTripStopDuration(stopsFailed ? null : stopDuration);
+      if (stopsFailed && !failedIds.length) showFeedback("error", "Não foi possível calcular o tempo parado para todos os veículos.");
     } catch {
+      if (reportRequest !== tripReportRequestRef.current) return;
       setTrips([]);
       const message = "Falha de comunicação ao carregar as viagens.";
       setTripsLoadError(message);
       showFeedback("error", message);
     } finally {
-      setTripsLoading(false);
+      if (reportRequest === tripReportRequestRef.current) setTripsLoading(false);
     }
   }
 
@@ -3109,10 +3202,18 @@ export default function Dashboard() {
       displayName: String(form.get("displayName") || "").trim(),
       role: String(form.get("role") || "viewer"),
       organizationId: accessRoleCode === "developer"
-        ? String(form.get("organizationId") || "")
+        ? String(form.get("organizationId") || "") || undefined
         : undefined,
+      planId: accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId
+        ? String(form.get("planId") || "") : undefined,
       deviceIds,
     };
+    if (accessRoleCode === "developer" && payload.role === "owner" && !payload.organizationId &&
+      (!activePlanOptions.some((plan) => plan.id === payload.planId) || deviceIds.length > 0)) {
+      setUserCreateError("Escolha um plano ativo e atribua veículos após criar o Admin.");
+      setUserCreateSaving(false);
+      return;
+    }
     if (payload.displayName.length < 2) {
       setUserCreateError("O nome deve ter pelo menos 2 caracteres.");
       setUserCreateSaving(false);
@@ -3157,6 +3258,9 @@ export default function Dashboard() {
           createdAt: new Date().toISOString(),
         },
       ]);
+      if (payload.role === "owner" && !payload.organizationId) {
+        setOrganizationRefreshVersion((version) => version + 1);
+      }
       setUserCreateOpen(false);
       setUserCreateDeviceIds([]);
       showFeedback(
@@ -3765,8 +3869,8 @@ export default function Dashboard() {
         return;
       }
 
-      const params = new URLSearchParams({
-        deviceId: String(trip.deviceId),
+      const params = reportRangeParams({
+        deviceId: trip.deviceId,
         from: new Date(trip.startTime).toISOString(),
         to: new Date(trip.endTime).toISOString(),
       });
@@ -3870,11 +3974,7 @@ export default function Dashboard() {
         for (let offset = 0; offset < reportDeviceIds.length; offset += 4) {
           const batch = reportDeviceIds.slice(offset, offset + 4);
           const batchReports = await Promise.all(batch.map(async (deviceId) => {
-            const params = new URLSearchParams({
-              deviceId: String(deviceId),
-              from: range.from,
-              to: range.to,
-            });
+            const params = reportRangeParams({ deviceId, ...range });
             const response = await fetch(
               `${baseUrl}/api/reports/trips?${params.toString()}`,
               {
@@ -4944,9 +5044,10 @@ export default function Dashboard() {
   function downloadTripReportCsv() {
     if (!hasAccess("trips.export") || tripsLoading || trips.length === 0) return;
 
+    const reportDevice = devices.find((device) => device.id === tripReportDeviceIds[0]);
     const csv = buildTripReportCsv({
-      deviceName: selectedDevice?.name || "Veículo",
-      plate: selectedDevice?.plate,
+      deviceName: reportDevice?.name || "Veículo",
+      plate: reportDevice?.plate,
       period: tripReportPeriodLabel,
       trips,
       selectedTrip,
@@ -4956,7 +5057,7 @@ export default function Dashboard() {
       type: "text/csv;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
-    const vehicleFileName = (selectedDevice?.name || "veiculo")
+    const vehicleFileName = (reportDevice?.name || "veiculo")
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
@@ -5703,7 +5804,8 @@ export default function Dashboard() {
                 Novo veículo
               </button>
             ) : activeSection === "users" && hasAccess("users.manage") &&
-              (accessRoleCode === "developer" || accessRoleCode === "owner") ? (
+              (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+              (usersActiveTab !== "organizations" || accessRoleCode === "developer") ? (
               <button
                 type="button"
                 className="primary-button"
@@ -7112,6 +7214,29 @@ export default function Dashboard() {
           ) : activeSection === "trips" ? (
             <div className="trips-layout">
               <aside className="trips-filters">
+                <fieldset className="user-device-picker">
+                  <legend>Veículos do relatório (máximo 50)</legend>
+                  <button type="button" className="secondary-button"
+                    disabled={devices.length === 0 || devices.length > 50}
+                    onClick={() => setTripDeviceIds(devices.map((device) => device.id))}>
+                    Todos os veículos visíveis
+                  </button>
+                  {devices.length > 50 && <p className="section-note">Mais de 50 veículos visíveis: selecione até 50.</p>}
+                  <div className="user-device-options">
+                    {devices.map((device) => {
+                      const selected = tripDeviceIds ?? (selectedDevice ? [selectedDevice.id] : []);
+                      return <label className="user-device-option" key={device.id}>
+                        <input type="checkbox" checked={selected.includes(device.id)}
+                          disabled={!selected.includes(device.id) && selected.length >= 50}
+                          onChange={(event) => setTripDeviceIds(event.target.checked
+                            ? [...selected, device.id] : selected.filter((id) => id !== device.id))} />
+                        <span><strong>{device.plate || device.name}</strong></span>
+                      </label>;
+                    })}
+                  </div>
+                  <button type="button" className="secondary-button" disabled={tripsLoading}
+                    onClick={() => void loadTrips()}>Aplicar veículos</button>
+                </fieldset>
                 <div className="period-tabs">
                   <button
                     className={tripPeriod === "today" ? "active" : ""}
@@ -7193,13 +7318,30 @@ export default function Dashboard() {
                 )}
 
                 <div className="trip-list">
+                  {!tripsLoading && tripsLoadError && <p className="form-error" role="alert">{tripsLoadError}</p>}
+                  {!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 0 && (
+                    <div aria-label="Resumo consolidado">
+                      <p>Viagens válidas: {tripSummary.validCount} · Distância: {tripSummary.distanceKm.toFixed(2)} km</p>
+                      <p>Tempo em movimento: {Math.round(tripSummary.durationMs / 60000)} min · Tempo parado: {tripStopDuration === null ? "—" : `${Math.round(tripStopDuration / 60000)} min`}</p>
+                      {tripStopDuration === null && <p className="section-note">Tempo parado indisponível para o conjunto completo.</p>}
+                      {tripFailedIds.length > 0 && <p className="trip-data-warning" role="status">
+                        Não foi possível obter viagens de: {tripFailedIds.map((id) => devices.find((device) => device.id === id)?.name || `Veículo ${id}`).join(", ")}. Os totais são parciais.
+                      </p>}
+                      {tripReportDeviceIds.length > 1 && <div>
+                        {tripReportDeviceIds.filter((id) => !tripFailedIds.includes(id)).map((id) => {
+                          const summary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
+                          return <p key={id}><strong>{devices.find((device) => device.id === id)?.name || `Veículo ${id}`}</strong>: {summary.validCount} viagens · {summary.distanceKm.toFixed(2)} km</p>;
+                        })}
+                      </div>}
+                    </div>
+                  )}
                   {(hasAccess("trips.export") || hasAccess("reports.export")) && (
                     <div className="trip-export-actions" aria-label="Exportar relatório">
                       {hasAccess("trips.export") && (
                         <button
                           type="button"
                           title="Descarregar relatório CSV"
-                          disabled={tripsLoading || trips.length === 0}
+                          disabled={tripsLoading || trips.length === 0 || tripReportDeviceIds.length > 1}
                           onClick={downloadTripReportCsv}
                         >
                           <Download size={14} aria-hidden="true" />
@@ -7210,7 +7352,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           title="Imprimir ou guardar como PDF"
-                          disabled={tripsLoading || trips.length === 0}
+                          disabled={tripsLoading || trips.length === 0 || tripReportDeviceIds.length > 1}
                           onClick={printTripReport}
                         >
                           <Printer size={14} aria-hidden="true" />
@@ -7219,8 +7361,9 @@ export default function Dashboard() {
                       )}
                     </div>
                   )}
+                  {tripReportDeviceIds.length > 1 && <p className="section-note">A exportação está disponível para relatórios de um veículo.</p>}
                   {tripsLoading && <p className="trip-empty">Carregando viagens…</p>}
-                  {!tripsLoading && trips.length === 0 && (
+                  {!tripsLoading && !tripsLoadError && trips.length === 0 && tripFailedIds.length === 0 && (
                     <EmptyState
                       className="trip-empty-state"
                       compact
@@ -7262,6 +7405,7 @@ export default function Dashboard() {
                             aria-label="Viagem com dados inconsistentes"
                           >
                             <strong>{timeLabel}</strong>
+                            {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
                             <span>Dados inválidos</span>
                             <small>{trip.issue}</small>
                           </article>
@@ -7275,6 +7419,7 @@ export default function Dashboard() {
                           onClick={() => void openTrip(trip)}
                         >
                           <strong>{timeLabel}</strong>
+                          {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
                           <span>{((trip.distanceMeters ?? 0) / 1000).toFixed(2)} km</span>
                           <small>
                             Média {trip.averageSpeedKmh?.toFixed(1) ?? "—"} km/h · Máx.{" "}
@@ -7442,7 +7587,7 @@ export default function Dashboard() {
                   showVehicleMarker={Boolean(selectedTrip && tripPlaybackPoint)}
                 />
               </section>
-              {hasAccess("reports.export") && !tripsLoading && trips.length > 0 && (
+              {hasAccess("reports.export") && !tripsLoading && trips.length > 0 && tripReportDeviceIds.length <= 1 && (
                 <section className="trip-print-report">
                   <header>
                     <div>
@@ -7452,8 +7597,8 @@ export default function Dashboard() {
                     <small>Gerado em {new Date().toLocaleString("pt-MZ")}</small>
                   </header>
                   <p>
-                    <strong>Veículo:</strong> {selectedDevice?.name || "Veículo"}
-                    {selectedDevice?.plate ? ` · Matrícula ${selectedDevice.plate}` : ""}
+                    <strong>Veículo:</strong> {devices.find((device) => device.id === tripReportDeviceIds[0])?.name || "Veículo"}
+                    {devices.find((device) => device.id === tripReportDeviceIds[0])?.plate ? ` · Matrícula ${devices.find((device) => device.id === tripReportDeviceIds[0])?.plate}` : ""}
                   </p>
                   <p><strong>Período:</strong> {tripReportPeriodLabel}</p>
                   <div className="trip-print-summary">
@@ -7988,6 +8133,12 @@ export default function Dashboard() {
                         : "Crie contas e limite os veículos visíveis por utilizador."}
                     </span>
                   </div>
+                  {(accessRoleCode === "developer" || accessRoleCode === "owner") &&
+                    effectivePermissions.includes("users.manage") && (
+                    <button type="button" className="secondary-button" onClick={() => setRolePresetsOpen(true)}>
+                      Permissões por Papel
+                    </button>
+                  )}
                 </div>
               )}
               {hasAccess("users.manage") && usersActiveTab === "organizations" && (
@@ -8016,7 +8167,7 @@ export default function Dashboard() {
                         icon={<Users size={24} />}
                         title="Sem organizações"
                         description="Ainda não existem organizações para apresentar."
-                        action={hasAccess("users.manage") ? (
+                        action={accessRoleCode === "developer" && hasAccess("users.manage") ? (
                           <button
                             type="button"
                             className="secondary-button"
@@ -9497,6 +9648,7 @@ export default function Dashboard() {
                   </label>
                   <p className="section-note">
                     Um preset substitui as permissões selecionadas ao guardar. Os limites do plano da organização continuam a prevalecer.
+                    Ao guardar permissões individuais, estas substituem o preset herdado do papel. A API não identifica a origem atual das permissões deste utilizador.
                   </p>
                   <div className="user-device-options">
                     {userPermissionOptions.map(([permission, label]) => (
@@ -9550,7 +9702,7 @@ export default function Dashboard() {
           </section>
         </Drawer>
       )}
-        {organizationCreateOpen && (
+        {organizationCreateOpen && accessRoleCode === "developer" && (
         <Drawer
           open={organizationCreateOpen}
           eyebrow="GESTÃO DE ORGANIZAÇÕES"
@@ -9626,11 +9778,7 @@ export default function Dashboard() {
                       </button>
                     )}
                   </label>
-                ) : (
-                  <p className="user-password-notice organization-plan-notice">
-                    A organização-filha herdará automaticamente o plano da organização-mãe.
-                  </p>
-                )}
+                ) : null}
                 {organizationCreateError && (
                   <p className="form-error">{organizationCreateError}</p>
                 )}
@@ -9687,7 +9835,10 @@ export default function Dashboard() {
               <label>
                 Papel *
                 <span className="user-role-control">
-                  <select name="role" required defaultValue="viewer">
+                  <select name="role" required value={userCreateRole} onChange={(event) => {
+                    setUserCreateRole(event.target.value);
+                    setUserCreateDeviceIds([]);
+                  }}>
                     <option value="owner">Admin</option>
                     <option value="manager">Gestor</option>
                     <option value="dispatcher">Operador</option>
@@ -9700,15 +9851,26 @@ export default function Dashboard() {
               </label>
               {accessRoleCode === "developer" && (
                 <label>
-                  Organização *
-                  <select name="organizationId" required defaultValue="">
-                    <option value="" disabled>Escolha uma organização</option>
+                  Organização {userCreateRole !== "owner" && "*"}
+                  <select name="organizationId" required={userCreateRole !== "owner"} value={userCreateOrganizationId}
+                    onChange={(event) => { setUserCreateOrganizationId(event.target.value); setUserCreateDeviceIds([]); }}>
+                    <option value="">{userCreateRole === "owner" ? "Criar organização automaticamente" : "Escolha uma organização"}</option>
                     {organizations.map((organization) => (
                       <option key={organization.id} value={organization.id}>
                         {organization.name}
                       </option>
                     ))}
                   </select>
+                </label>
+              )}
+              {accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId && (
+                <label>Plano ativo *
+                  <select name="planId" required defaultValue="" disabled={planOptionsLoading || Boolean(planOptionsError) || !activePlanOptions.length}>
+                    <option value="" disabled>{planOptionsLoading ? "A carregar planos…" : planOptionsError ? "Planos indisponíveis" : "Escolha um plano ativo"}</option>
+                    {activePlanOptions.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}</option>)}
+                  </select>
+                  <span>A organização será criada automaticamente com o nome do Admin. Atribua veículos depois da criação.</span>
+                  {planOptionsError && <button type="button" className="inline-retry-button" onClick={() => setPlanOptionsRefreshVersion((version) => version + 1)}>Tentar novamente</button>}
                 </label>
               )}
               <label>
@@ -9733,7 +9895,7 @@ export default function Dashboard() {
                   autoComplete="new-password"
                 />
               </label>
-              <fieldset className="user-device-picker">
+              <fieldset className="user-device-picker" disabled={accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId}>
                 <legend>
                   Veículos atribuídos
                   <InfoTip label="Sobre veículos atribuídos">
@@ -9785,12 +9947,19 @@ export default function Dashboard() {
                 >
                   Cancelar
                 </button>
-                <button type="submit" className="primary-button" disabled={userCreateSaving}>
+                <button type="submit" className="primary-button" disabled={userCreateSaving ||
+                  (accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId &&
+                    (planOptionsLoading || Boolean(planOptionsError) || !activePlanOptions.length))}>
                   {userCreateSaving ? "Criando…" : "Criar utilizador"}
                 </button>
               </div>
             </form>
         </Drawer>
+      )}
+      {rolePresetsOpen && activeSection === "users" && effectivePermissions.includes("users.manage") &&
+        (accessRoleCode === "owner" || accessRoleCode === "developer") && (
+        <RolePresets role={accessRoleCode} organizations={organizations} options={userPermissionOptions.filter(([permission]) => permission !== "engine.remote_command")}
+          onClose={() => setRolePresetsOpen(false)} />
       )}
       <ConfirmDialog
         open={Boolean(remoteCommandRequest)}
