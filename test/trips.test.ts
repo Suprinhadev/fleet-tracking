@@ -1,9 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildTripReportCsv,
   normalizeTripReports,
   summarizeTripReports,
 } from "../web/lib/trips.js";
+import { formatDuration } from "../web/lib/units.js";
+
+test("formats long trip durations without changing short durations", () => {
+  assert.equal(formatDuration(9517 * 60_000), "6 d 14 h");
+  assert.equal(formatDuration(500 * 60_000), "8 h 20 min");
+  assert.equal(formatDuration(10 * 60_000), "10 min");
+});
+
+test("CSV distinguishes empty and failed vehicles and escapes spreadsheet formulas", () => {
+  const trips = normalizeTripReports([{
+    deviceId: 1, startTime: "2026-03-01T10:00:00Z", endTime: "2026-03-01T11:00:00Z",
+    distance: 1000, duration: 3600000, averageSpeed: 1, maxSpeed: 2,
+  }]);
+  const csv = buildTripReportCsv({
+    deviceName: '=Viatura "Norte"', plate: "+001", period: "Hoje", trips,
+    vehicles: [
+      { id: 1, name: '=Viatura "Norte"', plate: "+001" },
+      { id: 2, name: "Sem viagens", plate: "002" },
+      { id: 3, name: "Falhou", failed: true },
+    ],
+  });
+  assert.match(csv, /"'=Viatura ""Norte""","'\+001",1,0,1,"Disponível"/);
+  assert.match(csv, /"Sem viagens","002",0,0,0,"Disponível"/);
+  assert.match(csv, /"Falhou","—",,,,"Dados indisponíveis"/);
+  assert.match(csv, /totais são parciais/);
+  assert.match(csv, /"Veículo","Matrícula","Início \(ISO\)"/);
+});
 
 test("normalizes Traccar report speeds from knots to km/h", () => {
   const [trip] = normalizeTripReports([{

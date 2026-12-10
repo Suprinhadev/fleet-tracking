@@ -9,6 +9,7 @@ import {
   BatteryWarning,
   Bell,
   Bike,
+  Building2,
   Bus,
   BusFront,
   CarFront,
@@ -19,19 +20,22 @@ import {
   Eye,
   EyeOff,
   Gauge,
-  Home,
   Info,
+  LayoutDashboard,
   LogOut,
+  Map as MapIcon,
   MapPinned,
   Menu,
   Navigation,
   Pause,
+  Pentagon,
   Play,
   Power,
   Printer,
   RotateCcw,
   Route,
   Search,
+  ScrollText,
   Settings,
   ShieldCheck,
   Truck,
@@ -83,7 +87,7 @@ import {
 import { hasConfirmedSpeedLimit } from "../lib/speed-limit-response";
 import { parseRolePresets, type RolePreset } from "../lib/role-presets";
 import { mergeDeviceUpdates } from "../lib/device-updates";
-import { knotsToKilometersPerHour } from "../lib/units";
+import { formatDuration, knotsToKilometersPerHour } from "../lib/units";
 import VehicleQuickDetails, {
   type VehicleDisplayState,
   type VehicleTechnicalField,
@@ -995,7 +999,13 @@ export default function Dashboard() {
   const [trips, setTrips] = useState<TripReport[]>([]);
   const [tripDeviceIds, setTripDeviceIds] = useState<number[] | null>(null);
   const [tripPickerOpen, setTripPickerOpen] = useState(false);
+  const [tripSelectionLimitWarning, setTripSelectionLimitWarning] = useState(false);
   const tripPickerRef = useRef<HTMLDetailsElement>(null);
+  const [tripExportOpen, setTripExportOpen] = useState(false);
+  const tripExportRef = useRef<HTMLDetailsElement>(null);
+  const [tripSummaryOpen, setTripSummaryOpen] = useState(false);
+  const tripSummaryTriggerRef = useRef<HTMLButtonElement>(null);
+  const tripSummaryContentRef = useRef<HTMLDivElement>(null);
   const selectedTripDeviceIds = useMemo(() => {
     const visibleIds = new Set(devices.map((device) => device.id));
     return tripDeviceIds === null ? [...visibleIds] : tripDeviceIds.filter((id) => visibleIds.has(id));
@@ -1785,6 +1795,38 @@ export default function Dashboard() {
       document.removeEventListener("touchstart", closeOnOutside);
     };
   }, [tripPickerOpen]);
+
+  useEffect(() => {
+    if (!tripExportOpen) return;
+    const closeOnOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !tripExportRef.current?.contains(event.target)) {
+        setTripExportOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setTripExportOpen(false);
+        tripExportRef.current?.querySelector("summary")?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", closeOnOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [tripExportOpen]);
+
+  useEffect(() => {
+    if (tripSummaryOpen) tripSummaryContentRef.current?.focus();
+  }, [tripSummaryOpen]);
+
+  useEffect(() => {
+    if (activeSection !== "trips") {
+      setTripExportOpen(false);
+      setTripSummaryOpen(false);
+    }
+  }, [activeSection]);
 
   useEffect(() => {
     const closeOnOutsidePointer = (event: PointerEvent) => {
@@ -4121,6 +4163,10 @@ export default function Dashboard() {
       vehicleProfileTab === "trips" &&
       hasAccess("trips.view"),
     );
+    if (activeSection === "trips" && selectedTripDeviceIds.length === 0) {
+      clearTripReport();
+      return;
+    }
     if (
       (activeSection === "trips" || profileTripsVisible) &&
       sessionReady &&
@@ -5200,6 +5246,7 @@ export default function Dashboard() {
     Boolean(mapSearchTerm);
   function focusMapVehicle(device: Device) {
     const position = positionsByDevice.get(device.id);
+    setSelectedDeviceId(device.id);
     if (!position || !isValidCoordinates(position.latitude, position.longitude)) {
       showFeedback(
         "info",
@@ -5207,7 +5254,6 @@ export default function Dashboard() {
       );
       return;
     }
-    setSelectedDeviceId(device.id);
     setMapFocusRequest((request) => request + 1);
   }
 
@@ -5248,6 +5294,10 @@ export default function Dashboard() {
     const csv = buildTripReportCsv({
       deviceName: reportDevice?.name || "Veículo",
       plate: reportDevice?.plate,
+      vehicles: tripReportDeviceIds.map((id) => {
+        const device = devices.find((item) => item.id === id);
+        return { id, name: device?.name || `Veículo ${id}`, plate: device?.plate, failed: tripFailedIds.includes(id) };
+      }),
       period: tripReportPeriodLabel,
       trips,
       selectedTrip,
@@ -5257,7 +5307,7 @@ export default function Dashboard() {
       type: "text/csv;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
-    const vehicleFileName = (reportDevice?.name || "veiculo")
+    const vehicleFileName = (tripReportDeviceIds.length > 1 ? "frota" : reportDevice?.name || "veiculo")
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
@@ -5725,13 +5775,14 @@ export default function Dashboard() {
           </button>
         </div>
         <nav>
+          {(canOpenSection("overview") || hasAccess("map.view") || hasAccess("trips.view") || hasAccess("alerts.view")) && <span className="nav-section-title">Operação</span>}
           {canOpenSection("overview") && (
             <button
               className={`nav-item ${activeSection === "overview" ? "active" : ""}`}
               onClick={() => navigateToSection("overview")}
               aria-current={activeSection === "overview" ? "page" : undefined}
             >
-              <Home size={18} />Visão geral
+              <LayoutDashboard size={18} />Visão geral
             </button>
           )}
           {hasAccess("map.view") && <button
@@ -5739,35 +5790,29 @@ export default function Dashboard() {
             onClick={() => navigateToSection("map")}
             aria-current={activeSection === "map" ? "page" : undefined}
           >
-            <MapPinned size={18} />Mapa
-          </button>}
-          {hasAccess("vehicles.view") && <button
-            className={`nav-item ${activeSection === "vehicles" ? "active" : ""}`}
-            onClick={() => navigateToSection("vehicles")}
-            aria-current={activeSection === "vehicles" ? "page" : undefined}
-          >
-            <Navigation size={18} />Veículos
+            <MapIcon size={18} />Mapa
           </button>}
           {hasAccess("trips.view") && <button
             className={`nav-item ${activeSection === "trips" ? "active" : ""}`}
             onClick={() => navigateToSection("trips")}
             aria-current={activeSection === "trips" ? "page" : undefined}
           >
-            <Activity size={18} />Viagens
+            <Route size={18} />Viagens
           </button>}
           {hasAccess("alerts.view") && <button
             className={`nav-item ${activeSection === "alerts" ? "active" : ""}`}
             onClick={() => navigateToSection("alerts")}
             aria-current={activeSection === "alerts" ? "page" : undefined}
           >
-            <CircleGauge size={18} />Alertas
+            <Bell size={18} />Alertas
           </button>}
-          {hasAccess("users.manage") && <button
-            className={`nav-item ${activeSection === "users" ? "active" : ""}`}
-            onClick={() => navigateToSection("users")}
-            aria-current={activeSection === "users" ? "page" : undefined}
+          {(hasAccess("vehicles.view") || hasAccess("geofences.view")) && <span className="nav-section-title">Frota</span>}
+          {hasAccess("vehicles.view") && <button
+            className={`nav-item ${activeSection === "vehicles" ? "active" : ""}`}
+            onClick={() => navigateToSection("vehicles")}
+            aria-current={activeSection === "vehicles" ? "page" : undefined}
           >
-            <Users size={18} />Utilizadores
+            <Truck size={18} />Veículos
           </button>}
           {hasAccess("geofences.view") && <button
             className={`nav-item ${activeSection === "geofences" ? "active" : ""}`}
@@ -5777,7 +5822,22 @@ export default function Dashboard() {
               navigateToSection("geofences");
             }}
           >
-            <MapPinned size={18} />Geocercas
+            <Pentagon size={18} />Geocercas
+          </button>}
+          {(hasAccess("users.manage") || hasAccess("audit.view") || accessRoleCode === "developer") && <span className="nav-section-title">Administração</span>}
+          {hasAccess("users.manage") && <button
+            className={`nav-item ${activeSection === "users" && usersActiveTab === "users" ? "active" : ""}`}
+            onClick={() => { navigateToSection("users"); setUsersActiveTab("users"); }}
+            aria-current={activeSection === "users" && usersActiveTab === "users" ? "page" : undefined}
+          >
+            <Users size={18} />Utilizadores
+          </button>}
+          {hasAccess("users.manage") && (accessRoleCode === "developer" || accessRoleCode === "owner") && <button
+            className={`nav-item ${activeSection === "users" && usersActiveTab === "organizations" ? "active" : ""}`}
+            onClick={() => { navigateToSection("users"); setUsersActiveTab("organizations"); }}
+            aria-current={activeSection === "users" && usersActiveTab === "organizations" ? "page" : undefined}
+          >
+            <Building2 size={18} />Organizações
           </button>}
           {hasAccess("audit.view") && (
             <button
@@ -5785,7 +5845,7 @@ export default function Dashboard() {
               onClick={() => navigateToSection("audit")}
               aria-current={activeSection === "audit" ? "page" : undefined}
             >
-              <ShieldCheck size={18} />Auditoria
+              <ScrollText size={18} />Auditoria
             </button>
           )}
           {accessRoleCode === "developer" && (
@@ -5965,7 +6025,6 @@ export default function Dashboard() {
 
         <section className="content">
           <PageHeader
-            eyebrow={activeSection === "overview" ? "" : "CENTRO DE OPERAÇÕES"}
             title={pageTitle}
             description={pageDescription}
             status={(
@@ -5995,6 +6054,38 @@ export default function Dashboard() {
                   ))}
                 </select>
               </label>
+            ) : activeSection === "trips" ? (
+              <div className="trip-header-actions">
+              <button type="button" className="secondary-button trip-summary-trigger"
+                ref={tripSummaryTriggerRef} onClick={() => setTripSummaryOpen(true)}>
+                Resumo
+              </button>
+              {(hasAccess("trips.export") || hasAccess("reports.export")) && (
+              <details ref={tripExportRef} className="trip-export-actions" open={tripExportOpen}
+                onToggle={(event) => setTripExportOpen(event.currentTarget.open)}>
+                <summary className="primary-button"><Download size={16} aria-hidden="true" /> Exportar <ChevronDown size={16} aria-hidden="true" /></summary>
+                <div className="trip-export-menu" aria-label="Exportar relatório">
+                {tripsLoading ? <p>A carregar viagens…</p> : tripsLoadError ? (
+                  <p>Relatório indisponível.</p>
+                ) : trips.length === 0 ? <p>Sem viagens para exportar.</p> : null}
+                {hasAccess("trips.export") && (
+                  <button type="button" title="Descarregar relatório CSV"
+                    disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
+                    onClick={() => { setTripExportOpen(false); tripExportRef.current?.querySelector("summary")?.focus(); downloadTripReportCsv(); }}>
+                    <Download size={14} aria-hidden="true" /> CSV
+                  </button>
+                )}
+                {hasAccess("reports.export") && (
+                  <button type="button" title="Imprimir ou guardar como PDF"
+                    disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
+                    onClick={() => { setTripExportOpen(false); tripExportRef.current?.querySelector("summary")?.focus(); printTripReport(); }}>
+                    <Printer size={14} aria-hidden="true" /> PDF
+                  </button>
+                )}
+                </div>
+              </details>
+              )}
+              </div>
             ) : activeSection === "vehicles" && hasAccess("vehicles.create") ? (
               <button
                 type="button"
@@ -6119,6 +6210,117 @@ export default function Dashboard() {
               />
             </div>
           ) : activeSection === "trips" ? (
+            <>
+            <div className="trips-toolbar">
+              <details ref={tripPickerRef} className="trip-device-picker" open={tripPickerOpen}
+                onToggle={(event) => {
+                  setTripPickerOpen(event.currentTarget.open);
+                  if (event.currentTarget.open) setTripSelectionLimitWarning(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    setTripPickerOpen(false);
+                    event.currentTarget.querySelector("summary")?.focus();
+                  }
+                }}>
+                <summary className="secondary-button">
+                  Veículos selecionados ({selectedTripDeviceIds.length})
+                  <ChevronDown size={16} aria-hidden="true" />
+                </summary>
+                <div className="trip-device-menu">
+                  <button type="button" className="secondary-button"
+                    disabled={devices.length === 0}
+                    onClick={() => {
+                      setTripDeviceIds(devices.map((device) => device.id));
+                      setTripSelectionLimitWarning(devices.length > 50);
+                    }}>
+                    Selecionar todos
+                  </button>
+                  <button type="button" className="secondary-button"
+                    onClick={() => { setTripDeviceIds([]); setTripSelectionLimitWarning(false); }}>
+                    Desselecionar todos
+                  </button>
+                  {tripSelectionLimitWarning && (
+                    <p className="section-note" role="status">Limite: 50 veículos por relatório.</p>
+                  )}
+                  <div className="trip-device-options">
+                    {devices.map((device) => (
+                      <label className="geofence-vehicle-option" key={device.id}>
+                        <input type="checkbox" checked={selectedTripDeviceSet.has(device.id)}
+                          onChange={(event) => {
+                            if (event.target.checked && selectedTripDeviceIds.length >= 50) {
+                              setTripSelectionLimitWarning(true);
+                              return;
+                            }
+                            setTripSelectionLimitWarning(false);
+                            setTripDeviceIds(event.target.checked
+                              ? [...selectedTripDeviceIds, device.id] : selectedTripDeviceIds.filter((id) => id !== device.id));
+                          }} />
+                        <span><strong>{device.plate || device.name}</strong></span>
+                      </label>
+                    ))}
+                  </div>
+                  <button type="button" className="primary-button" disabled={tripsLoading}
+                    onClick={() => { setTripPickerOpen(false); void loadTrips(); }}>Aplicar veículos</button>
+                </div>
+              </details>
+              <div className="period-tabs">
+                <button className={tripPeriod === "today" ? "active" : ""}
+                  onClick={() => { setTripPeriod("today"); replaceDashboardLocation({ section: "trips", period: "today" }); }}>
+                  Hoje
+                </button>
+                {hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays >= 7) && (
+                  <button className={tripPeriod === "week" ? "active" : ""}
+                    onClick={() => { setTripPeriod("week"); replaceDashboardLocation({ section: "trips" }); }}>7 dias</button>
+                )}
+                {hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays >= tripMonthPlaybackDays) && (
+                  <button className={tripPeriod === "month" ? "active" : ""}
+                    onClick={() => { setTripPeriod("month"); replaceDashboardLocation({ section: "trips" }); }}>Mês</button>
+                )}
+                {hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays > 0) && (
+                  <button className={tripPeriod === "custom" ? "active" : ""}
+                    onClick={() => { setTripPeriod("custom"); replaceDashboardLocation({ section: "trips" }); }}>Personalizado</button>
+                )}
+              </div>
+              {tripPeriod === "custom" && (
+                <div className="custom-period">
+                  <label>De<input type="date" min={playbackMinDate || undefined} max={todayDate}
+                    value={customFrom} onChange={(event) => setCustomFrom(event.target.value)} /></label>
+                  <label>Até<input type="date" min={playbackMinDate || undefined} max={todayDate}
+                    value={customTo} onChange={(event) => setCustomTo(event.target.value)} /></label>
+                  <button type="button" className="apply-period" onClick={() => void loadTrips()}>Aplicar período</button>
+                </div>
+              )}
+            </div>
+            {tripSummaryOpen && createPortal(
+              <Drawer open title="Resumo por veículo" closeLabel="Fechar resumo" className="trip-summary-modal"
+                backdropClassName="trip-summary-backdrop"
+                onClose={() => { setTripSummaryOpen(false); tripSummaryTriggerRef.current?.focus(); }}>
+                <div className="trip-summary-content" ref={tripSummaryContentRef} tabIndex={-1}>
+                  <p className="trip-summary-period">{tripReportPeriodLabel}</p>
+                  {tripsLoading ? <p>A carregar resumo…</p> : tripsLoadError ? (
+                    <p className="form-error" role="alert">{tripsLoadError}</p>
+                  ) : tripReportDeviceIds.length === 0 ? (
+                    <p>Não há relatório carregado.</p>
+                  ) : (
+                    <ul className="trip-summary-list">
+                      {tripReportDeviceIds.map((id) => {
+                        const device = devices.find((item) => item.id === id);
+                        const summary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
+                        return (
+                          <li key={id}>
+                            <strong>{device?.name || `Veículo ${id}`}</strong>
+                            {tripFailedIds.includes(id) ? <span>Dados indisponíveis</span> : (
+                              <span>{summary.validCount} viagens · {summary.distanceKm.toFixed(2)} km</span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </Drawer>, document.body
+            )}
             <div className="metrics trips-metrics">
               <KpiCard
                 icon={<Activity size={18} />}
@@ -6135,13 +6337,13 @@ export default function Dashboard() {
                 icon={<Clock3 size={18} />}
                 label="Tempo em movimento"
                 value={tripsLoading ? "Carregando" : tripsLoadError || !tripReportDeviceIds.length
-                  ? "—" : `${Math.round(tripSummary.durationMs / 60000)} min`}
+                  ? "—" : formatDuration(Math.round(tripSummary.durationMs / 60000) * 60000)}
               />
               <KpiCard
                 icon={<Clock3 size={18} />}
                 label="Tempo parado"
                 value={tripsLoading ? "Carregando" : tripStopDuration === null
-                  ? "—" : `${Math.round(tripStopDuration / 60000)} min`}
+                  ? "—" : formatDuration(Math.round(tripStopDuration / 60000) * 60000)}
                 note={!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 0 && tripStopDuration === null
                   ? "Dados incompletos" : undefined}
               />
@@ -6176,6 +6378,7 @@ export default function Dashboard() {
                   : `${tripSummary.maxSpeedKmh.toFixed(1)} km/h`}
               />
             </div>
+            </>
           ) : activeSection === "alerts" ? (
             <div className="metrics">
               <KpiCard
@@ -6380,7 +6583,6 @@ export default function Dashboard() {
                             ? "A actualizar o relatório"
                             : (
                               <>
-                                {overviewScopeLabel} ·{" "}
                                 <a
                                   className="dashboard-mini-link"
                                   {...getDashboardMiniLinkProps({
@@ -6427,8 +6629,7 @@ export default function Dashboard() {
                       <section className="overview-panel">
                         <header className="overview-panel-heading">
                           <div>
-                            <p className="eyebrow">ESTADO ATUAL</p>
-                            <h3>Estado da frota</h3>
+                            <p className="eyebrow" role="heading" aria-level={3}>ESTADO ATUAL</p>
                           </div>
                           <button
                             type="button"
@@ -6494,7 +6695,6 @@ export default function Dashboard() {
                             <div>
                               <p className="eyebrow">HOJE · PT-MZ</p>
                               <h3>Viagens recentes</h3>
-                              <small className="overview-panel-caption">{overviewScopeLabel}</small>
                             </div>
                             <button
                               type="button"
@@ -6555,7 +6755,6 @@ export default function Dashboard() {
                     <h2 className="overview-attention-heading" id="overview-attention-heading">
                       Precisam de atenção
                     </h2>
-                    <small className="overview-section-scope">{overviewScopeLabel}</small>
                     <button
                       type="button"
                       className="overview-link"
@@ -6614,7 +6813,6 @@ export default function Dashboard() {
                 <section className="overview-section" aria-labelledby="overview-alerts-heading">
                   <div className="overview-section-heading overview-section-heading-action">
                     <h2 id="overview-alerts-heading">Alertas da frota</h2>
-                    <small className="overview-section-scope">{overviewScopeLabel}</small>
                     <button
                       type="button"
                       className="overview-link"
@@ -7430,125 +7628,6 @@ export default function Dashboard() {
           ) : activeSection === "trips" ? (
             <div className="trips-layout">
               <aside className="trips-filters">
-                <details ref={tripPickerRef} className="trip-device-picker" open={tripPickerOpen}
-                  onToggle={(event) => setTripPickerOpen(event.currentTarget.open)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape") {
-                      setTripPickerOpen(false);
-                      event.currentTarget.querySelector("summary")?.focus();
-                    }
-                  }}>
-                  <summary className="secondary-button">
-                    Veículos do relatório: {selectedTripDeviceIds.length} selecionado(s)
-                    <ChevronDown size={16} aria-hidden="true" />
-                  </summary>
-                  <div className="trip-device-menu">
-                  <p className="section-note">Selecione até 50 veículos.</p>
-                  <button type="button" className="secondary-button"
-                    disabled={devices.length === 0}
-                    onClick={() => setTripDeviceIds(devices.map((device) => device.id))}>
-                    Selecionar todos
-                  </button>
-                  <button type="button" className="secondary-button"
-                    onClick={() => setTripDeviceIds([])}>
-                    Desselecionar todos
-                  </button>
-                  {devices.length > 50 && <p className="section-note">Mais de 50 veículos visíveis: selecione até 50.</p>}
-                  <div className="trip-device-options">
-                    {devices.map((device) => {
-                      return <label className="geofence-vehicle-option" key={device.id}>
-                        <input type="checkbox" checked={selectedTripDeviceSet.has(device.id)}
-                          disabled={!selectedTripDeviceSet.has(device.id) && selectedTripDeviceIds.length >= 50}
-                          onChange={(event) => setTripDeviceIds(event.target.checked
-                            ? [...selectedTripDeviceIds, device.id] : selectedTripDeviceIds.filter((id) => id !== device.id))} />
-                        <span><strong>{device.plate || device.name}</strong></span>
-                      </label>;
-                    })}
-                  </div>
-                  <button type="button" className="primary-button" disabled={tripsLoading}
-                    onClick={() => { setTripPickerOpen(false); void loadTrips(); }}>Aplicar veículos</button>
-                  </div>
-                </details>
-                <div className="period-tabs">
-                  <button
-                    className={tripPeriod === "today" ? "active" : ""}
-                    onClick={() => {
-                      setTripPeriod("today");
-                      replaceDashboardLocation({
-                        section: "trips",
-                        period: "today",
-                      });
-                    }}
-                  >
-                    Hoje
-                  </button>
-                  {hasAccess("playback.view") &&
-                    (unlimitedTripHistory || playbackMaxDays >= 7) && (
-                    <button
-                      className={tripPeriod === "week" ? "active" : ""}
-                      onClick={() => {
-                        setTripPeriod("week");
-                        replaceDashboardLocation({ section: "trips" });
-                      }}
-                    >
-                      7 dias
-                    </button>
-                  )}
-                  {hasAccess("playback.view") &&
-                    (unlimitedTripHistory ||
-                      playbackMaxDays >= tripMonthPlaybackDays) && (
-                    <button
-                      className={tripPeriod === "month" ? "active" : ""}
-                      onClick={() => {
-                        setTripPeriod("month");
-                        replaceDashboardLocation({ section: "trips" });
-                      }}
-                    >
-                      Mês
-                    </button>
-                  )}
-                  {hasAccess("playback.view") &&
-                    (unlimitedTripHistory || playbackMaxDays > 0) && (
-                    <button
-                      className={tripPeriod === "custom" ? "active" : ""}
-                      onClick={() => {
-                        setTripPeriod("custom");
-                        replaceDashboardLocation({ section: "trips" });
-                      }}
-                    >
-                      Personalizado
-                    </button>
-                  )}
-                </div>
-
-                {tripPeriod === "custom" && (
-                  <div className="custom-period">
-                    <label>
-                      De
-                      <input
-                        type="date"
-                        min={playbackMinDate || undefined}
-                        max={todayDate}
-                        value={customFrom}
-                        onChange={(event) => setCustomFrom(event.target.value)}
-                      />
-                    </label>
-                    <label>
-                      Até
-                      <input
-                        type="date"
-                        min={playbackMinDate || undefined}
-                        max={todayDate}
-                        value={customTo}
-                        onChange={(event) => setCustomTo(event.target.value)}
-                      />
-                    </label>
-                    <button type="button" className="apply-period" onClick={() => void loadTrips()}>
-                      Aplicar período
-                    </button>
-                  </div>
-                )}
-
                 <div className="trip-list">
                   {!tripsLoading && tripsLoadError && <p className="form-error" role="alert">{tripsLoadError}</p>}
                   {!tripsLoading && !tripsLoadError && tripFailedIds.length > 0 && (
@@ -7556,41 +7635,6 @@ export default function Dashboard() {
                       Não foi possível obter viagens de: {tripFailedIds.map((id) => devices.find((device) => device.id === id)?.name || `Veículo ${id}`).join(", ")}. Os totais são parciais.
                     </p>
                   )}
-                  {!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 1 && (
-                    <div aria-label="Resumo por veículo">
-                        {tripReportDeviceIds.filter((id) => !tripFailedIds.includes(id)).map((id) => {
-                          const summary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
-                          return <p key={id}><strong>{devices.find((device) => device.id === id)?.name || `Veículo ${id}`}</strong>: {summary.validCount} viagens · {summary.distanceKm.toFixed(2)} km</p>;
-                        })}
-                    </div>
-                  )}
-                  {(hasAccess("trips.export") || hasAccess("reports.export")) && (
-                    <div className="trip-export-actions" aria-label="Exportar relatório">
-                      {hasAccess("trips.export") && (
-                        <button
-                          type="button"
-                          title="Descarregar relatório CSV"
-                          disabled={tripsLoading || trips.length === 0 || tripReportDeviceIds.length > 1}
-                          onClick={downloadTripReportCsv}
-                        >
-                          <Download size={14} aria-hidden="true" />
-                          CSV
-                        </button>
-                      )}
-                      {hasAccess("reports.export") && (
-                        <button
-                          type="button"
-                          title="Imprimir ou guardar como PDF"
-                          disabled={tripsLoading || trips.length === 0 || tripReportDeviceIds.length > 1}
-                          onClick={printTripReport}
-                        >
-                          <Printer size={14} aria-hidden="true" />
-                          PDF
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {tripReportDeviceIds.length > 1 && <p className="section-note">A exportação está disponível para relatórios de um veículo.</p>}
                   {tripsLoading && <p className="trip-empty">Carregando viagens…</p>}
                   {!tripsLoading && !tripsLoadError && trips.length === 0 && tripFailedIds.length === 0 && (
                     <EmptyState
@@ -7633,9 +7677,11 @@ export default function Dashboard() {
                             className="trip-item trip-item-invalid"
                             aria-label="Viagem com dados inconsistentes"
                           >
-                            <strong>{timeLabel}</strong>
-                            {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
-                            <span>Dados inválidos</span>
+                            <span className="trip-item-heading">
+                              <strong>{timeLabel}</strong>
+                              {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
+                              <b>Dados inválidos</b>
+                            </span>
                             <small>{trip.issue}</small>
                           </article>
                         );
@@ -7647,9 +7693,11 @@ export default function Dashboard() {
                           className={`trip-item ${selectedTrip === trip ? "selected" : ""}`}
                           onClick={() => void openTrip(trip)}
                         >
-                          <strong>{timeLabel}</strong>
-                          {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
-                          <span>{((trip.distanceMeters ?? 0) / 1000).toFixed(2)} km</span>
+                          <span className="trip-item-heading">
+                            <strong>{timeLabel}</strong>
+                            {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
+                            <b>{((trip.distanceMeters ?? 0) / 1000).toFixed(2)} km</b>
+                          </span>
                           <small>
                             Média {trip.averageSpeedKmh?.toFixed(1) ?? "—"} km/h · Máx.{" "}
                             {trip.maxSpeedKmh?.toFixed(1) ?? "—"} km/h
@@ -7816,20 +7864,27 @@ export default function Dashboard() {
                   showVehicleMarker={Boolean(selectedTrip && tripPlaybackPoint)}
                 />
               </section>
-              {hasAccess("reports.export") && !tripsLoading && trips.length > 0 && tripReportDeviceIds.length <= 1 && (
+              {hasAccess("reports.export") && !tripsLoading && trips.length > 0 && (
                 <section className="trip-print-report">
+                  <table className="trip-print-page">
+                    <thead aria-hidden="true"><tr><td /></tr></thead>
+                    <tfoot aria-hidden="true"><tr><td /></tr></tfoot>
+                    <tbody><tr><td>
                   <header>
                     <div>
-                      <p>FLEET TRACKING</p>
+                      <img src="/aiconnect-logo.webp" alt="Ai Connect" className="trip-print-logo" />
                       <h1>Relatório de viagens</h1>
                     </div>
                     <small>Gerado em {new Date().toLocaleString("pt-MZ")}</small>
                   </header>
-                  <p>
-                    <strong>Veículo:</strong> {devices.find((device) => device.id === tripReportDeviceIds[0])?.name || "Veículo"}
-                    {devices.find((device) => device.id === tripReportDeviceIds[0])?.plate ? ` · Matrícula ${devices.find((device) => device.id === tripReportDeviceIds[0])?.plate}` : ""}
-                  </p>
+                  {tripReportDeviceIds.length === 1 && (
+                    <p>
+                      <strong>Veículo:</strong> {devices.find((device) => device.id === tripReportDeviceIds[0])?.name || "Veículo"}
+                      {devices.find((device) => device.id === tripReportDeviceIds[0])?.plate ? ` · Matrícula ${devices.find((device) => device.id === tripReportDeviceIds[0])?.plate}` : ""}
+                    </p>
+                  )}
                   <p><strong>Período:</strong> {tripReportPeriodLabel}</p>
+                  {tripFailedIds.length > 0 && <p className="trip-print-warning">Dados incompletos; os totais são parciais.</p>}
                   <div className="trip-print-summary">
                     <div><span>Viagens válidas</span><strong>{tripSummary.validCount}</strong></div>
                     <div><span>Viagens inválidas</span><strong>{tripSummary.invalidCount}</strong></div>
@@ -7851,11 +7906,36 @@ export default function Dashboard() {
                       </strong>
                     </div>
                   </div>
+                  {tripReportDeviceIds.length > 1 && (
+                    <>
+                      <h2>Resumo por veículo</h2>
+                      <table>
+                        <thead><tr><th>Veículo / Matrícula</th><th>Viagens válidas</th><th>Viagens inválidas</th><th>Distância</th><th>Estado</th></tr></thead>
+                        <tbody>
+                          {tripReportDeviceIds.map((id) => {
+                            const device = devices.find((item) => item.id === id);
+                            const vehicleSummary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
+                            const failed = tripFailedIds.includes(id);
+                            return (
+                              <tr key={id}>
+                                <td>{device?.name || `Veículo ${id}`}{device?.plate ? ` · ${device.plate}` : ""}</td>
+                                <td>{failed ? "—" : vehicleSummary.validCount}</td>
+                                <td>{failed ? "—" : vehicleSummary.invalidCount}</td>
+                                <td>{failed ? "—" : `${vehicleSummary.distanceKm.toFixed(2)} km`}</td>
+                                <td>{failed ? "Dados indisponíveis" : "Disponível"}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </>
+                  )}
                   <h2>Viagens do período</h2>
                   <ResponsiveTable label="Relatório de viagens">
                     <table>
                       <thead>
                         <tr>
+                          <th>Veículo / Matrícula</th>
                           <th>Início</th>
                           <th>Fim</th>
                           <th>Duração</th>
@@ -7868,6 +7948,10 @@ export default function Dashboard() {
                       <tbody>
                         {trips.map((trip, index) => (
                           <tr key={`${trip.deviceId}-${trip.startTime}-${index}`}>
+                            <td>
+                              {devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}
+                              {devices.find((device) => device.id === trip.deviceId)?.plate ? ` · ${devices.find((device) => device.id === trip.deviceId)?.plate}` : ""}
+                            </td>
                             <td>{formatReportDateTime(trip.startTime)}</td>
                             <td>{formatReportDateTime(trip.endTime)}</td>
                             <td>
@@ -7898,7 +7982,7 @@ export default function Dashboard() {
                   </ResponsiveTable>
                   {selectedTrip && (
                     <>
-                      <h2>Paragens da viagem de {formatReportDateTime(selectedTrip.startTime)}</h2>
+                      <h2>Paragens da viagem de {devices.find((device) => device.id === selectedTrip.deviceId)?.name || `Veículo ${selectedTrip.deviceId}`} · {formatReportDateTime(selectedTrip.startTime)}</h2>
                       {tripStops.length > 0 ? (
                         <ResponsiveTable label="Paragens da viagem">
                           <table>
@@ -7933,6 +8017,8 @@ export default function Dashboard() {
                   <footer>
                     Dados de viagens fornecidos pelo Traccar. Os totais excluem viagens inválidas.
                   </footer>
+                    </td></tr></tbody>
+                  </table>
                 </section>
               )}
             </div>
@@ -8263,11 +8349,17 @@ export default function Dashboard() {
                   )}
                 />
               ) : (
-                <div className="alert-list">
+                <div className="alert-list alert-event-list">
                   {filteredAlerts.map((alert) => {
                     const device = devices.find((item) => item.id === alert.device_id);
+                    const category = getOverviewAlertCategory(alert);
+                    const AlertIcon = category === "overspeed" ? CircleGauge
+                      : category === "geofence" ? Pentagon
+                        : category === "batteryOrOffline" ? BatteryWarning
+                          : category === "ignition" ? Power : Bell;
                     return (
                       <article className="alert-card" key={alert.event_id}>
+                        <span className="alert-event-icon"><AlertIcon size={18} aria-hidden="true" /></span>
                         <div className="alert-main">
                           <strong>{alertTypeLabels.get(alert.type) || alert.type}</strong>
                           <span>
@@ -9186,7 +9278,7 @@ export default function Dashboard() {
                         ? "Sem posições GPS válidas"
                         : "Sem veículos disponíveis"}
                   </p>
-                  <h2>{selectedDevice?.plate || selectedDevice?.name || "Mapa da frota"}</h2>
+                  <h2>Mapa da frota</h2>
                 </div>
                 <span
                   className={`status ${selectedDevice
@@ -9379,6 +9471,7 @@ export default function Dashboard() {
                           </span>
                           <span className="device-card-copy">
                             <strong>{device.name}</strong>
+                            {selectedDevice?.id === device.id && <span className="device-selected-label">Selecionado</span>}
                             <span className={!device.plate ? "no-plate" : ""}>
                               {device.plate || "Sem matrícula"}
                             </span>

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const planId = "22222222-2222-4222-8222-222222222222";
@@ -23,7 +24,7 @@ async function setup(page: Page, role: "owner" | "developer") {
       effectivePermissions: ["users.manage", "vehicles.view", "trips.view", "reports.export", "trips.export"],
       playbackMaxDays: 0, accessBlockedReason: null,
     };
-    else if (path === "/api/devices") response = [{ id: 101, name: "Viatura Norte" }, { id: 102, name: "Viatura Sul" }];
+    else if (path === "/api/devices") response = [{ id: 101, name: "Viatura Norte", plate: "AAA 001" }, { id: 102, name: "Viatura Sul", plate: "BBB 002" }];
     else if (path === "/api/organizations") response = [{ id: organizationId, name: "Empresa", status: "active", kind: "owner" }];
     else if (path === "/api/plans") response = [{ id: planId, name: "Plano ativo", status: "active", code: "active" }, { id: "inactive", name: "Plano inativo", status: "inactive" }];
     else if (path === "/api/access/role-presets") response = {
@@ -59,8 +60,8 @@ test("batch trips preserve successful vehicles and label partial totals", async 
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
   await page.locator(".trip-device-picker summary").click();
-  await expect(page.getByLabel("Viatura Norte")).toBeChecked();
-  await expect(page.getByLabel("Viatura Sul")).toBeChecked();
+  await expect(page.getByLabel("AAA 001")).toBeChecked();
+  await expect(page.getByLabel("BBB 002")).toBeChecked();
   await page.getByRole("button", { name: "Selecionar todos", exact: true }).click();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
@@ -72,12 +73,51 @@ test("batch trips preserve successful vehicles and label partial totals", async 
   await expect(page.locator(".trips-metrics .metric-card").filter({
     has: page.locator(".metric-card-label").filter({ hasText: /^Distância$/ }),
   })).toContainText("5.00 km");
-  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo em movimento" })).toContainText("60 min");
+  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo em movimento" })).toContainText("1 h 0 min");
   await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo parado" })).toContainText("—");
   await expect(page.getByRole("status").filter({ hasText: "Viatura Sul" })).toContainText("totais são parciais");
   await expect(page.getByLabel("Resumo consolidado")).toHaveCount(0);
   await expect(page.locator(".trip-item").filter({ hasText: "Viatura Norte" })).toContainText("Máx. 18.5 km/h");
-  await expect(page.getByRole("button", { name: "CSV" })).toBeDisabled();
+  await expect(page.locator(".trip-list")).not.toContainText("0 viagens");
+  const summaryTrigger = page.getByRole("button", { name: "Resumo", exact: true });
+  await summaryTrigger.click();
+  const summary = page.getByRole("dialog", { name: "Resumo por veículo" });
+  await expect(summary).toContainText("Viatura Norte");
+  await expect(summary).toContainText("1 viagens · 5.00 km");
+  await expect(summary).toContainText("Viatura Sul");
+  await expect(summary).toContainText("Dados indisponíveis");
+  await page.keyboard.press("Escape");
+  await expect(summary).toHaveCount(0);
+  await expect(summaryTrigger).toBeFocused();
+  await page.getByText("Exportar", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "CSV" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "PDF" })).toBeEnabled();
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "CSV" }).click();
+  const csv = await readFile(await (await downloadPromise).path());
+  expect(csv.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+  expect(csv.toString("utf8")).toContain('"Viatura Norte","AAA 001"');
+  expect(csv.toString("utf8")).toContain('"Viatura Sul","BBB 002",,,,"Dados indisponíveis"');
+  expect(csv.toString("utf8")).toContain("totais são parciais");
+  await page.evaluate(() => { window.print = () => { document.body.dataset.printRequested = "yes"; }; });
+  await page.getByText("Exportar", { exact: true }).click();
+  await page.getByRole("button", { name: "PDF" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-print-requested", "yes");
+  await page.emulateMedia({ media: "print" });
+  const report = page.locator(".trip-print-report");
+  await expect(report).toBeVisible();
+  await expect(report.getByRole("img", { name: "Ai Connect" })).toBeVisible();
+  await expect.poll(() => report.locator("img").evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+  await expect(report).toContainText("Viatura Norte · AAA 001");
+  await expect(report).toContainText("Viatura Sul · BBB 002");
+  await expect(report).toContainText("Dados indisponíveis");
+  await expect(report).toContainText("totais são parciais");
+  expect((await page.pdf({ format: "A4", printBackground: true })).subarray(0, 5).toString()).toBe("%PDF-");
+  await page.emulateMedia({ media: "screen" });
+  await page.getByText("Exportar", { exact: true }).click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".trip-export-actions")).not.toHaveAttribute("open");
+  await expect(page.locator(".trip-export-actions summary")).toBeFocused();
 });
 
 test("single vehicle reports include deviceId, stop time and unavailable maximum speed", async ({ page }) => {
@@ -92,13 +132,21 @@ test("single vehicle reports include deviceId, stop time and unavailable maximum
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
   await page.locator(".trip-device-picker summary").click();
-  await page.getByLabel("Viatura Norte").uncheck();
-  await page.getByLabel("Viatura Sul").check();
+  await page.getByLabel("AAA 001").uncheck();
+  await page.getByLabel("BBB 002").check();
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips?") && new URL(req.url()).searchParams.get("deviceId") === "102");
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
   expect(new URL((await request).url()).searchParams.get("deviceId")).toBe("102");
   await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo parado" })).toContainText("10 min");
   await expect(page.locator(".trip-item")).toContainText("Máx. — km/h");
+  await page.getByText("Exportar", { exact: true }).click();
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "CSV" }).click();
+  expect((await downloadPromise).suggestedFilename()).toMatch(/\.csv$/);
+  await page.evaluate(() => { window.print = () => { document.body.dataset.printRequested = "yes"; }; });
+  await page.getByText("Exportar", { exact: true }).click();
+  await page.getByRole("button", { name: "PDF" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-print-requested", "yes");
 });
 
 test("all visible vehicles are selected above the limit without sending an oversized batch", async ({ page }) => {
@@ -115,7 +163,11 @@ test("all visible vehicles are selected above the limit without sending an overs
   await expect(page.locator(".trip-device-picker input:checked")).toHaveCount(51);
   expect(batchRequests).toBe(0);
   await expect(page.getByRole("button", { name: "Selecionar todos", exact: true })).toBeEnabled();
-  await expect(page.getByText("Mais de 50 veículos visíveis", { exact: false })).toBeVisible();
+  await expect(page.getByText("Limite: 50 veículos por relatório.")).toHaveCount(0);
+  await page.getByLabel("Veículo 51", { exact: true }).uncheck();
+  await page.getByLabel("Veículo 51", { exact: true }).click();
+  await expect(page.getByLabel("Veículo 51", { exact: true })).not.toBeChecked();
+  await expect(page.getByText("Limite: 50 veículos por relatório.")).toBeVisible();
 });
 
 test("all visible vehicles sends exactly 50 deviceIds", async ({ page }) => {
@@ -133,7 +185,7 @@ test("all visible vehicles sends exactly 50 deviceIds", async ({ page }) => {
   const request = page.waitForRequest((req) => req.url().includes("/api/reports/trips/batch"));
   await page.getByRole("button", { name: "Aplicar veículos" }).click();
   expect(new URL((await request).url()).searchParams.getAll("deviceIds")).toHaveLength(50);
-  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo parado" })).toContainText("500 min");
+  await expect(page.locator(".trips-metrics .metric-card").filter({ hasText: "Tempo parado" })).toContainText("8 h 20 min");
 });
 
 test("compact trip picker remains usable on a narrow screen", async ({ page }) => {
@@ -152,12 +204,41 @@ test("compact trip picker remains usable on a narrow screen", async ({ page }) =
   await expect(picker).not.toHaveAttribute("open");
 });
 
+test("trip controls sit above the metrics and export stays in the heading", async ({ page }) => {
+  await setup(page, "developer");
+  await page.route("**/mock-api/api/access/me", (route) => route.fulfill({ json: {
+    role: "developer", displayName: "Teste", deviceIds: [101, 102],
+    effectivePermissions: ["vehicles.view", "trips.view", "playback.view", "reports.export", "trips.export"],
+    playbackMaxDays: 31, accessBlockedReason: null,
+  } }));
+  await page.goto("/?section=trips");
+  const toolbar = page.locator(".trips-toolbar");
+  const metrics = page.locator(".trips-metrics");
+  await expect(toolbar.locator(".trip-device-picker")).toBeVisible();
+  await expect(page.locator(".page-heading").getByText("Exportar", { exact: true })).toBeVisible();
+  await expect(page.locator(".page-heading").getByRole("button", { name: "Resumo", exact: true })).toBeVisible();
+  const summaryBox = await page.locator(".trip-summary-trigger").boundingBox();
+  const exportBox = await page.locator(".trip-export-actions summary").boundingBox();
+  expect(summaryBox!.y).toBe(exportBox!.y);
+  expect(summaryBox!.height).toBe(exportBox!.height);
+  expect((await toolbar.boundingBox())!.y).toBeLessThan((await metrics.boundingBox())!.y);
+  expect(await page.locator(".trips-filters .trip-device-picker").count()).toBe(0);
+  const periods = toolbar.locator(".period-tabs button");
+  await expect(periods).toHaveCount(4);
+  const boxes = await periods.evaluateAll((buttons) => buttons.map((button) => {
+    const box = button.getBoundingClientRect();
+    return { top: box.top, scrollWidth: button.scrollWidth, width: button.clientWidth };
+  }));
+  expect(new Set(boxes.map((box) => box.top)).size).toBe(1);
+  expect(boxes.every((box) => box.scrollWidth <= box.width)).toBe(true);
+});
+
 test("trip picker supports clear, select all, outside click and resets on reopening trips", async ({ page }) => {
   await setup(page, "owner");
   await page.goto("/");
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
   const picker = page.locator(".trip-device-picker");
-  await expect(picker.locator("summary")).toContainText("2 selecionado(s)");
+  await expect(picker.locator("summary")).toContainText("Veículos selecionados (2)");
   await picker.locator("summary").click();
   await picker.getByRole("button", { name: "Desselecionar todos" }).click();
   await expect(picker.locator("input:checked")).toHaveCount(0);
@@ -171,11 +252,82 @@ test("trip picker supports clear, select all, outside click and resets on reopen
   await page.locator(".page-heading h1").click();
   await expect(picker).not.toHaveAttribute("open");
   await picker.locator("summary").click();
-  await page.getByLabel("Viatura Norte").uncheck();
-  await expect(picker.locator("summary")).toContainText("1 selecionado(s)");
+  await page.getByLabel("AAA 001").uncheck();
+  await expect(picker.locator("summary")).toContainText("Veículos selecionados (1)");
   await page.getByRole("button", { name: "Utilizadores", exact: true }).click();
   await page.getByRole("button", { name: "Viagens", exact: true }).click();
-  await expect(picker.locator("summary")).toContainText("2 selecionado(s)");
+  await expect(picker.locator("summary")).toContainText("Veículos selecionados (2)");
+});
+
+test("refresh waits for devices without showing a selection error", async ({ page }) => {
+  await setup(page, "owner");
+  let releaseDevices: () => void = () => {};
+  const devicesReady = new Promise<void>((resolve) => { releaseDevices = resolve; });
+  await page.route("**/mock-api/api/devices", async (route) => {
+    await devicesReady;
+    await route.fulfill({ json: [{ id: 101, name: "Viatura Norte" }, { id: 102, name: "Viatura Sul" }] });
+  });
+  const request = page.waitForRequest((req) => req.url().endsWith("/api/devices"));
+  await page.goto("/?section=trips");
+  await request;
+  await expect(page.locator(".trip-device-picker summary")).toContainText("Veículos selecionados (0)");
+  await expect(page.getByText("Selecione entre 1 e 50 veículos.")).toHaveCount(0);
+  releaseDevices();
+  await expect(page.locator(".trip-device-picker summary")).toContainText("Veículos selecionados (2)");
+  await expect(page.locator(".trip-item").first()).toBeVisible();
+  await expect(page.getByText("Selecione entre 1 e 50 veículos.")).toHaveCount(0);
+});
+
+test("trip picker keeps actions visible while showing more vehicles", async ({ page }) => {
+  await setup(page, "owner");
+  await page.route("**/mock-api/api/devices", (route) => route.fulfill({
+    json: Array.from({ length: 10 }, (_, index) => ({ id: index + 1, name: `Veículo ${index + 1}` })),
+  }));
+  await page.goto("/?section=trips");
+  const picker = page.locator(".trip-device-picker");
+  await expect(picker.locator("summary")).toContainText("Veículos selecionados (10)");
+  await picker.locator("summary").click();
+  const menu = await picker.locator(".trip-device-menu").boundingBox();
+  const options = await picker.locator(".trip-device-options").boundingBox();
+  const apply = await picker.getByRole("button", { name: "Aplicar veículos" }).boundingBox();
+  expect(options!.height).toBeGreaterThan(130);
+  expect(menu!.height).toBeLessThanOrEqual(320);
+  expect(apply!.y + apply!.height).toBeLessThanOrEqual(menu!.y + menu!.height);
+});
+
+test("multi-page trip PDF suppresses automatic browser headers and footers", async ({ page }) => {
+  await setup(page, "owner");
+  await page.route("**/mock-api/api/reports/trips/batch?**", (route) => route.fulfill({
+    json: {
+      tripsByDevice: { 101: Array.from({ length: 100 }, (_, index) => ({
+        deviceId: 101, startTime: "2026-01-01T10:00:00Z", endTime: "2026-01-01T11:00:00Z",
+        startPositionId: index + 1, distance: 5000, duration: 3600000, averageSpeed: 2, maxSpeed: 10,
+      })), 102: [] },
+      failedDeviceIds: [],
+    },
+  }));
+  await page.goto("/?section=trips");
+  await expect(page.locator(".trip-item")).toHaveCount(100, { timeout: 15_000 });
+  await page.emulateMedia({ media: "print" });
+  await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
+  await page.evaluate(() => document.fonts.ready);
+  const options = { format: "A4" as const, preferCSSPageSize: true, printBackground: true };
+  const withoutHeaders = await page.pdf({ ...options, displayHeaderFooter: false });
+  const withHeaders = await page.pdf({ ...options, displayHeaderFooter: true });
+  expect((withHeaders.toString("latin1").match(/\/Type \/Page\b/g) || []).length).toBeGreaterThan(1);
+  expect(withHeaders.length).toBe(withoutHeaders.length);
+});
+
+test("sidebar organizations opens the existing organizations tab", async ({ page }) => {
+  await setup(page, "owner");
+  await page.goto("/");
+  const sidebar = page.locator("#fleet-sidebar");
+  await expect(sidebar.getByText("Operação", { exact: true })).toBeVisible();
+  await expect(sidebar.getByText("Frota", { exact: true })).toBeVisible();
+  await expect(sidebar.getByText("Administração", { exact: true })).toBeVisible();
+  await sidebar.getByRole("button", { name: "Organizações", exact: true }).click();
+  await expect(page.getByRole("tab", { name: "Organizações" })).toHaveAttribute("aria-selected", "true");
+  await expect(sidebar.getByRole("button", { name: "Organizações", exact: true })).toHaveAttribute("aria-current", "page");
 });
 
 test("owner edits role presets and cannot create sub-organizations", async ({ page }) => {

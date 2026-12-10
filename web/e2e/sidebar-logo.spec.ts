@@ -50,7 +50,11 @@ for (const width of [1440, 375, 320]) {
     }
 
     await expect(logo).toBeVisible();
-    await expect(header).toHaveCSS("background-color", "rgb(255, 255, 255)");
+    await expect(header).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(header.locator(".brand-logo")).toHaveCSS("background-color", "rgb(255, 255, 255)");
+    await expect(sidebar.getByText("Operação", { exact: true })).toBeVisible();
+    await expect(sidebar.getByText("Frota", { exact: true })).toHaveCount(0);
+    await expect(sidebar.getByText("Administração", { exact: true })).toHaveCount(0);
     expect(await logo.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
     const sidebarBox = (await sidebar.boundingBox())!;
     const headerBox = (await header.boundingBox())!;
