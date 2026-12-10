@@ -88,11 +88,11 @@ Usa o logo AiConnect como fundo fullscreen, com blur e overlay escuro; o formul�
 
 O login permite mostrar/ocultar a senha, evita submissões duplicadas e apresenta feedback de carregamento/erro. A recuperação envia o pedido por `browserSupabase().auth.resetPasswordForEmail`, sem expor o endpoint administrativo nem a chave service-role; o link regressa à origem actual em `/reset-password`, onde a nova senha é confirmada e actualizada. A senha exige pelo menos 12 caracteres. O endereço de redirecionamento deve estar permitido na configuração de Redirect URLs do Supabase Auth.
 
-No dashboard, a sidebar usa fundo vinho/carvão, com texto branco e destaque vermelho na navegação activa. O logótipo mantém as cores originais sobre um cabeçalho branco que ocupa toda a largura da sidebar e se alinha à topbar em desktop e mobile. O restante fundo mantém-se claro; a transparência/blur fica limitada à topbar, notificações e painéis da visão geral, sem alterar a legibilidade das tabelas e do mapa.
+No dashboard, a sidebar usa fundo vinho/carvão, com o logótipo sobre uma placa branca, navegação agrupada por Operação, Frota e Administração e destaque na opção activa. Os grupos e opções continuam sujeitos às permissões existentes. A fonte Inter é distribuída com o frontend, com fontes de sistema como alternativa. O restante fundo mantém-se claro; a transparência/blur fica limitada à topbar, notificações e painéis da visão geral, sem alterar a legibilidade das tabelas e do mapa.
 
 ### Mapa
 
-Mostra o veículo seleccionado, marcador de curso/estado e geocercas no mapa. A ficha rápida do marcador é compacta; avisos de posição antiga e de telemetria em falta ficam na expansão do veículo, sem duplicação no popup.
+Mostra o estado do veículo seleccionado, marcador de curso/estado e geocercas no mapa. O cabeçalho identifica o mapa da frota e a lista assinala o veículo seleccionado, mesmo quando não há GPS disponível para o focar. A ficha rápida do marcador é compacta; avisos de posição antiga e de telemetria em falta ficam na expansão do veículo, sem duplicação no popup.
 
 As actualizações dos marcadores interpolam posição e rumo durante um segundo, sem ultrapassar o ponto recebido; uma nova posição cancela a animação anterior. A preferência de movimento reduzido desactiva a interpolação.
 
@@ -106,7 +106,9 @@ Pesquisa, filtro por estado, ficha detalhada em modal, edição/criação/apagam
 
 Suporta hoje, últimos sete dias, mês civil actual e intervalo personalizado. Opções históricas e datas seleccionáveis seguem `playback.view` e o limite diário efectivo; para utilizadores com limite, o mês só é apresentado quando este cobre o período desde o primeiro dia do mês. Programador mantém o acesso histórico sem limite de plano, conforme a validação do backend. Obtém viagens, pontos da rota e paragens em chamadas separadas. A rota é ajustada ao mapa e pode ser reproduzida com Play/Pause, controlo de posição, velocidade e marcador temporal; a matrícula, ou o nome na sua ausência, acompanha o marcador e os controlos. Os pontos são ordenados por hora e os inválidos são descartados. Velocidade máxima zero no relatório Traccar é tratada como telemetria ausente, não como máximo real de zero.
 
-Utilizadores com `trips.export` podem descarregar um CSV com o resumo e as viagens do veículo/período seleccionado, incluindo paragens da viagem aberta. `reports.export` permite imprimir o relatório ou guardá-lo como PDF através do diálogo do navegador. Os ficheiros não incluem IMEI, chassis ou telefone do SIM; não foi criada uma API de exportação nem uma tabela adicional.
+O seletor de veículos e o período ficam acima dos indicadores; a lista ao lado do mapa tem scroll próprio. O resumo por veículo abre num modal e identifica relatórios indisponíveis. O menu Exportar no cabeçalho reúne CSV e PDF para um ou vários veículos.
+
+Utilizadores com `trips.export` podem descarregar um CSV UTF-8 com o resumo e as viagens do período seleccionado, incluindo veículo, matrícula e paragens da viagem aberta. `reports.export` permite imprimir o relatório ou guardá-lo como PDF através do diálogo do navegador. Com vários veículos, ambos incluem um resumo por veículo; falhas são identificadas como dados indisponíveis e os totais como parciais. Na impressão do relatório, margens específicas evitam os cabeçalhos e rodapés automáticos no Chromium; se o navegador ou as suas definições os acrescentarem, desactive «Cabeçalhos e rodapés» no diálogo. Os ficheiros não incluem IMEI, chassis ou telefone do SIM; não foi criada uma API de exportação nem uma tabela adicional.
 
 ### Alertas
 

@@ -139,6 +139,17 @@ const standardPermissions = [
   "groups.view",
 ];
 
+test("map heading remains generic and selecting a vehicle without GPS updates its indicator", async ({ page }) => {
+  await mockDashboard(page, standardPermissions);
+  await page.goto("/?section=map");
+  await expect(page.locator(".map-panel .panel-heading h2")).toHaveText("Mapa da frota");
+  const vehicle = page.locator(".device-card").filter({ hasText: "Carrinha Sul" });
+  await vehicle.locator(".device-card-main").click();
+  await expect(vehicle.locator(".device-card-main")).toHaveAttribute("aria-pressed", "true");
+  await expect(vehicle.getByText("Selecionado", { exact: true })).toBeVisible();
+  await expect(page.getByText("Este veículo ainda não enviou uma posição GPS", { exact: false })).toBeVisible();
+});
+
 test("map state links preserve the selected group and filter to its vehicles", async ({ page }) => {
   await mockDashboard(page, standardPermissions);
   await page.goto("/");

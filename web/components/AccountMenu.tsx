@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Settings, UserRound } from "lucide-react";
 import { browserSupabase } from "../lib/supabase";
 import { ConfirmDialog, Drawer } from "./DashboardUI";
 
@@ -246,8 +246,9 @@ export default function AccountMenu({
       </button>
       {menuOpen && (
         <div id="account-menu-options" className="account-menu-options">
-          <button type="button" onClick={() => openPanel("profile")}>Editar perfil</button>
-          <button type="button" onClick={() => openPanel("account")}>Gerir conta</button>
+          <div className="account-menu-identity"><strong>{name}</strong><span>{role}</span></div>
+          <button type="button" onClick={() => openPanel("profile")}><UserRound size={17} aria-hidden="true" />Editar perfil</button>
+          <button type="button" onClick={() => openPanel("account")}><Settings size={17} aria-hidden="true" />Gerir conta</button>
         </div>
       )}
       {panel && createPortal(
