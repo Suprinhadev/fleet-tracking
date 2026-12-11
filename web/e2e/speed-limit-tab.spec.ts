@@ -157,6 +157,153 @@ test("keeps the plate visible on the playback marker and controls", async ({ pag
   await expect(page.locator(".trip-map-panel .vehicle-marker")).toContainText("MAT-101");
 });
 
+test("shows last telemetry in the engine command confirmation", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 900 });
+  await mockDashboard(page, { trips: true, permissions: ["map.view", "vehicles.view", "engine.remote_command"] });
+  await page.route("**/mock-api/api/positions", (route) => route.fulfill({ json: [{
+    id: 1, deviceId: 101, latitude: -25.96, longitude: 32.58,
+    fixTime: new Date().toISOString(), speed: 0, attributes: { ignition: false },
+  }] }));
+  await page.goto("/?section=vehicles");
+  await page.getByRole("button", { name: "Mais acções para Viatura Norte" }).click();
+  await page.getByRole("menuitem", { name: "Bloquear motor" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "Confirmar bloqueio remoto" });
+  await expect(dialog).toContainText("Viatura Norte · MAT-101");
+  await expect(dialog).toContainText("Desligada");
+  await expect(dialog).toContainText("0.0 km/h");
+  await expect(dialog).toContainText("Última posição GPS");
+  const cancel = await dialog.getByRole("button", { name: "Cancelar" }).boundingBox();
+  const confirm = await dialog.getByRole("button", { name: "Confirmar bloqueio" }).boundingBox();
+  expect(cancel && confirm && Math.abs(cancel.y - confirm.y) < 2).toBeTruthy();
+  await dialog.getByRole("button", { name: "Cancelar" }).click();
+});
+
+test("falls back to Leaflet when Google authentication fails", async ({ page }) => {
+  test.skip(process.env.GOOGLE_TEST_MODE !== "enabled", "Requires Google test mode");
+  await mockDashboard(page, { trips: true, permissions: ["map.view", "vehicles.view", "trips.view", "playback.view"] });
+  await page.route("**/maps.googleapis.com/**", (route) => route.abort());
+  await page.goto("/?section=trips");
+  await page.locator(".trip-item").first().click();
+  await page.waitForFunction(() => typeof window.gm_authFailure === "function");
+  await page.evaluate(() => window.gm_authFailure?.());
+  await expect(page.locator(".trip-map-panel .leaflet-container")).toBeVisible();
+  await expect(page.locator(".trip-map-panel .leaflet-overlay-pane path").first()).toBeAttached();
+});
+
+test("renders Google map layers and playback with the configured key", async ({ page }) => {
+  test.skip(process.env.GOOGLE_TEST_MODE !== "live", "Requires a live Google Maps key");
+  await mockDashboard(page, { trips: true, permissions: ["map.view", "vehicles.view", "trips.view", "playback.view"] });
+  await page.route("**/mock-api/api/positions", (route) => route.fulfill({ json: [
+    { id: 1, deviceId: 101, latitude: -25.96, longitude: 32.58, fixTime: new Date().toISOString(), speed: 5 },
+    { id: 2, deviceId: 102, latitude: -25.97, longitude: 32.59, fixTime: new Date().toISOString(), speed: 0 },
+  ] }));
+  await page.goto("/?section=map");
+  let map = page.locator(".google-tracker-map");
+  await expect(map).toBeVisible({ timeout: 30000 });
+  await expect(map.locator(".google-vehicle-marker")).toHaveCount(2);
+  await expect(map.locator(".google-vehicle-marker").filter({ hasText: "MAT-101" })).toContainText("Em movimento");
+  await expect(map.locator(".google-vehicle-marker").filter({ hasText: "Viatura Sul" })).toContainText("Parado");
+  await map.getByTitle(/MAT-101/).click();
+  await expect(map.locator(".gm-style-iw")).toContainText("Viatura Norte");
+  await page.goto("/?section=trips");
+  await page.locator(".trip-item").first().click();
+  map = page.locator(".google-tracker-map");
+  await expect(map).toBeVisible({ timeout: 30000 });
+  await expect(map.locator(".google-vehicle-marker")).toContainText("MAT-101");
+  const selector = map.getByRole("group", { name: "Camada do mapa" });
+  for (const label of ["Satélite", "Híbrido", "Ruas"]) {
+    const button = selector.getByRole("button", { name: label });
+    await button.click();
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+  }
+  await page.getByLabel("Posição da reprodução do trajeto").fill("1");
+  await expect(map.locator(".google-vehicle-marker")).toContainText("MAT-101");
+  await page.evaluate(() => window.gm_authFailure?.());
+  await expect(page.locator(".trip-map-panel .leaflet-container")).toBeVisible();
+  await expect(page.locator(".trip-map-panel .leaflet-overlay-pane path").first()).toBeAttached();
+  await expect(page.locator(".trip-map-panel .vehicle-marker")).toContainText("MAT-101");
+  await page.getByRole("button", { name: "Mapa", exact: true }).click();
+  await expect(page.locator(".map-panel .leaflet-container")).toBeVisible();
+  await expect(page.locator(".map-panel .google-tracker-map")).toHaveCount(0);
+});
+
+for (const width of [1440, 375]) {
+  test(`switches map layers without covering controls at ${width}px`, async ({ page }) => {
+    const hasCartoKey = process.env.CARTO_TEST_MODE === "enabled";
+    const streetsTiles = hasCartoKey ? 'img[src*="/rastertiles/voyager/"]' : 'img[src*="tile.openstreetmap.org/"]';
+    await page.setViewportSize({ width, height: 900 });
+    await mockDashboard(page, { trips: true, permissions: ["map.view", "vehicles.view", "trips.view", "playback.view"] });
+    await page.route("**/mock-api/api/positions", (route) => route.fulfill({ json: [{
+      deviceId: 101, latitude: -25.96, longitude: 32.58, fixTime: new Date().toISOString(),
+    }] }));
+    await page.route("**/rastertiles/**", (route) => route.abort());
+    await page.route("**/tile.openstreetmap.org/**", (route) => route.abort());
+    await page.route("**/World_Imagery/**", (route) => route.abort());
+
+    for (const section of ["map", "trips"]) {
+      await page.goto(`/?section=${section}`);
+      if (section === "trips") await page.locator(".trip-item").first().click();
+      const map = page.locator(".tracker-map");
+      const selector = map.getByRole("group", { name: "Camada do mapa" });
+      const streets = selector.getByRole("button", { name: "Ruas" });
+      const satellite = selector.getByRole("button", { name: "Satélite" });
+      await expect(streets).toHaveAttribute("aria-pressed", "true");
+      await expect(map.locator(streetsTiles).first()).toBeAttached();
+      if (hasCartoKey) {
+        await expect(map.locator(streetsTiles).first()).toHaveAttribute("src", /[?]key=test-map-key$/);
+        await expect(map.locator(".leaflet-control-attribution")).toContainText("CARTO");
+      } else {
+        await expect(map.locator('img[src*="basemaps.cartocdn.com"]')).toHaveCount(0);
+      }
+      const selectorBox = await selector.boundingBox();
+      const zoomBox = await map.locator(".leaflet-control-zoom").boundingBox();
+      expect(selectorBox && zoomBox && selectorBox.x >= zoomBox.x + zoomBox.width).toBeTruthy();
+      if (section === "trips") {
+        const details = await page.locator(".selected-trip-details").boundingBox();
+        expect(selectorBox && details && details.y >= selectorBox.y + selectorBox.height).toBeTruthy();
+        await expect(map.locator(".leaflet-overlay-pane path").first()).toBeAttached();
+      } else {
+        const zoomIn = map.locator(".leaflet-control-zoom-in");
+        for (let i = 0; i < (hasCartoKey ? 3 : 2); i += 1) {
+          await zoomIn.click();
+          await page.waitForTimeout(300);
+        }
+        await expect(zoomIn).toHaveClass(/leaflet-disabled/);
+      }
+
+      await satellite.click();
+      await expect(satellite).toHaveAttribute("aria-pressed", "true");
+      await expect(map.locator('img[src*="/World_Imagery/"]').first()).toBeAttached();
+      const labels = map.locator('img[src*="/rastertiles/voyager_only_labels/"]');
+      if (hasCartoKey) {
+        await expect(labels.first()).toHaveAttribute("src", /[?]key=test-map-key$/);
+      } else {
+        await expect(labels).toHaveCount(0);
+      }
+      await expect(map.locator(".leaflet-control-attribution")).toContainText("Esri");
+      if (section === "map") {
+        await expect(map.locator('img[src*="/World_Imagery/MapServer/tile/19/"]').first()).toBeAttached();
+        await expect(map.locator(".leaflet-control-zoom-in")).toHaveClass(/leaflet-disabled/);
+        const zoom = 19;
+        const latitude = -25.96 * Math.PI / 180;
+        const x = Math.floor((32.58 + 180) / 360 * 2 ** zoom);
+        const y = Math.floor((1 - Math.asinh(Math.tan(latitude)) / Math.PI) / 2 * 2 ** zoom);
+        await expect(map.locator(`img[src*="/World_Imagery/MapServer/tile/${zoom}/${y}/${x}"]`).first()).toBeAttached();
+      } else {
+        await expect(map.locator(".leaflet-overlay-pane path").first()).toBeAttached();
+      }
+      await streets.click();
+      await expect(streets).toHaveAttribute("aria-pressed", "true");
+      await expect(map.locator(streetsTiles).first()).toBeAttached();
+      await expect(map.locator('img[src*="/World_Imagery/"]')).toHaveCount(0);
+      if (section === "map") {
+        if (hasCartoKey) await expect(map.locator(".leaflet-control-zoom-in")).not.toHaveClass(/leaflet-disabled/);
+        else await expect(map.locator(".leaflet-control-zoom-in")).toHaveClass(/leaflet-disabled/);
+      }
+    }
+  });
+}
+
 test("marks and validates required vehicle, user and geofence fields", async ({ page }) => {
   await mockDashboard(page, { permissions: ["map.view", "vehicles.view", "vehicles.create", "users.manage", "geofences.view", "geofences.create"] });
   await page.goto("/?section=vehicles");

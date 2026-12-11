@@ -215,13 +215,13 @@ function VehicleTypeSelect({ defaultValue = "car" }: { defaultValue?: string }) 
   );
 }
 
-function InfoTip({ label, children }: { label: string; children: string }) {
+function InfoTip({ label, children, alignRight = false }: { label: string; children: string; alignRight?: boolean }) {
   return (
     <details className="info-tip">
       <summary aria-label={label} title={label}>
         <Info size={15} aria-hidden="true" />
       </summary>
-      <span className="info-tip-content">{children}</span>
+      <span className={`info-tip-content${alignRight ? " info-tip-content--right" : ""}`}>{children}</span>
     </details>
   );
 }
@@ -1001,7 +1001,6 @@ export default function Dashboard() {
   const [tripPickerOpen, setTripPickerOpen] = useState(false);
   const [tripSelectionLimitWarning, setTripSelectionLimitWarning] = useState(false);
   const tripPickerRef = useRef<HTMLDetailsElement>(null);
-  const [tripExportOpen, setTripExportOpen] = useState(false);
   const tripExportRef = useRef<HTMLDetailsElement>(null);
   const [tripSummaryOpen, setTripSummaryOpen] = useState(false);
   const tripSummaryTriggerRef = useRef<HTMLButtonElement>(null);
@@ -1797,16 +1796,18 @@ export default function Dashboard() {
   }, [tripPickerOpen]);
 
   useEffect(() => {
-    if (!tripExportOpen) return;
     const closeOnOutside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !tripExportRef.current?.contains(event.target)) {
-        setTripExportOpen(false);
+      const exportMenu = tripExportRef.current;
+      if (exportMenu?.open && event.target instanceof Node && !exportMenu.contains(event.target)) {
+        exportMenu.open = false;
       }
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setTripExportOpen(false);
-        tripExportRef.current?.querySelector("summary")?.focus();
+      const exportMenu = tripExportRef.current;
+      if (event.key === "Escape" && exportMenu?.open) {
+        event.preventDefault();
+        exportMenu.open = false;
+        exportMenu.querySelector("summary")?.focus();
       }
     };
     document.addEventListener("pointerdown", closeOnOutside);
@@ -1815,7 +1816,7 @@ export default function Dashboard() {
       document.removeEventListener("pointerdown", closeOnOutside);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [tripExportOpen]);
+  }, []);
 
   useEffect(() => {
     if (tripSummaryOpen) tripSummaryContentRef.current?.focus();
@@ -1823,7 +1824,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     if (activeSection !== "trips") {
-      setTripExportOpen(false);
+      if (tripExportRef.current?.open) tripExportRef.current.open = false;
       setTripSummaryOpen(false);
     }
   }, [activeSection]);
@@ -4028,7 +4029,7 @@ export default function Dashboard() {
       showFeedback("error", "Indique um motivo com pelo menos 3 caracteres.");
       return;
     }
-    if (type === "engineStop") {
+    if (type === "engineStop" && accessRoleCode !== "developer") {
       const position = positionsByDevice.get(deviceId);
       const blockReason = getEngineStopBlockReason(position);
       if (blockReason) {
@@ -5329,6 +5330,13 @@ export default function Dashboard() {
   const selectedPosition = selectedDevice
     ? positionsByDevice.get(selectedDevice.id)
     : undefined;
+  const commandDevice = remoteCommandRequest
+    ? devices.find((device) => device.id === remoteCommandRequest.deviceId)
+    : undefined;
+  const commandPosition = remoteCommandRequest
+    ? positionsByDevice.get(remoteCommandRequest.deviceId)
+    : undefined;
+  const commandIgnition = commandPosition?.attributes?.ignition;
   const canEditVehicleGroups =
     (accessRoleCode === "developer" || accessRoleCode === "owner") &&
     hasAccess("groups.edit");
@@ -6061,8 +6069,7 @@ export default function Dashboard() {
                 Resumo
               </button>
               {(hasAccess("trips.export") || hasAccess("reports.export")) && (
-              <details ref={tripExportRef} className="trip-export-actions" open={tripExportOpen}
-                onToggle={(event) => setTripExportOpen(event.currentTarget.open)}>
+              <details ref={tripExportRef} className="trip-export-actions">
                 <summary className="primary-button"><Download size={16} aria-hidden="true" /> Exportar <ChevronDown size={16} aria-hidden="true" /></summary>
                 <div className="trip-export-menu" aria-label="Exportar relatório">
                 {tripsLoading ? <p>A carregar viagens…</p> : tripsLoadError ? (
@@ -6071,14 +6078,22 @@ export default function Dashboard() {
                 {hasAccess("trips.export") && (
                   <button type="button" title="Descarregar relatório CSV"
                     disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
-                    onClick={() => { setTripExportOpen(false); tripExportRef.current?.querySelector("summary")?.focus(); downloadTripReportCsv(); }}>
+                    onClick={() => {
+                      if (tripExportRef.current) tripExportRef.current.open = false;
+                      tripExportRef.current?.querySelector("summary")?.focus();
+                      downloadTripReportCsv();
+                    }}>
                     <Download size={14} aria-hidden="true" /> CSV
                   </button>
                 )}
                 {hasAccess("reports.export") && (
                   <button type="button" title="Imprimir ou guardar como PDF"
                     disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
-                    onClick={() => { setTripExportOpen(false); tripExportRef.current?.querySelector("summary")?.focus(); printTripReport(); }}>
+                    onClick={() => {
+                      if (tripExportRef.current) tripExportRef.current.open = false;
+                      tripExportRef.current?.querySelector("summary")?.focus();
+                      printTripReport();
+                    }}>
                     <Printer size={14} aria-hidden="true" /> PDF
                   </button>
                 )}
@@ -6368,7 +6383,7 @@ export default function Dashboard() {
                 label={(
                   <>
                     Velocidade máxima
-                    <InfoTip label="Sobre a velocidade máxima">
+                    <InfoTip label="Sobre a velocidade máxima" alignRight>
                       Valor máximo informado pelo Traccar nas viagens válidas, convertido de nós para km/h.
                     </InfoTip>
                   </>
@@ -7845,6 +7860,7 @@ export default function Dashboard() {
                   </div>
                 )}
                 <TrackerMap
+                  layerSelector
                   latitude={selectedTrip && tripPlaybackPoint
                     ? tripPlaybackPoint.latitude
                     : latitude}
@@ -9299,6 +9315,7 @@ export default function Dashboard() {
               </div>
               {mapMarkerVehicles.length > 0 ? (
                 <TrackerMap
+                  layerSelector
                   latitude={
                     hasValidCoordinates
                       ? latitude
@@ -10348,7 +10365,7 @@ export default function Dashboard() {
         description={remoteCommandRequest?.type === "engineStop"
           ? "O bloqueio remoto só pode ser pedido com o veículo parado num local seguro. A aceitação do pedido não confirma a execução do relé."
           : "Confirme a retoma do motor e registe o motivo da operação."}
-        confirmLabel={remoteCommandSaving ? "A enviar…" : "Enviar comando"}
+        confirmLabel={remoteCommandSaving ? "A enviar…" : remoteCommandRequest?.type === "engineStop" ? "Confirmar bloqueio" : "Confirmar desbloqueio"}
         destructive={remoteCommandRequest?.type === "engineStop"}
         confirmDisabled={remoteCommandSaving || remoteCommandReason.trim().length < 3}
         onConfirm={() => void confirmRemoteCommand()}
@@ -10358,6 +10375,12 @@ export default function Dashboard() {
           setRemoteCommandReason("");
         }}
       >
+        <dl className="remote-command-telemetry">
+          <div><dt>Veículo</dt><dd>{commandDevice?.name || "Indisponível"}{commandDevice?.plate ? ` · ${commandDevice.plate}` : ""}</dd></div>
+          <div><dt>Ignição na última posição</dt><dd>{commandIgnition === true || commandIgnition === "true" ? "Ligada" : commandIgnition === false || commandIgnition === "false" ? "Desligada" : "Sem dados"}</dd></div>
+          <div><dt>Velocidade na última posição</dt><dd>{typeof commandPosition?.speed === "number" && Number.isFinite(commandPosition.speed) && commandPosition.speed >= 0 ? `${knotsToKilometersPerHour(commandPosition.speed).toFixed(1)} km/h` : "Sem dados"}</dd></div>
+          <div><dt>Última posição GPS</dt><dd>{formatRelativeTime(commandPosition?.fixTime)}</dd></div>
+        </dl>
         <label className="remote-command-reason">
           Motivo obrigatório
           <textarea
