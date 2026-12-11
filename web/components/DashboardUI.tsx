@@ -85,7 +85,7 @@ type KpiCardProps = {
   icon: ReactNode;
   label: ReactNode;
   value: ReactNode;
-  tone?: "red" | "green" | "amber" | "navy" | "parked";
+  tone?: "red" | "green" | "amber" | "navy" | "moving" | "parked" | "idle" | "unreliable";
   note?: ReactNode;
   variant?: "standard" | "overview";
 };
@@ -102,7 +102,7 @@ export function KpiCard({
   return (
     <article className={overview ? "overview-kpi-card" : "metric-card"}>
       <span
-        className={overview ? "overview-kpi-icon" : `metric-icon ${tone}`}
+        className={overview ? `overview-kpi-icon ${tone}` : `metric-icon ${tone}`}
         aria-hidden="true"
       >
         {icon}

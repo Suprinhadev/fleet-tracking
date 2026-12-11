@@ -1,16 +1,18 @@
-export function mergeDeviceUpdates<T extends { id: number }>(
+export function mergeDeviceUpdates<T extends { id: number; name: string }>(
   current: readonly T[],
   updates: readonly T[],
 ): T[] {
-  const devicesById = new Map(current.map((device) => [device.id, device]));
-
+  const devices = new Map(current.map((device) => [device.id, device]));
   for (const update of updates) {
-    const existing = devicesById.get(update.id);
-    devicesById.set(
-      update.id,
-      existing ? { ...existing, ...update } : update,
-    );
+    const previous = devices.get(update.id);
+    if (previous) {
+      const defined = Object.fromEntries(
+        Object.entries(update).filter(([, value]) => value !== undefined),
+      );
+      devices.set(update.id, { ...previous, ...defined });
+    } else if (typeof update.name === "string" && update.name.trim()) {
+      devices.set(update.id, update);
+    }
   }
-
-  return Array.from(devicesById.values());
+  return Array.from(devices.values());
 }

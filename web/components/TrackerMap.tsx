@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Circle, CircleMarker, MapContainer, Marker, Polygon, Polyline, Popup, TileLayer, useMap, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { parseGeofenceArea } from "../lib/geofences";
+import { interpolateMarker, type MarkerPosition } from "../lib/marker-interpolation";
 
 type MapVehicle = {
   id: number;
@@ -21,7 +22,7 @@ type Props = {
   longitude: number;
   name: string;
   course?: number;
-  state?: "moving" | "parked" | "idle" | "offline" | "stale" | "unknown";
+  state?: "moving" | "static" | "offline";
   route?: Array<[number, number]>;
   fitRoute?: boolean;
   followPosition?: boolean;
@@ -86,19 +87,31 @@ function escapeHtml(value: string): string {
 function getVehicleIcon(state: MapVehicle["state"], label: string, course = 0) {
   const markerState = state === "moving"
     ? "moving"
-    : state === "parked"
-      ? "parked"
-      : state === "idle"
-        ? "idle"
-        : state === "offline" || state === "stale" || state === "unknown"
-      ? "offline"
-      : "parked";
-  const safeCourse = Number.isFinite(course) ? course : 0;
+    : state === "idle"
+      ? "idle"
+      : state === "offline" || state === "stale" || state === "unknown"
+        ? "offline"
+        : "parked";
+  const markerSymbol = markerState === "moving"
+    ? "▲"
+    : markerState === "idle"
+      ? "II"
+      : markerState === "offline"
+        ? "!"
+        : "P";
+  const stateLabel = markerState === "moving"
+    ? "Em movimento"
+    : markerState === "parked"
+      ? "Parado"
+      : markerState === "idle"
+        ? "Ocioso"
+        : "Sem estado fiável";
+  const safeCourse = markerState === "moving" && Number.isFinite(course) ? course : 0;
   return L.divIcon({
     className: "vehicle-marker",
     html: `<div class="vehicle-marker-inner ${markerState}" style="transform: rotate(${safeCourse}deg)">
-      <span></span>
-    </div><span class="vehicle-marker-label">${escapeHtml(label)}</span>`,
+      <span class="vehicle-marker-symbol">${markerSymbol}</span>
+    </div><span class="vehicle-marker-label"><strong>${escapeHtml(label)}</strong><small>${stateLabel}</small></span>`,
     iconSize: [112, 62],
     iconAnchor: [56, 31],
   });
@@ -124,12 +137,73 @@ function FocusVehicle({
   return null;
 }
 
+function AnimatedVehicleMarker({
+  vehicle,
+  markerRefs,
+  onVehicleMarkerClick,
+}: {
+  vehicle: MapVehicle;
+  markerRefs: React.MutableRefObject<Map<number, L.Marker>>;
+  onVehicleMarkerClick?: Props["onVehicleMarkerClick"];
+}) {
+  const marker = useRef<L.Marker | null>(null);
+  const initialPosition = useRef<[number, number]>([vehicle.latitude, vehicle.longitude]);
+  const displayed = useRef<MarkerPosition>({
+    latitude: vehicle.latitude,
+    longitude: vehicle.longitude,
+    course: typeof vehicle.course === "number" && Number.isFinite(vehicle.course) ? vehicle.course : 0,
+  });
+  const icon = useMemo(
+    () => getVehicleIcon(vehicle.state, vehicle.label, displayed.current.course),
+    [vehicle.state, vehicle.label],
+  );
+
+  useEffect(() => {
+    const target: MarkerPosition = {
+      latitude: vehicle.latitude,
+      longitude: vehicle.longitude,
+      course: typeof vehicle.course === "number" && Number.isFinite(vehicle.course)
+        ? vehicle.course
+        : displayed.current.course,
+    };
+    const start = displayed.current;
+    let frame = 0;
+    const started = performance.now();
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const animate = (time: number) => {
+      const progress = reducedMotion ? 1 : Math.min(1, (time - started) / 1000);
+      displayed.current = interpolateMarker(start, target, progress);
+      marker.current?.setLatLng([displayed.current.latitude, displayed.current.longitude]);
+      const inner = marker.current?.getElement()?.querySelector<HTMLElement>(".vehicle-marker-inner");
+      if (inner) inner.style.transform = `rotate(${vehicle.state === "moving" ? displayed.current.course : 0}deg)`;
+      if (progress < 1) frame = requestAnimationFrame(animate);
+    };
+    frame = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(frame);
+  }, [vehicle.latitude, vehicle.longitude, vehicle.course, vehicle.state]);
+
+  return (
+    <Marker
+      position={initialPosition.current}
+      icon={icon}
+      ref={(instance) => {
+        marker.current = instance;
+        if (instance) markerRefs.current.set(vehicle.id, instance);
+        else markerRefs.current.delete(vehicle.id);
+      }}
+      eventHandlers={{ click: () => onVehicleMarkerClick?.(vehicle.id) }}
+    >
+      <Popup>{vehicle.popup}</Popup>
+    </Marker>
+  );
+}
+
 export default function TrackerMap({
   latitude,
   longitude,
   name,
   course = 0,
-  state = "parked",
+  state = "static",
   route = [],
   fitRoute = false,
   followPosition = true,
@@ -144,7 +218,7 @@ export default function TrackerMap({
 }: Props) {
   const markerRefs = useRef(new Map<number, L.Marker>());
   const icon = getVehicleIcon(
-    state,
+    state === "static" ? "parked" : state,
     name,
     course,
   );
@@ -206,20 +280,12 @@ export default function TrackerMap({
       {followPosition && <FocusPosition latitude={latitude} longitude={longitude} />}
       <MapClickHandler onMapClick={onMapClick} />
       {vehicles !== undefined && vehicles.map((vehicle) => (
-        <Marker
+        <AnimatedVehicleMarker
           key={vehicle.id}
-          position={[vehicle.latitude, vehicle.longitude]}
-          icon={getVehicleIcon(vehicle.state, vehicle.label, vehicle.course)}
-          ref={(marker) => {
-            if (marker) markerRefs.current.set(vehicle.id, marker);
-            else markerRefs.current.delete(vehicle.id);
-          }}
-          eventHandlers={{
-            click: () => onVehicleMarkerClick?.(vehicle.id),
-          }}
-        >
-          <Popup>{vehicle.popup}</Popup>
-        </Marker>
+          vehicle={vehicle}
+          markerRefs={markerRefs}
+          onVehicleMarkerClick={onVehicleMarkerClick}
+        />
       ))}
       {vehicles !== undefined && (
         <FocusVehicle

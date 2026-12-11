@@ -1,5 +1,7 @@
 "use client";
 
+import type { ReactNode } from "react";
+
 export type VehicleDisplayState =
   | "moving"
   | "parked"
@@ -18,6 +20,7 @@ type Props = {
   plate?: string | null;
   state: VehicleDisplayState;
   stateLabel: string;
+  stateIcon: ReactNode;
   speedKmh: number | null;
   stateDuration?: string;
   lastUpdate: string;
@@ -34,6 +37,7 @@ export default function VehicleQuickDetails({
   plate,
   state,
   stateLabel,
+  stateIcon,
   speedKmh,
   stateDuration = "—",
   lastUpdate,
@@ -51,7 +55,10 @@ export default function VehicleQuickDetails({
           <strong>{name}</strong>
           <span className={!plate ? "no-plate" : ""}>{plate || "Sem matrícula"}</span>
         </div>
-        <span className={`vehicle-quick-state ${state}`}>{stateLabel}</span>
+        <span className={`vehicle-quick-state ${state}`}>
+          {stateIcon}
+          {stateLabel}
+        </span>
       </header>
       {!compact && warning && (
         <p className="vehicle-quick-warning" role="status">{warning}</p>
@@ -69,12 +76,10 @@ export default function VehicleQuickDetails({
           <dt>Última actualização</dt>
           <dd>{lastUpdate}</dd>
         </div>
-        {address && (
-          <div className="vehicle-quick-address">
-            <dt>Morada</dt>
-            <dd>{address}</dd>
-          </div>
-        )}
+        <div className="vehicle-quick-address">
+          <dt>Morada</dt>
+          <dd>{address || "—"}</dd>
+        </div>
       </dl>
       {!compact && technicalFields.length > 0 && (
         <div className="vehicle-quick-technical">
@@ -91,7 +96,7 @@ export default function VehicleQuickDetails({
       )}
       {!compact && missingTechnicalFields.length > 0 && (
         <p className="vehicle-quick-missing">
-          Este rastreador não envia {missingTechnicalFields.join(", ")}.
+          Sem dados para {missingTechnicalFields.join(", ")}.
         </p>
       )}
       {onViewProfile && (

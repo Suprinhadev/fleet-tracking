@@ -2,6 +2,7 @@ export type LivePosition = {
   id: number;
   deviceId: number;
   fixTime: string;
+  deviceTime?: string | null;
   speed: number;
   attributes?: Record<string, unknown>;
 };
@@ -24,6 +25,17 @@ export type VehicleState =
 
 export const MAX_POSITION_AGE_MS = 10 * 60 * 1000;
 export const MAX_STATIONARY_SPEED_KNOTS = 0.5;
+export const MAX_COMMUNICATION_AGE_MS = 30 * 60 * 1000;
+
+export type DeviceConnection = {
+  status?: string | null;
+  lastUpdate?: string | null;
+};
+
+function positionTime(position: LivePosition): number {
+  const fixTime = Date.parse(position.fixTime || "");
+  return Number.isFinite(fixTime) ? fixTime : Date.parse(position.deviceTime || "");
+}
 
 export function isValidCoordinates(latitude: unknown, longitude: unknown): boolean {
   return (
@@ -72,13 +84,10 @@ export function getVehicleState(
     longitude?: number;
   }) | null | undefined,
   now = Date.now(),
-  offlineAfterMs = 30 * 60 * 1000,
-  deviceStatus?: string,
+  offlineAfterMs = MAX_COMMUNICATION_AGE_MS,
+  device?: DeviceConnection,
 ): VehicleState {
-  const connectionStatus = deviceStatus?.toLowerCase();
-  if (!position) {
-    return connectionStatus === "online" ? "unknown" : "offline";
-  }
+  if (!position) return "offline";
 
   if (
     position.latitude !== undefined ||
@@ -89,30 +98,30 @@ export function getVehicleState(
     }
   }
 
-  const fixTime = Date.parse(position.fixTime);
+  const fixTime = positionTime(position);
   if (!Number.isFinite(fixTime) || now - fixTime < 0) return "stale";
 
   const age = now - fixTime;
-  if (connectionStatus !== "online" && age > offlineAfterMs) return "offline";
-  if (connectionStatus !== "online" && age > MAX_POSITION_AGE_MS) return "stale";
-
+  const times = [
+    fixTime,
+    Date.parse(position.deviceTime || ""),
+    device?.status?.toLowerCase() === "online"
+      ? Date.parse(device.lastUpdate || "")
+      : NaN,
+  ].filter((time) => Number.isFinite(time) && time <= now);
+  if (now - Math.max(...times) > offlineAfterMs) return "offline";
   if (typeof position.speed !== "number" ||
-      !Number.isFinite(position.speed) ||
-      position.speed < 0) {
-    return "unknown";
-  }
+      !Number.isFinite(position.speed) || position.speed < 0) return "unknown";
   if (
     position.speed > MAX_STATIONARY_SPEED_KNOTS ||
     position.attributes?.motion === true ||
     position.attributes?.motion === "true"
-  ) {
-    return "moving";
-  }
+  ) return age > MAX_POSITION_AGE_MS ? "stale" : "moving";
 
   const ignition = position.attributes?.ignition;
-  if (ignition === false || ignition === "false") return "parked";
   if (ignition === true || ignition === "true") return "idle";
-  return "parked";
+  if (ignition === false || ignition === "false" || ignition == null) return "parked";
+  return "unknown";
 }
 
 export function mergeLatestPositions<T extends LivePosition>(
@@ -126,7 +135,7 @@ export function mergeLatestPositions<T extends LivePosition>(
       continue;
     }
 
-    const fixTime = Date.parse(position.fixTime);
+    const fixTime = positionTime(position);
     if (!Number.isFinite(fixTime)) continue;
 
     const previous = latestByDevice.get(position.deviceId);
@@ -135,7 +144,7 @@ export function mergeLatestPositions<T extends LivePosition>(
       continue;
     }
 
-    const previousFixTime = Date.parse(previous.fixTime);
+    const previousFixTime = positionTime(previous);
     if (
       fixTime > previousFixTime ||
       (fixTime === previousFixTime && position.id >= previous.id)
@@ -145,6 +154,6 @@ export function mergeLatestPositions<T extends LivePosition>(
   }
 
   return Array.from(latestByDevice.values()).sort(
-    (a, b) => Date.parse(b.fixTime) - Date.parse(a.fixTime),
+    (a, b) => positionTime(b) - positionTime(a),
   );
 }

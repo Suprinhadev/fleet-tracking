@@ -9,7 +9,9 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import type { TripReport } from "../lib/trips";
+import type { VehicleDisplayState } from "./VehicleQuickDetails";
 
 export type VehicleProfileTab = "summary" | "trips" | "alerts" | "audit";
 
@@ -56,6 +58,8 @@ type Props = {
     warning?: string | null;
   };
   stateLabel: string;
+  state: VehicleDisplayState;
+  stateIcon: ReactNode;
   trips: TripReport[];
   tripsLoading: boolean;
   tripsError?: string;
@@ -96,6 +100,8 @@ export default function VehicleProfileView({
   onTabChange,
   position,
   stateLabel,
+  state,
+  stateIcon,
   trips,
   tripsLoading,
   tripsError,
@@ -147,7 +153,10 @@ export default function VehicleProfileView({
                 <h2>{vehicle.name || "—"}</h2>
                 <p>{vehicle.plate || "—"}</p>
               </div>
-              <span className="vehicle-profile-state">{stateLabel || "—"}</span>
+              <span className={`vehicle-profile-state ${state}`}>
+                {stateIcon}
+                {stateLabel || "—"}
+              </span>
             </header>
             <dl className="vehicle-profile-fields">
               <div><dt>Marca</dt><dd>{vehicle.brand || "—"}</dd></div>

@@ -14,25 +14,26 @@ export type TripReport = {
   endPositionId?: number;
 };
 
-export type TripReportDevice = {
-  id: number;
-  name: string;
-  plate?: string | null;
-  brand?: string | null;
-  model?: string | null;
+export type ReportRange = { deviceId: number; from: string; to: string };
+export type TripsBatchResponse = {
+  tripsByDevice: Record<string, unknown[]>;
+  failedDeviceIds: number[];
 };
 
-export type TripReportFilter = {
-  search?: string;
-  deviceIds?: readonly number[];
-};
+export function reportRangeParams(range: ReportRange): URLSearchParams {
+  return new URLSearchParams({
+    deviceId: String(range.deviceId),
+    from: range.from,
+    to: range.to,
+  });
+}
 
 export type TripReportCsvOptions = {
   deviceName: string;
   plate?: string | null;
+  vehicles?: Array<{ id: number; name: string; plate?: string | null; failed?: boolean }>;
   period: string;
   trips: TripReport[];
-  devicesById?: ReadonlyMap<number, TripReportDevice>;
   selectedTrip?: TripReport | null;
   stops?: Array<{
     startTime: string;
@@ -70,10 +71,14 @@ function getStopDurationMinutes(stop: {
 
 export function buildTripReportCsv(options: TripReportCsvOptions): string {
   const summary = summarizeTripReports(options.trips);
+  const vehicles = options.vehicles ?? [];
+  const vehicleForTrip = (id: number) => vehicles.find((vehicle) => vehicle.id === id);
   const rows: Array<Array<string | number | null | undefined>> = [
     ["Relatório de viagens"],
-    ["Veículo", options.deviceName],
-    ["Matrícula", options.plate || "—"],
+    ...(vehicles.length > 1 ? [["Veículos", vehicles.length]] : [
+      ["Veículo", options.deviceName],
+      ["Matrícula", options.plate || "—"],
+    ]),
     ["Período", options.period],
     [],
     ["Resumo"],
@@ -86,49 +91,71 @@ export function buildTripReportCsv(options: TripReportCsvOptions): string {
     ["Velocidade máxima (km/h)", summary.maxSpeedKmh === null
       ? "—"
       : Number(summary.maxSpeedKmh.toFixed(1))],
+  ];
+
+  if (vehicles.length > 1) {
+    rows.push(
+      [],
+      ["Resumo por veículo"],
+      ["Veículo", "Matrícula", "Viagens válidas", "Viagens inválidas", "Distância total (km)", "Estado"],
+      ...vehicles.map((vehicle) => {
+        const vehicleSummary = summarizeTripReports(options.trips.filter((trip) => trip.deviceId === vehicle.id));
+        return [
+          vehicle.name, vehicle.plate || "—",
+          vehicle.failed ? null : vehicleSummary.validCount,
+          vehicle.failed ? null : vehicleSummary.invalidCount,
+          vehicle.failed ? null : Number(vehicleSummary.distanceKm.toFixed(2)),
+          vehicle.failed ? "Dados indisponíveis" : "Disponível",
+        ];
+      }),
+    );
+    if (vehicles.some((vehicle) => vehicle.failed)) {
+      rows.push(["Aviso", "Dados incompletos; os totais são parciais."]);
+    }
+  }
+
+  rows.push(
     [],
     ["Viagens"],
     [
+      "Veículo",
+      "Matrícula",
       "Início (ISO)",
       "Fim (ISO)",
       "Duração (min)",
       "Distância (km)",
       "Velocidade média (km/h)",
       "Velocidade máxima (km/h)",
-      "Veículo",
-      "Matrícula",
       "Estado",
       "Observação",
     ],
-    ...options.trips.map((trip) => {
-      const device = options.devicesById?.get(trip.deviceId);
-      return [
-        trip.startTime,
-        trip.endTime,
-        trip.valid && trip.durationMs !== null
-          ? Number((trip.durationMs / 60_000).toFixed(1))
-          : null,
-        trip.valid && trip.distanceMeters !== null
-          ? Number((trip.distanceMeters / 1000).toFixed(2))
-          : null,
-        trip.valid && trip.averageSpeedKmh !== null
-          ? Number(trip.averageSpeedKmh.toFixed(1))
-          : null,
-        trip.valid && trip.maxSpeedKmh !== null
-          ? Number(trip.maxSpeedKmh.toFixed(1))
-          : null,
-        device?.name || `Veículo ${trip.deviceId}`,
-        device?.plate || "—",
-        trip.valid ? "Válida" : "Inválida",
-        trip.issue,
-      ];
-    }),
-  ];
+    ...options.trips.map((trip) => [
+      vehicleForTrip(trip.deviceId)?.name || (vehicles.length > 1 ? `Veículo ${trip.deviceId}` : options.deviceName),
+      vehicleForTrip(trip.deviceId)?.plate || (vehicles.length > 1 ? "—" : options.plate || "—"),
+      trip.startTime,
+      trip.endTime,
+      trip.valid && trip.durationMs !== null
+        ? Number((trip.durationMs / 60_000).toFixed(1))
+        : null,
+      trip.valid && trip.distanceMeters !== null
+        ? Number((trip.distanceMeters / 1000).toFixed(2))
+        : null,
+      trip.valid && trip.averageSpeedKmh !== null
+        ? Number(trip.averageSpeedKmh.toFixed(1))
+        : null,
+      trip.valid && trip.maxSpeedKmh !== null
+        ? Number(trip.maxSpeedKmh.toFixed(1))
+        : null,
+      trip.valid ? "Válida" : "Inválida",
+      trip.issue,
+    ]),
+  );
 
   if (options.selectedTrip) {
     rows.push(
       [],
       ["Paragens da viagem selecionada", options.selectedTrip.startTime],
+      ["Veículo", vehicleForTrip(options.selectedTrip.deviceId)?.name || options.deviceName],
       ["Início (ISO)", "Fim (ISO)", "Duração (min)"],
     );
     if (options.stops?.length) {
@@ -213,36 +240,6 @@ export function normalizeTripReports(value: unknown): TripReport[] {
   });
 }
 
-export function filterTripReports(
-  trips: TripReport[],
-  devices: TripReportDevice[],
-  filter: TripReportFilter = {},
-): TripReport[] {
-  const search = filter.search?.trim().toLocaleLowerCase() || "";
-  const allowedDeviceIds = filter.deviceIds
-    ? new Set(filter.deviceIds)
-    : null;
-  const matchingDeviceIds = new Set(
-    devices
-      .filter((device) =>
-        (!allowedDeviceIds || allowedDeviceIds.has(device.id)) &&
-        (!search || [
-          device.name,
-          device.plate,
-          device.brand,
-          device.model,
-        ].some((value) => value?.toLocaleLowerCase().includes(search))),
-      )
-      .map((device) => device.id),
-  );
-
-  return trips
-    .filter((trip) => matchingDeviceIds.has(trip.deviceId))
-    .sort((left, right) =>
-      Date.parse(right.startTime) - Date.parse(left.startTime),
-    );
-}
-
 export function summarizeTripReports(trips: TripReport[]) {
   const validTrips = trips.filter((trip) => trip.valid);
   const totalDistanceMeters = validTrips.reduce(
@@ -264,6 +261,7 @@ export function summarizeTripReports(trips: TripReport[]) {
     validCount: validTrips.length,
     invalidCount: trips.length - validTrips.length,
     distanceKm: totalDistanceMeters / 1000,
+    durationMs: totalDurationMs,
     averageSpeedKmh: totalDurationMs > 0
       ? totalDistanceMeters * 3600 / totalDurationMs
       : null,

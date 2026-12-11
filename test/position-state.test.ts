@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   getVehicleState,
   getLivePositionStatus,
+  getVehicleState,
   isValidCoordinates,
   mergeLatestPositions,
 } from "../web/lib/position-state.js";
@@ -32,6 +33,40 @@ test("position updates keep the newest fix per device across REST and live event
     latest,
     position(2, 21, "2026-03-01T11:59:10.000Z", 1),
   ]);
+});
+
+test("stationary vehicles are parked without requiring an ignition reading", () => {
+  const recent = position(1, 1, "2026-03-01T11:59:00.000Z");
+  for (const ignition of [false, undefined, null]) {
+    assert.equal(getVehicleState({ ...recent, attributes: { ignition } }, NOW), "parked");
+  }
+  assert.equal(getVehicleState({ ...recent, attributes: { ignition: true } }, NOW), "idle");
+  assert.equal(getVehicleState({ ...recent, speed: 2 }, NOW), "moving");
+  assert.equal(getVehicleState({ ...recent, speed: Number.NaN }, NOW), "unknown");
+});
+
+test("vehicle status observes communication and position age boundaries", () => {
+  const atLimit = position(1, 1, "2026-03-01T11:30:00.000Z");
+  const expired = position(1, 1, "2026-03-01T11:29:59.999Z");
+  assert.equal(getVehicleState(null, NOW), "offline");
+  assert.equal(getVehicleState(atLimit, NOW), "parked");
+  assert.equal(getVehicleState(expired, NOW), "offline");
+  assert.equal(getVehicleState(expired, NOW, undefined, {
+    status: "online", lastUpdate: "2026-03-01T11:59:00.000Z",
+  }), "parked");
+  assert.equal(getVehicleState(expired, NOW, undefined, {
+    status: "offline", lastUpdate: "2026-03-01T11:59:00.000Z",
+  }), "offline");
+  assert.equal(getVehicleState({ ...expired, deviceTime: "2026-03-01T11:59:00.000Z" }, NOW), "parked");
+  assert.equal(getVehicleState({ ...atLimit, speed: 1 }, NOW), "stale");
+  assert.equal(getVehicleState(position(1, 1, "2026-03-01T12:00:01.000Z"), NOW), "stale");
+});
+
+test("deviceTime is used when fixTime is absent without relaxing engine safety", () => {
+  const update = { ...position(1, 1, ""), deviceTime: "2026-03-01T11:59:00.000Z" };
+  assert.deepEqual(mergeLatestPositions([], [update]), [update]);
+  assert.equal(getVehicleState(update, NOW), "parked");
+  assert.equal(getLivePositionStatus(update, NOW), "stale");
 });
 
 test("position merge retains every vehicle instead of applying a fleet-wide cap", () => {

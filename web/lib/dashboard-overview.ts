@@ -4,7 +4,8 @@ type OverviewDevice = {
   id: number;
   name?: string;
   plate?: string | null;
-  status?: string;
+  status?: string | null;
+  lastUpdate?: string | null;
   registrationStatus?: "active" | "inactive" | "suspended";
 };
 
@@ -12,6 +13,7 @@ type OverviewPosition = {
   id: number;
   deviceId: number;
   fixTime: string;
+  deviceTime?: string | null;
   speed: number;
   latitude?: number;
   longitude?: number;
@@ -37,6 +39,8 @@ export type OverviewAlertCounts = {
   geofence: number;
 };
 
+export type OverviewAlertCategory = keyof OverviewAlertCounts;
+
 export type OverviewAttentionVehicle = {
   id: number;
   name: string;
@@ -55,14 +59,15 @@ export function getOverviewAttentionVehicles(
   return devices
     .flatMap((device) => {
       const position = positionsById.get(device.id);
-      if (getVehicleState(position, now, undefined, device.status) !== "offline") return [];
+      if (getVehicleState(position, now, undefined, device) !== "offline") return [];
 
-      const fixTime = position ? Date.parse(position.fixTime) : Number.NaN;
+      const lastPositionAt = position?.fixTime || position?.deviceTime || null;
+      const fixTime = lastPositionAt ? Date.parse(lastPositionAt) : Number.NaN;
       return [{
         id: device.id,
         name: device.name || "Veículo sem nome",
         plate: device.plate || null,
-        lastPositionAt: position?.fixTime || null,
+        lastPositionAt,
         offlineDurationMs: Number.isFinite(fixTime)
           ? Math.max(0, now - fixTime)
           : null,
@@ -75,16 +80,7 @@ export function getOverviewAttentionVehicles(
     });
 }
 
-export function formatOfflineDuration(durationMs: number): string {
-  const totalMinutes = Math.floor(Math.max(0, durationMs) / 60_000);
-  const days = Math.floor(totalMinutes / 1_440);
-  const hours = Math.floor((totalMinutes % 1_440) / 60);
-  const minutes = totalMinutes % 60;
-
-  if (days > 0) return `${days} d ${hours} h`;
-  if (hours > 0) return `${hours} h ${minutes} min`;
-  return `${minutes} min`;
-}
+export { formatDuration as formatOfflineDuration } from "./units";
 
 export function summarizeOverviewFleet(
   devices: OverviewDevice[],
@@ -104,12 +100,7 @@ export function summarizeOverviewFleet(
   };
 
   for (const deviceId of deviceIds) {
-    const state = getVehicleState(
-      positionsById.get(deviceId),
-      now,
-      undefined,
-      devicesById.get(deviceId)?.status,
-    );
+    const state = getVehicleState(positionsById.get(deviceId), now, undefined, devicesById.get(deviceId));
     if (state === "moving") counts.moving += 1;
     else if (state === "parked") counts.parked += 1;
     else if (state === "idle") counts.idle += 1;
@@ -132,6 +123,24 @@ function normalizeAlertType(value: unknown): string {
     : "";
 }
 
+export function getOverviewAlertCategory(
+  alert: Pick<OverviewAlert, "type" | "attributes">,
+): OverviewAlertCategory | null {
+  const type = normalizeAlertType(alert.type);
+  const alarm = normalizeAlertType(alert.attributes?.alarm);
+  if (type.includes("overspeed")) return "overspeed";
+  if (type.includes("ignition")) return "ignition";
+  if (
+    type.includes("deviceoffline") ||
+    type.includes("battery") ||
+    alarm.includes("battery")
+  ) {
+    return "batteryOrOffline";
+  }
+  if (type.includes("geofence")) return "geofence";
+  return null;
+}
+
 export function countOpenOverviewAlerts(alerts: OverviewAlert[]): OverviewAlertCounts {
   const counts: OverviewAlertCounts = {
     overspeed: 0,
@@ -142,19 +151,8 @@ export function countOpenOverviewAlerts(alerts: OverviewAlert[]): OverviewAlertC
 
   for (const alert of alerts) {
     if (alert.status !== "open") continue;
-    const type = normalizeAlertType(alert.type);
-    const alarm = normalizeAlertType(alert.attributes?.alarm);
-    if (type.includes("overspeed")) counts.overspeed += 1;
-    else if (type.includes("ignition")) counts.ignition += 1;
-    else if (
-      type.includes("deviceoffline") ||
-      type.includes("battery") ||
-      alarm.includes("battery")
-    ) {
-      counts.batteryOrOffline += 1;
-    } else if (type.includes("geofence")) {
-      counts.geofence += 1;
-    }
+    const category = getOverviewAlertCategory(alert);
+    if (category) counts[category] += 1;
   }
 
   return counts;

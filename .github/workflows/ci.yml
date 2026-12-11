@@ -1,79 +1,65 @@
 name: CI
 
 on:
-  push:
   pull_request:
-  workflow_dispatch:
+    branches:
+      - main
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
 
 jobs:
-  test-and-build:
+  verify:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: [20, 22]
+    timeout-minutes: 30
     steps:
-      - name: Checkout
+      - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: "22.14.0"
           cache: npm
           cache-dependency-path: |
             package-lock.json
             web/package-lock.json
 
-      - name: Install backend dependencies
+      - name: Install API dependencies
         run: npm ci
 
-      - name: Test backend
+      - name: Test API
         run: npm test
 
-      - name: Build backend
+      - name: Build API
         run: npm run build
 
-      - name: Install frontend dependencies
-        run: npm ci --prefix web
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
 
-      - name: Build frontend
-        run: npm --prefix web run build
-
-  container-build:
-    runs-on: ubuntu-latest
-    needs: test-and-build
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build API image
-        run: docker build --tag fleet-api:ci .
-
-  e2e:
-    runs-on: ubuntu-latest
-    needs: test-and-build
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install frontend dependencies
-        run: npm ci --prefix web
+      - name: Build web
+        working-directory: web
+        run: npm run build
 
       - name: Install Playwright Chromium
         working-directory: web
         run: npx playwright install --with-deps chromium
 
-      - name: Run end-to-end tests
+      - name: Run Playwright E2E tests
         working-directory: web
-        run: npm run e2e
+        run: npm run test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report/
+            web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7

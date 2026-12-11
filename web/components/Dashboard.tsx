@@ -9,6 +9,7 @@ import {
   BatteryWarning,
   Bell,
   Bike,
+  Building2,
   Bus,
   BusFront,
   CarFront,
@@ -19,19 +20,22 @@ import {
   Eye,
   EyeOff,
   Gauge,
-  Home,
   Info,
+  LayoutDashboard,
   LogOut,
+  Map as MapIcon,
   MapPinned,
   Menu,
   Navigation,
   Pause,
+  Pentagon,
   Play,
   Power,
   Printer,
   RotateCcw,
   Route,
   Search,
+  ScrollText,
   Settings,
   ShieldCheck,
   Truck,
@@ -52,11 +56,9 @@ import {
 } from "./DashboardUI";
 import { getEngineStopBlockReason } from "../lib/engine-stop";
 import { polygonAreaWkt } from "../lib/geofences";
-import { getVehicleTelemetryFields } from "../lib/vehicle-telemetry";
-import { getChangedProfileEmail } from "../lib/profile-email";
-import { mergeDeviceUpdates } from "../lib/device-updates";
 import {
   getVehicleState,
+  getLivePositionStatus,
   isValidCoordinates,
   MAX_POSITION_AGE_MS,
   mergeLatestPositions,
@@ -64,28 +66,36 @@ import {
 import {
   countOpenOverviewAlerts,
   formatOfflineDuration,
+  getOverviewAlertCategory,
   getOverviewAttentionVehicles,
   summarizeOverviewFleet,
+  type OverviewAlertCategory,
 } from "../lib/dashboard-overview";
 import {
   buildTripReportCsv,
-  filterTripReports,
   normalizeTripReports,
+  reportRangeParams,
   summarizeTripReports,
   type TripReport,
-  type TripReportDevice,
+  type TripsBatchResponse,
 } from "../lib/trips";
 import {
   InvalidPlaybackPayloadError,
   normalizePlaybackPoints,
   type PlaybackPoint,
 } from "../lib/playback";
-import { knotsToKilometersPerHour } from "../lib/units";
+import { hasConfirmedSpeedLimit } from "../lib/speed-limit-response";
+import { parseRolePresets, type RolePreset } from "../lib/role-presets";
+import { mergeDeviceUpdates } from "../lib/device-updates";
+import { formatDuration, knotsToKilometersPerHour } from "../lib/units";
 import VehicleQuickDetails, {
   type VehicleDisplayState,
   type VehicleTechnicalField,
 } from "./VehicleQuickDetails";
 import VehicleProfileView, { type VehicleProfileTab } from "./VehicleProfileView";
+import AccountMenu, { type Profile } from "./AccountMenu";
+import UserOverview from "./UserOverview";
+import RolePresets from "./RolePresets";
 
 const TrackerMap = dynamic(() => import("./TrackerMap"), { ssr: false });
 
@@ -110,9 +120,9 @@ type Device = {
   chassis?: string | null;
   simPhone?: string | null;
   registrationStatus?: "active" | "inactive" | "suspended";
-  speedLimitKmh?: number | null;
   deletedAt?: string | null;
   deletedBy?: string | null;
+  speedLimitKmh?: number | null;
 };
 
 type VehicleType = "car" | "truck" | "bus" | "motorcycle" | "van";
@@ -125,6 +135,12 @@ const vehicleTypeOptions: Array<{ value: VehicleType; label: string }> = [
   { value: "van", label: "Carrinha" },
 ];
 
+const permissionPresetOptions = [
+  { value: "consulta", label: "Consulta" },
+  { value: "operacional", label: "Operacional" },
+  { value: "completo", label: "Completo" },
+] as const;
+
 function getVehicleType(device?: Pick<Device, "vehicleType" | "category"> | null): VehicleType {
   const type = device?.vehicleType || device?.category;
   return vehicleTypeOptions.find((option) => option.value === type)?.value || "car";
@@ -135,7 +151,7 @@ function getRoleLabel(role: string): string {
     case "developer":
       return "Programador";
     case "owner":
-      return "Dono";
+      return "Admin";
     case "manager":
       return "Gestor";
     case "dispatcher":
@@ -210,6 +226,29 @@ function InfoTip({ label, children }: { label: string; children: string }) {
   );
 }
 
+function formValidationMessage(event: React.FormEvent<HTMLFormElement>): string | null {
+  const field = event.target;
+  if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement || field instanceof HTMLTextAreaElement) ||
+      event.currentTarget.querySelector(":invalid") !== field) return null;
+  const labels: Record<string, string> = {
+    name: "nome", plate: "matrícula", imei: "IMEI", displayName: "nome",
+    email: "email", organizationId: "organização", password: "senha inicial",
+    passwordConfirmation: "confirmação da senha", deviceId: "veículo",
+    speedLimit: "limite de velocidade", role: "papel", disabled: "estado",
+    blockedUntil: "data e hora de expiração", reason: "motivo",
+  };
+  const label = labels[field.name] || "campo";
+  if (field.validity.valueMissing) return `Preencha ${label}.`;
+  if (field.validity.tooShort && (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) {
+    return `${label} deve ter pelo menos ${field.minLength} caracteres.`;
+  }
+  if (field.validity.typeMismatch) return `Introduza um valor válido para ${label}.`;
+  if (field.validity.rangeUnderflow || field.validity.rangeOverflow || field.validity.stepMismatch) {
+    return `Introduza um valor válido para ${label}.`;
+  }
+  return `Verifique ${label}.`;
+}
+
 function formatReportDateTime(value: string): string {
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp)
@@ -242,19 +281,11 @@ function getMaputoDayRange(now = new Date()) {
   };
 }
 
-function getMaputoWeekRange(now = new Date()) {
-  const dayRange = getMaputoDayRange(now);
-  const from = new Date(Date.parse(dayRange.from) - 6 * 24 * 60 * 60 * 1000);
-  return {
-    from: from.toISOString(),
-    to: dayRange.to,
-  };
-}
-
 type Position = {
   id: number;
   deviceId: number;
   fixTime: string;
+  deviceTime?: string | null;
   latitude: number;
   longitude: number;
   speed: number;
@@ -291,6 +322,109 @@ type DashboardSection =
   | "audit"
   | "settings";
 
+type DashboardVehicleState = "moving" | "parked" | "idle" | "offline";
+type AlertStatusFilter = FleetAlert["status"] | "all";
+
+type DashboardMiniLinkOptions = {
+  section: DashboardSection;
+  state?: DashboardVehicleState;
+  groupId?: string;
+  incomplete?: boolean;
+  status?: FleetAlert["status"];
+  category?: OverviewAlertCategory;
+  period?: "today";
+};
+
+function buildDashboardMiniLink(options: DashboardMiniLinkOptions) {
+  const params = new URLSearchParams({ section: options.section });
+  if (
+    options.state &&
+    (options.section === "map" || options.section === "vehicles")
+  ) {
+    params.set("state", options.state);
+  }
+  if (
+    (options.section === "map" || options.section === "alerts") &&
+    options.groupId
+  ) {
+    params.set("group", options.groupId);
+  }
+  if (options.section === "vehicles" && options.incomplete) {
+    params.set("incomplete", "true");
+  }
+  if (options.section === "alerts") {
+    if (options.status) params.set("status", options.status);
+    if (options.category) params.set("category", options.category);
+  }
+  if (options.section === "trips" && options.period === "today") {
+    params.set("period", "today");
+  }
+  return `/?${params.toString()}`;
+}
+
+function replaceDashboardLocation(options: DashboardMiniLinkOptions) {
+  window.history.replaceState(
+    window.history.state,
+    "",
+    buildDashboardMiniLink(options),
+  );
+}
+
+function pushDashboardLocation(options: DashboardMiniLinkOptions) {
+  window.history.pushState(
+    window.history.state,
+    "",
+    buildDashboardMiniLink(options),
+  );
+}
+
+function getDashboardSection(value: string | null): DashboardSection | null {
+  switch (value) {
+    case "overview":
+    case "map":
+    case "vehicles":
+    case "trips":
+    case "alerts":
+    case "users":
+    case "geofences":
+    case "audit":
+    case "settings":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function isDashboardVehicleState(
+  value: string | null,
+): value is DashboardVehicleState {
+  return value === "moving" ||
+    value === "parked" ||
+    value === "idle" ||
+    value === "offline";
+}
+
+function isAlertStatusFilter(value: string | null): value is AlertStatusFilter {
+  return value === "all" ||
+    value === "open" ||
+    value === "acknowledged" ||
+    value === "resolved";
+}
+
+function isOverviewAlertCategory(
+  value: string | null,
+): value is OverviewAlertCategory {
+  return value === "overspeed" ||
+    value === "ignition" ||
+    value === "batteryOrOffline" ||
+    value === "geofence";
+}
+
+function isUuid(value: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    .test(value);
+}
+
 type VehicleActionMenuState = {
   deviceId: number;
   top: number;
@@ -312,13 +446,14 @@ type RemoteCommandRequest = {
 type FleetUser = {
   id: string;
   email?: string;
-  contact?: string | null;
   displayName: string | null;
   role: string;
   disabled: boolean;
+  status?: "active" | "disabled" | "deleted";
   blockedUntil?: string | null;
   deletedAt?: string | null;
   deletionReason?: string | null;
+  deletionRequestPending?: boolean;
   createdAt: string;
   deviceIds: number[];
   organizationId?: string | null;
@@ -328,10 +463,27 @@ type FleetUser = {
   playbackMaxDays?: number;
 };
 
-type AccountLifecycleDialog = {
-  action: "block" | "delete";
-  user: FleetUser;
+type UserLifecycleStatus = "active" | "disabled" | "deleted";
+type UserLifecycleAction = "block" | "delete" | "restore";
+type DeletionRequest = {
+  id: string;
+  requested_by: string;
+  target_user_id: string;
+  reason: string;
+  status: "pending";
 };
+
+function isDeletionRequest(value: unknown): value is DeletionRequest {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.id === "string" && typeof record.requested_by === "string" &&
+    typeof record.target_user_id === "string" && typeof record.reason === "string" &&
+    record.status === "pending";
+}
+
+function userLifecycleStatus(user: FleetUser): UserLifecycleStatus {
+  return user.status || (user.deletedAt ? "deleted" : user.disabled ? "disabled" : "active");
+}
 
 const userPermissionOptions = [
   ["map.view", "Ver mapa e posições"],
@@ -374,7 +526,6 @@ type Organization = {
   name: string;
   kind: "platform" | "owner" | "customer" | "individual";
   status: "active" | "suspended";
-  archived_at?: string | null;
   contact_name?: string | null;
   email?: string | null;
   phone?: string | null;
@@ -397,15 +548,23 @@ type VehicleGroup = {
   organization_id: string;
   name: string;
   description?: string | null;
-  speed_limit_kmh?: number | null;
   vehicle_group_members?: Array<{ traccar_device_id: number }>;
+};
+
+type VehicleGroupEditorState = {
+  id: string;
+  name: string;
+  description: string;
+  deviceIds: number[];
+  saving: boolean;
+  error: string;
 };
 
 function getVehicleDisplayState(
   position: Position | undefined,
-  deviceStatus?: string,
+  device?: Device,
 ): VehicleDisplayState {
-  const state = getVehicleState(position, Date.now(), undefined, deviceStatus);
+  const state = getVehicleState(position, undefined, undefined, device);
   if (state === "stale") return "stale";
   if (state === "gps-invalid" || state === "unknown") return "unknown";
   return state;
@@ -422,10 +581,21 @@ function getVehicleDisplayStateLabel(state: VehicleDisplayState): string {
     case "offline":
       return "Offline";
     case "stale":
-      return "Sem estado actual";
+      return "Desatualizado";
     default:
       return "Estado desconhecido";
   }
+}
+
+function getVehicleStateIcon(
+  state: VehicleDisplayState | "all",
+  size = 14,
+) {
+  if (state === "moving") return <Activity size={size} aria-hidden="true" />;
+  if (state === "parked") return <CircleGauge size={size} aria-hidden="true" />;
+  if (state === "idle") return <Clock3 size={size} aria-hidden="true" />;
+  if (state === "all") return <Info size={size} aria-hidden="true" />;
+  return <WifiOff size={size} aria-hidden="true" />;
 }
 
 type Geofence = {
@@ -460,10 +630,8 @@ const auditActionLabels: Record<string, string> = {
   geofence_created: "Geocerca criada",
   geofence_deleted: "Geocerca eliminada",
   organization_created: "Organização criada",
-  organization_archived: "Organização arquivada",
   organization_plan_assigned: "Plano atribuído à organização",
   organization_plan_updated: "Plano da organização alterado",
-  organization_restored: "Organização restaurada",
   organization_updated: "Organização atualizada",
   plan_updated: "Plano atualizado",
   remote_engine_resume: "Motor retomado remotamente",
@@ -479,9 +647,7 @@ const auditActionLabels: Record<string, string> = {
   vehicle_deleted: "Veículo eliminado",
   vehicle_group_created: "Grupo de veículos criado",
   vehicle_group_devices_updated: "Veículos do grupo atualizados",
-  vehicle_group_speed_limit_updated: "Limite de velocidade do grupo alterado",
   vehicle_group_updated: "Grupo de veículos atualizado",
-  vehicle_speed_limit_updated: "Limite de velocidade do veículo alterado",
   vehicle_updated: "Veículo atualizado",
 };
 
@@ -505,6 +671,84 @@ function getAuditActionLabel(action: string): string {
 
 function getAuditEntityLabel(entityType: string): string {
   return auditEntityLabels[entityType] || entityType;
+}
+
+const alertTypeLabels = new Map([
+  ["overspeed", "Excesso de velocidade"],
+  ["deviceOverspeed", "Excesso de velocidade"],
+  ["ignitionOn", "Ignição ligada"],
+  ["ignitionOff", "Ignição desligada"],
+  ["deviceOffline", "Dispositivo desconectado"],
+  ["deviceOnline", "Dispositivo conectado"],
+  ["geofenceEnter", "Entrada na geocerca"],
+  ["geofenceExit", "Saída da geocerca"],
+  ["alarm", "Alarme"],
+]);
+
+function createLiveRefreshQueue(
+  load: () => Promise<number[] | null>,
+  onUnconfirmed: () => void,
+) {
+  const pending = new Map<number, number>();
+  let running = false;
+  let queued = false;
+  let stopped = false;
+  let timer: number | undefined;
+
+  const schedule = (delay: number) => {
+    if (stopped || timer !== undefined) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      void run();
+    }, delay);
+  };
+  const run = async () => {
+    if (stopped) return;
+    if (running) {
+      queued = true;
+      return;
+    }
+    running = true;
+    const requested = Array.from(pending.keys());
+    const found = await load();
+    running = false;
+    if (stopped) return;
+    let unconfirmed = false;
+    for (const id of requested) {
+      const attempts = pending.get(id);
+      if (attempts === undefined) continue;
+      if (found === null || found.includes(id)) pending.delete(id);
+      else if (attempts >= 4) {
+        pending.delete(id);
+        unconfirmed = true;
+      } else pending.set(id, attempts + 1);
+    }
+    if (unconfirmed) onUnconfirmed();
+    if (queued) {
+      queued = false;
+      schedule(0);
+    } else if (pending.size) {
+      schedule(1500);
+    }
+  };
+  return {
+    refresh: () => void run(),
+    notify: (events: unknown[]) => {
+      for (const event of events) {
+        if (!event || typeof event !== "object") continue;
+        const id: unknown = Reflect.get(event, "id");
+        if (typeof id === "number" && Number.isSafeInteger(id) && id > 0 && !pending.has(id)) {
+          pending.set(id, 0);
+        }
+      }
+      if (running) queued = true;
+      else schedule(250);
+    },
+    stop: () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    },
+  };
 }
 
 type NotificationEntry = {
@@ -548,6 +792,16 @@ function isNotificationChannelConfig(value: unknown): value is NotificationChann
     typeof channels.browser === "boolean" &&
     typeof channels.email === "boolean" &&
     typeof channels.whatsapp === "boolean";
+}
+
+function isOwnProfile(value: unknown): value is Profile {
+  if (!value || typeof value !== "object") return false;
+  const profile = value as Record<string, unknown>;
+  return typeof profile.id === "string" &&
+    typeof profile.emailVerificationRequired === "boolean" &&
+    ["displayName", "email", "contact", "whatsapp"].every(
+      (key) => profile[key] === null || typeof profile[key] === "string",
+    );
 }
 
 function getPlatformStatusLabel(status: PlatformCheckStatus) {
@@ -677,6 +931,7 @@ async function apiFailureMessage(response: Response, fallback: string) {
 export default function Dashboard() {
   const supabase = useMemo(() => browserSupabase(), []);
   const [sessionReady, setSessionReady] = useState(false);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
@@ -687,6 +942,7 @@ export default function Dashboard() {
   const [recoverySent, setRecoverySent] = useState(false);
   const [passwordVisible, setPasswordVisible] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
+  const speedLimitMutationsRef = useRef(new Map<number, number>());
   const [deletedVehicles, setDeletedVehicles] = useState<Device[]>([]);
   const [showDeletedVehicles, setShowDeletedVehicles] = useState(false);
   const [positions, setPositions] = useState<Position[]>([]);
@@ -706,20 +962,6 @@ export default function Dashboard() {
   >("all");
   const [vehicleListGroupFilter, setVehicleListGroupFilter] = useState("all");
   const [vehicleIncompleteOnly, setVehicleIncompleteOnly] = useState(false);
-  const [alertTypeFilter, setAlertTypeFilter] = useState<
-    "all" | "overspeed" | "geofence" | "harsh" | "alarm"
-  >("all");
-  const [alertStatusFilter, setAlertStatusFilter] = useState<
-    "all" | "open" | "acknowledged" | "resolved"
-  >("all");
-  const [alertWorkspaceTab, setAlertWorkspaceTab] =
-    useState<"events" | "rules">("events");
-  const [alertRuleTargetType, setAlertRuleTargetType] =
-    useState<"vehicle" | "group">("vehicle");
-  const [alertRuleTargetId, setAlertRuleTargetId] = useState("");
-  const [alertRuleValue, setAlertRuleValue] = useState("");
-  const [alertRuleFormOpen, setAlertRuleFormOpen] = useState(false);
-  const [alertRuleSaving, setAlertRuleSaving] = useState(false);
   const [dataWarning, setDataWarning] = useState("");
   const [dataRefreshing, setDataRefreshing] = useState(false);
   const [dataRefreshVersion, setDataRefreshVersion] = useState(0);
@@ -737,7 +979,6 @@ export default function Dashboard() {
   const [activeSection, setActiveSection] = useState<DashboardSection>("overview");
   const [accessRole, setAccessRole] = useState<string>("Carregando");
   const [accessRoleCode, setAccessRoleCode] = useState<string>("");
-  const [accessOrganizationId, setAccessOrganizationId] = useState<string | null>(null);
   const [accessLoaded, setAccessLoaded] = useState(false);
   const [accessDeviceIds, setAccessDeviceIds] = useState<number[]>([]);
   const [effectivePermissions, setEffectivePermissions] = useState<string[]>([]);
@@ -755,11 +996,26 @@ export default function Dashboard() {
   const [tripPeriod, setTripPeriod] = useState<
     "today" | "week" | "month" | "custom"
   >("today");
-  const [tripFiltersReady, setTripFiltersReady] = useState(false);
-  const [customRangeNeedsApply, setCustomRangeNeedsApply] = useState(false);
-  const [tripSearch, setTripSearch] = useState("");
-  const [tripUserFilter, setTripUserFilter] = useState("all");
   const [trips, setTrips] = useState<TripReport[]>([]);
+  const [tripDeviceIds, setTripDeviceIds] = useState<number[] | null>(null);
+  const [tripPickerOpen, setTripPickerOpen] = useState(false);
+  const [tripSelectionLimitWarning, setTripSelectionLimitWarning] = useState(false);
+  const tripPickerRef = useRef<HTMLDetailsElement>(null);
+  const [tripExportOpen, setTripExportOpen] = useState(false);
+  const tripExportRef = useRef<HTMLDetailsElement>(null);
+  const [tripSummaryOpen, setTripSummaryOpen] = useState(false);
+  const tripSummaryTriggerRef = useRef<HTMLButtonElement>(null);
+  const tripSummaryContentRef = useRef<HTMLDivElement>(null);
+  const selectedTripDeviceIds = useMemo(() => {
+    const visibleIds = new Set(devices.map((device) => device.id));
+    return tripDeviceIds === null ? [...visibleIds] : tripDeviceIds.filter((id) => visibleIds.has(id));
+  }, [devices, tripDeviceIds]);
+  const selectedTripDeviceSet = useMemo(() => new Set(selectedTripDeviceIds), [selectedTripDeviceIds]);
+  const tripVisibleDeviceIdsSignature = devices.map((device) => device.id).join(",");
+  const [tripFailedIds, setTripFailedIds] = useState<number[]>([]);
+  const [tripStopDuration, setTripStopDuration] = useState<number | null>(null);
+  const [tripReportDeviceIds, setTripReportDeviceIds] = useState<number[]>([]);
+  const tripReportRequestRef = useRef(0);
   const [overviewTrips, setOverviewTrips] = useState<TripReport[]>([]);
   const [overviewTripsLoading, setOverviewTripsLoading] = useState(false);
   const [overviewTripsError, setOverviewTripsError] = useState("");
@@ -777,28 +1033,61 @@ export default function Dashboard() {
   const [alertsLoading, setAlertsLoading] = useState(false);
   const [alertsLoadError, setAlertsLoadError] = useState("");
   const [alertsRefreshVersion, setAlertsRefreshVersion] = useState(0);
+  const alertLiveRefreshRef = useRef<((events: unknown[]) => void) | null>(null);
+  const alertMutationRef = useRef(0);
+  const [alertStatusFilter, setAlertStatusFilter] =
+    useState<AlertStatusFilter>("all");
+  const [alertCategoryFilter, setAlertCategoryFilter] =
+    useState<OverviewAlertCategory | "all">("all");
+  const [alertGroupFilterId, setAlertGroupFilterId] = useState("all");
+  const [alertWorkspaceTab, setAlertWorkspaceTab] =
+    useState<"events" | "rules">("events");
+  const [speedRuleFormOpen, setSpeedRuleFormOpen] = useState(false);
+  const [speedRuleDeviceId, setSpeedRuleDeviceId] = useState("");
+  const [speedRuleValue, setSpeedRuleValue] = useState("");
+  const [speedRuleSaving, setSpeedRuleSaving] = useState(false);
+  const [speedRuleFeedback, setSpeedRuleFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
   const [fleetUsers, setFleetUsers] = useState<FleetUser[]>([]);
+  const [overviewUserId, setOverviewUserId] = useState<string | null>(null);
+  const overviewUserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersLoadError, setUsersLoadError] = useState("");
-  const [userOverviewTarget, setUserOverviewTarget] = useState<FleetUser | null>(null);
-  const [userOverviewAuditEntries, setUserOverviewAuditEntries] = useState<AuditEntry[]>([]);
-  const [userOverviewAuditLoading, setUserOverviewAuditLoading] = useState(false);
-  const [userOverviewAuditError, setUserOverviewAuditError] = useState("");
+  const [usersRefreshVersion, setUsersRefreshVersion] = useState(0);
+  const [userStatusTab, setUserStatusTab] = useState<UserLifecycleStatus>("active");
+  const [lifecycleAction, setLifecycleAction] = useState<{ action: UserLifecycleAction; user: FleetUser } | null>(null);
+  const [lifecycleDuration, setLifecycleDuration] = useState<"temporary" | "indefinite">("indefinite");
+  const [lifecycleError, setLifecycleError] = useState("");
+  const [lifecycleSaving, setLifecycleSaving] = useState(false);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [organizationStatusTab, setOrganizationStatusTab] = useState<"active" | "suspended">("active");
   const [organizationsLoadError, setOrganizationsLoadError] = useState("");
   const [organizationRefreshVersion, setOrganizationRefreshVersion] = useState(0);
-  const [organizationActionId, setOrganizationActionId] = useState<string | null>(null);
+  const [organizationStatusSavingId, setOrganizationStatusSavingId] = useState<string | null>(null);
   const [usersActiveTab, setUsersActiveTab] = useState<"users" | "organizations">("users");
-  const [userStatusTab, setUserStatusTab] =
-    useState<"active" | "blocked" | "deleted">("active");
+  useEffect(() => {
+    if (activeSection !== "users" ||
+        (accessRoleCode !== "developer" && accessRoleCode !== "owner") ||
+        !effectivePermissions.includes("users.manage") || accessBlockedReason) {
+      setOverviewUserId(null);
+    }
+  }, [activeSection, accessRoleCode, effectivePermissions, accessBlockedReason]);
   const [vehicleGroups, setVehicleGroups] = useState<VehicleGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupsLoadError, setGroupsLoadError] = useState("");
   const [groupsRefreshVersion, setGroupsRefreshVersion] = useState(0);
+  const [groupCreateState, setGroupCreateState] = useState({
+    organizationId: "",
+    deviceIds: [] as number[],
+    saving: false,
+    error: "",
+  });
+  const [editingVehicleGroup, setEditingVehicleGroup] =
+    useState<VehicleGroupEditorState | null>(null);
   const [overviewGroupFilterId, setOverviewGroupFilterId] = useState("all");
   const [vehicleTab, setVehicleTab] = useState<"vehicles" | "groups">("vehicles");
-  const [editingVehicleGroup, setEditingVehicleGroup] = useState<VehicleGroup | null>(null);
-  const [vehicleGroupDeviceIds, setVehicleGroupDeviceIds] = useState<number[]>([]);
   const [vehicleProfileTab, setVehicleProfileTab] =
     useState<VehicleProfileTab>("summary");
   const [organizationCreateOpen, setOrganizationCreateOpen] = useState(false);
@@ -808,10 +1097,14 @@ export default function Dashboard() {
   const [userCreateSaving, setUserCreateSaving] = useState(false);
   const [userCreateError, setUserCreateError] = useState("");
   const [userCreateDeviceIds, setUserCreateDeviceIds] = useState<number[]>([]);
-  const [userCreateRole, setUserCreateRole] = useState<"owner" | "manager">("manager");
-  const [userCreateTab, setUserCreateTab] = useState<"user" | "permissions">("user");
-  const [userCreatePreset, setUserCreatePreset] = useState("operacional");
-  const [userCreatePlaybackMaxDays, setUserCreatePlaybackMaxDays] = useState(0);
+  const [userCreateRole, setUserCreateRole] = useState("viewer");
+  const [userCreateOrganizationId, setUserCreateOrganizationId] = useState("");
+  const [userCreatePreset, setUserCreatePreset] = useState<{ scope: string; preset: RolePreset; permissions: string[] } | null>(null);
+  const [userCreatePresetLoading, setUserCreatePresetLoading] = useState(false);
+  const [userCreatePresetError, setUserCreatePresetError] = useState("");
+  const [userCreatePresetRefresh, setUserCreatePresetRefresh] = useState(0);
+  const [userCreatePartial, setUserCreatePartial] = useState("");
+  const [rolePresetsOpen, setRolePresetsOpen] = useState(false);
   const [vehicleFormOpen, setVehicleFormOpen] = useState(false);
   const [vehicleFormSaving, setVehicleFormSaving] = useState(false);
   const [vehicleFormError, setVehicleFormError] = useState("");
@@ -821,6 +1114,7 @@ export default function Dashboard() {
   const [geofences, setGeofences] = useState<Geofence[]>([]);
   const [geofencesLoading, setGeofencesLoading] = useState(false);
   const [geofenceLoadError, setGeofenceLoadError] = useState("");
+  const [geofenceFormError, setGeofenceFormError] = useState("");
   const [geofenceRefreshVersion, setGeofenceRefreshVersion] = useState(0);
   const [geofenceSelectedDeviceIds, setGeofenceSelectedDeviceIds] = useState<number[]>([]);
   const [geofenceDraftDeviceIds, setGeofenceDraftDeviceIds] = useState<number[]>([]);
@@ -847,18 +1141,17 @@ export default function Dashboard() {
   >("all");
   const [auditRefreshVersion, setAuditRefreshVersion] = useState(0);
   const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(true);
+  const [notificationsLoadError, setNotificationsLoadError] = useState("");
+  const [notificationsRefreshVersion, setNotificationsRefreshVersion] = useState(0);
+  const [deletionRequests, setDeletionRequests] = useState<DeletionRequest[]>([]);
+  const [deletionRequestsError, setDeletionRequestsError] = useState("");
+  const [deletionRequestsLoading, setDeletionRequestsLoading] = useState(false);
+  const [deletionRequestsRefreshVersion, setDeletionRequestsRefreshVersion] = useState(0);
+  const [reviewingRequestId, setReviewingRequestId] = useState<string | null>(null);
+  const notificationLiveRefreshRef = useRef<((events: unknown[]) => void) | null>(null);
+  const notificationMutationRef = useRef(0);
   const [notificationOpen, setNotificationOpen] = useState(false);
-  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
-  const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
-  const [accountDrawerOpen, setAccountDrawerOpen] = useState(false);
-  const [profileNameInput, setProfileNameInput] = useState("");
-  const [profileEmailInput, setProfileEmailInput] = useState("");
-  const [profileContactInput, setProfileContactInput] = useState("");
-  const [profileWhatsAppInput, setProfileWhatsAppInput] = useState("");
-  const [profileSaving, setProfileSaving] = useState(false);
-  const [accountPassword, setAccountPassword] = useState("");
-  const [accountPasswordConfirmation, setAccountPasswordConfirmation] = useState("");
-  const [accountSaving, setAccountSaving] = useState(false);
   const [platformApiStatus, setPlatformApiStatus] = useState<PlatformCheckStatus>("idle");
   const [platformApiMessage, setPlatformApiMessage] = useState("");
   const [platformChannelsStatus, setPlatformChannelsStatus] = useState<PlatformCheckStatus>("idle");
@@ -869,166 +1162,28 @@ export default function Dashboard() {
     database: PlatformCheckStatus;
   }>({ traccar: "idle", database: "idle" });
   const [platformSettingsRefreshVersion, setPlatformSettingsRefreshVersion] = useState(0);
+  const [settingsProfile, setSettingsProfile] = useState<Profile | null>(null);
+  const [settingsProfileLoading, setSettingsProfileLoading] = useState(false);
+  const [settingsProfileError, setSettingsProfileError] = useState("");
+  const [profileRefreshVersion, setProfileRefreshVersion] = useState(0);
   const notificationWrapRef = useRef<HTMLDivElement>(null);
-  const profileWrapRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const closeSidebarButtonRef = useRef<HTMLButtonElement>(null);
   const sidebarTouchStartRef = useRef<number | null>(null);
   const confirmationResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
   const tripLoadRequestRef = useRef(0);
-  const [notificationChannels, setNotificationChannels] = useState({
-    inApp: true,
-    browser: true,
-    email: false,
-    whatsapp: false,
-  });
+  const [notificationChannels, setNotificationChannels] = useState<NotificationChannelConfig | null>(null);
+  const [notificationChannelsLoading, setNotificationChannelsLoading] = useState(true);
+  const [browserNotificationPermission, setBrowserNotificationPermission] = useState<NotificationPermission | "unsupported">("unsupported");
   const [editingUser, setEditingUser] = useState<FleetUser | null>(null);
   const [userEditTab, setUserEditTab] = useState<"user" | "permissions">("user");
-  const [accountLifecycleDialog, setAccountLifecycleDialog] =
-    useState<AccountLifecycleDialog | null>(null);
-  const [accountLifecycleSaving, setAccountLifecycleSaving] = useState(false);
-  const [accountLifecycleError, setAccountLifecycleError] = useState("");
-  const [blockDurationDays, setBlockDurationDays] = useState("7");
-  const [blockIndefinite, setBlockIndefinite] = useState(false);
-  const [deletionReason, setDeletionReason] = useState("");
-  const [accountActionUserId, setAccountActionUserId] = useState<string | null>(null);
   const [editingVehicle, setEditingVehicle] = useState<Device | null>(null);
   const [viewingVehicle, setViewingVehicle] = useState<Device | null>(null);
   const [vehicleActionMenu, setVehicleActionMenu] =
     useState<VehicleActionMenuState | null>(null);
   const vehicleActionMenuRef = useRef<HTMLDivElement>(null);
   const vehicleActionTriggerRefs = useRef(new Map<number, HTMLButtonElement>());
-  const tripUserDeviceIds = useMemo(() => {
-    if (tripUserFilter === "all") return undefined;
-    return fleetUsers.find((user) => user.id === tripUserFilter)?.deviceIds ?? [];
-  }, [fleetUsers, tripUserFilter]);
-  const visibleTrips = useMemo(
-    () => filterTripReports(trips, devices, {
-      search: tripSearch,
-      deviceIds: tripUserDeviceIds,
-    }),
-    [devices, tripSearch, tripUserDeviceIds, trips],
-  );
-  const tripSummary = useMemo(
-    () => summarizeTripReports(visibleTrips),
-    [visibleTrips],
-  );
-  const tripReportDevices = useMemo(
-    () => new Map<number, TripReportDevice>(
-      devices.map((device) => [device.id, device]),
-    ),
-    [devices],
-  );
-  const tripDeviceIdsSignature = useMemo(
-    () => devices.map((device) => device.id).sort((a, b) => a - b).join(","),
-    [devices],
-  );
-  const tripUserOptions = useMemo(() => {
-    const accessibleDeviceIds = new Set(devices.map((device) => device.id));
-    return fleetUsers.filter((user) =>
-      user.deviceIds.some((deviceId) => accessibleDeviceIds.has(deviceId)),
-    );
-  }, [devices, fleetUsers]);
-  const canFilterTripsByUser =
-    (accessRoleCode === "developer" || accessRoleCode === "owner") &&
-    hasAccess("users.manage");
-  const selectedTripUser = fleetUsers.find((user) => user.id === tripUserFilter);
-  const tripReportScopeLabel = tripUserFilter === "all"
-    ? tripSearch.trim()
-      ? "Veículos filtrados"
-      : "Todos os veículos acessíveis"
-    : `Utilizador: ${selectedTripUser?.displayName || selectedTripUser?.email ||
-      "selecionado"}`;
-
-  useEffect(() => {
-    try {
-      const stored = window.sessionStorage.getItem("fleet-trip-period");
-      if (stored) {
-        const parsed: unknown = JSON.parse(stored);
-        if (parsed && typeof parsed === "object") {
-          const value = parsed as {
-            period?: unknown;
-            customFrom?: unknown;
-            customTo?: unknown;
-          };
-          if (["today", "week", "month", "custom"].includes(String(value.period))) {
-            setTripPeriod(value.period as "today" | "week" | "month" | "custom");
-          }
-          if (typeof value.customFrom === "string" &&
-              /^\d{4}-\d{2}-\d{2}$/.test(value.customFrom) &&
-              Number.isFinite(Date.parse(`${value.customFrom}T00:00:00Z`))) {
-            setCustomFrom(value.customFrom);
-          }
-          if (typeof value.customTo === "string" &&
-              /^\d{4}-\d{2}-\d{2}$/.test(value.customTo) &&
-              Number.isFinite(Date.parse(`${value.customTo}T00:00:00Z`))) {
-            setCustomTo(value.customTo);
-          }
-        }
-      }
-    } catch (error) {
-      console.error("Could not restore the selected trip period.", error);
-    } finally {
-      setTripFiltersReady(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!tripFiltersReady || (tripPeriod === "custom" && customRangeNeedsApply)) return;
-    try {
-      window.sessionStorage.setItem("fleet-trip-period", JSON.stringify({
-        period: tripPeriod,
-        customFrom,
-        customTo,
-      }));
-    } catch (error) {
-      console.error("Could not persist the selected trip period.", error);
-    }
-  }, [
-    customFrom,
-    customRangeNeedsApply,
-    customTo,
-    tripFiltersReady,
-    tripPeriod,
-  ]);
-
-  useEffect(() => {
-    if (!accessLoaded || accessRoleCode === "developer") return;
-    const canUsePlayback = hasAccess("playback.view") && playbackMaxDays > 0;
-    const monthPlaybackDays = new Date(
-      Date.now() + 2 * 60 * 60 * 1000,
-    ).getUTCDate();
-    const periodAllowed = tripPeriod === "week"
-      ? canUsePlayback && playbackMaxDays >= 7
-      : tripPeriod === "month"
-        ? canUsePlayback && playbackMaxDays >= monthPlaybackDays
-        : tripPeriod === "custom"
-          ? canUsePlayback
-          : true;
-    if (!periodAllowed) selectTripPeriod("today");
-  }, [
-    accessLoaded,
-    accessRoleCode,
-    effectivePermissions,
-    playbackMaxDays,
-    tripPeriod,
-  ]);
-
-  useEffect(() => {
-    if (tripUserFilter !== "all" &&
-        !tripUserOptions.some((user) => user.id === tripUserFilter)) {
-      setTripUserFilter("all");
-    }
-  }, [tripUserFilter, tripUserOptions]);
-
-  useEffect(() => {
-    if (!selectedTrip || visibleTrips.includes(selectedTrip)) return;
-    setSelectedTrip(null);
-    setTripRoute([]);
-    setTripPlaybackIndex(0);
-    setTripPlaybackPlaying(false);
-    setTripStops([]);
-  }, [selectedTrip, visibleTrips]);
+  const tripSummary = useMemo(() => summarizeTripReports(trips), [trips]);
 
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -1087,6 +1242,10 @@ export default function Dashboard() {
     [tripRoute],
   );
   const tripPlaybackPoint = tripRoute[tripPlaybackIndex];
+  const tripVehicle = selectedTrip
+    ? devices.find((device) => device.id === selectedTrip.deviceId)
+    : undefined;
+  const tripVehicleLabel = tripVehicle?.plate || tripVehicle?.name || "Veículo";
   const playbackMinDate = useMemo(() => {
     if (accessRoleCode === "developer") return "";
     const mozambiqueNow = new Date(Date.now() + 2 * 60 * 60 * 1000);
@@ -1208,6 +1367,25 @@ export default function Dashboard() {
     () => summarizeTripReports(overviewTrips),
     [overviewTrips],
   );
+  const alertScopeAlerts = useMemo(
+    () => alertGroupFilterId === "all"
+      ? alerts
+      : alerts.filter((alert) => vehicleGroups.some((group) =>
+          group.id === alertGroupFilterId &&
+          group.vehicle_group_members?.some(
+            (member) => member.traccar_device_id === alert.device_id,
+          ),
+        )),
+    [alertGroupFilterId, alerts, vehicleGroups],
+  );
+  const filteredAlerts = useMemo(
+    () => alertScopeAlerts.filter((alert) =>
+      (alertStatusFilter === "all" || alert.status === alertStatusFilter) &&
+      (alertCategoryFilter === "all" ||
+        getOverviewAlertCategory(alert) === alertCategoryFilter),
+    ),
+    [alertCategoryFilter, alertScopeAlerts, alertStatusFilter],
+  );
   const recentOverviewTrips = useMemo(
     () => overviewTrips
       .filter((trip) => trip.valid)
@@ -1216,11 +1394,16 @@ export default function Dashboard() {
       .slice(0, 4),
     [overviewTrips],
   );
-  const overviewStatusSegments = [
-    { label: "Em movimento", count: overviewFleetCounts.moving, color: "#16A34A" },
-    { label: "Parado", count: overviewFleetCounts.parked, color: "#1E3A8A" },
-    { label: "Ocioso", count: overviewFleetCounts.idle, color: "#D97706" },
-    { label: "Sem estado fiável", count: overviewFleetCounts.unavailable, color: "#A1A1AA" },
+  const overviewStatusSegments: Array<{
+    label: string;
+    count: number;
+    color: string;
+    state: DashboardVehicleState;
+  }> = [
+    { label: "Em movimento", count: overviewFleetCounts.moving, color: "var(--status-moving)", state: "moving" },
+    { label: "Parado", count: overviewFleetCounts.parked, color: "var(--status-parked)", state: "parked" },
+    { label: "Ocioso", count: overviewFleetCounts.idle, color: "var(--status-idle)", state: "idle" },
+    { label: "Sem estado fiável", count: overviewFleetCounts.unavailable, color: "var(--status-unreliable)", state: "offline" },
   ];
   let donutProgress = 0;
   const overviewDonutGradient = overviewFleetCounts.total === 0
@@ -1279,52 +1462,32 @@ export default function Dashboard() {
     tripRoute.length,
   ]);
 
-  function showFeedback(kind: "success" | "error" | "info", message: string) {
-    setActionFeedback({ kind, message });
-  }
-
-  function closeSelectedTrip() {
-    tripLoadRequestRef.current += 1;
-    setSelectedTrip(null);
-    setTripRoute([]);
-    setTripPlaybackIndex(0);
-    setTripPlaybackPlaying(false);
-    setTripStops([]);
-  }
-
   useEffect(() => {
     if (!actionFeedback) return;
-    const timeout = window.setTimeout(() => setActionFeedback(null), 5000);
-    const dismissOutside = (event: Event) => {
-      const toast = actionFeedbackRef.current;
-      if (toast && event.target instanceof Node && !toast.contains(event.target)) {
-        setActionFeedback(null);
-      }
+
+    const timer = window.setTimeout(() => setActionFeedback(null), 5000);
+    const dismiss = (event: Event) => {
+      if (!(event.target instanceof Node)) return;
+      if (actionFeedbackRef.current?.contains(event.target)) return;
+      setActionFeedback(null);
     };
-    document.addEventListener("pointerdown", dismissOutside);
-    document.addEventListener("keydown", dismissOutside);
+    const dismissFromKeyboard = (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      dismiss(event);
+    };
+
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", dismissFromKeyboard);
     return () => {
-      window.clearTimeout(timeout);
-      document.removeEventListener("pointerdown", dismissOutside);
-      document.removeEventListener("keydown", dismissOutside);
+      window.clearTimeout(timer);
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", dismissFromKeyboard);
     };
   }, [actionFeedback]);
 
-  useEffect(() => {
-    if (activeSection !== "trips" || !selectedTrip) return;
-    const keepSummaryOpen = (event: Event) => {
-      const target = event.target;
-      if (
-        target instanceof Element &&
-        target.closest(
-          ".trip-item, .trip-playback-controls, .selected-trip-details, .trip-stops-list, .trip-map-panel",
-        )
-      ) return;
-      closeSelectedTrip();
-    };
-    document.addEventListener("pointerdown", keepSummaryOpen);
-    return () => document.removeEventListener("pointerdown", keepSummaryOpen);
-  }, [activeSection, selectedTrip]);
+  function showFeedback(kind: "success" | "error" | "info", message: string) {
+    setActionFeedback({ kind, message });
+  }
 
   function requestConfirmation(request: ConfirmationRequest) {
     return new Promise<boolean>((resolve) => {
@@ -1346,13 +1509,12 @@ export default function Dashboard() {
   }
 
   function openUserCreateDrawer() {
-    if (!canManageUsers()) return;
     setUserCreateError("");
+    setUserCreatePartial("");
+    setUserCreatePreset(null);
     setUserCreateDeviceIds([]);
-    setUserCreateRole("manager");
-    setUserCreateTab("user");
-    setUserCreatePreset("operacional");
-    setUserCreatePlaybackMaxDays(0);
+    setUserCreateRole("viewer");
+    setUserCreateOrganizationId("");
     setUserCreateOpen(true);
   }
 
@@ -1361,9 +1523,20 @@ export default function Dashboard() {
       effectivePermissions.includes(permission);
   }
 
-  function canManageUsers() {
-    return (accessRoleCode === "developer" || accessRoleCode === "owner") &&
-      hasAccess("users.manage");
+  function canManageUserLifecycle(user: FleetUser) {
+    if (!sessionUserId || user.id === sessionUserId || accessBlockedReason || !hasAccess("users.manage")) return false;
+    if (accessRoleCode === "developer") return true;
+    if (user.role === "developer") return false;
+    if (accessRoleCode === "owner") return true;
+    const rank: Record<string, number> = { manager: 2, dispatcher: 1, viewer: 0 };
+    return accessRoleCode in rank && user.role in rank && rank[accessRoleCode] > rank[user.role];
+  }
+
+  function canManageVehicleSpeedRules() {
+    return (
+      (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+      hasAccess("vehicles.edit")
+    );
   }
 
   function canOpenSection(section: DashboardSection) {
@@ -1395,141 +1568,90 @@ export default function Dashboard() {
     }
   }
 
-  async function saveOwnProfile(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!supabase) return;
-    setProfileSaving(true);
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const session = sessionData.session;
-      const token = session?.access_token;
-      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-      if (!session || !token || !baseUrl) throw new Error("Sessão ou API indisponível.");
-      const changedEmail = getChangedProfileEmail(
-        session.user.email,
-        profileEmailInput,
-      );
-
-      const profileResponse = await fetch(`${baseUrl}/api/access/me/profile`, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ displayName: profileNameInput.trim() }),
-      });
-      if (!profileResponse.ok) {
-        throw new Error(await apiFailureMessage(profileResponse, "Não foi possível editar o perfil."));
-      }
-
-      const metadataResponse = await supabase.auth.updateUser({
-        ...(changedEmail ? { email: changedEmail } : {}),
-        data: {
-          contact: profileContactInput.trim() || null,
-          whatsapp: profileWhatsAppInput.trim() || null,
-        },
-      });
-      if (metadataResponse.error) throw metadataResponse.error;
-
-      setAccessRole(profileNameInput.trim());
-      setProfileDrawerOpen(false);
-      showFeedback(
-        "success",
-        changedEmail
-          ? "Perfil atualizado. Confirme o novo email antes da alteração ficar ativa."
-          : "Perfil atualizado.",
-      );
-    } catch (error) {
-      showFeedback("error", error instanceof Error ? error.message : "Não foi possível editar o perfil.");
-    } finally {
-      setProfileSaving(false);
-    }
-  }
-
-  async function changeOwnPassword() {
-    if (!supabase) return;
-    if (accountPassword.length < 12) {
-      showFeedback("error", "A password deve ter pelo menos 12 caracteres.");
-      return;
-    }
-    if (accountPassword !== accountPasswordConfirmation) {
-      showFeedback("error", "A confirmação da password não coincide.");
-      return;
-    }
-    setAccountSaving(true);
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token;
-      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-      if (!token || !baseUrl) throw new Error("Sessão ou API indisponível.");
-      const response = await fetch(`${baseUrl}/api/access/me/password`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ password: accountPassword }),
-      });
-      if (!response.ok) {
-        throw new Error(await apiFailureMessage(response, "Não foi possível alterar a password."));
-      }
-      setAccountPassword("");
-      setAccountPasswordConfirmation("");
-      showFeedback("success", "Password alterada e sessões revogadas.");
-      setAccountDrawerOpen(false);
-    } catch (error) {
-      showFeedback("error", error instanceof Error ? error.message : "Não foi possível alterar a password.");
-    } finally {
-      setAccountSaving(false);
-    }
-  }
-
-  async function revokeOwnSessions() {
-    if (!supabase) return;
-    setAccountSaving(true);
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token;
-      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-      if (!token || !baseUrl) throw new Error("Sessão ou API indisponível.");
-      const response = await fetch(`${baseUrl}/api/access/me/revoke-sessions`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!response.ok) {
-        throw new Error(await apiFailureMessage(response, "Não foi possível terminar as sessões."));
-      }
-      showFeedback("success", "Todas as sessões observadas foram revogadas.");
-    } catch (error) {
-      showFeedback("error", error instanceof Error ? error.message : "Não foi possível terminar as sessões.");
-    } finally {
-      setAccountSaving(false);
-    }
-  }
-
-  function navigateToSection(
-    section: typeof activeSection,
-    params?: {
-      filtro?: "moving" | "parked" | "idle" | "offline" | "incomplete" | "audit";
-      periodo?: "week";
-      tipo?: "overspeed" | "geofence" | "harsh" | "alarm";
-    },
-  ) {
+  function navigateToSection(section: typeof activeSection) {
+    if (!canOpenSection(section)) return;
+    setOverviewUserId(null);
     setViewingVehicle(null);
     setActiveSection(section);
-    const url = new URL(window.location.href);
-    for (const key of ["filtro", "periodo", "tipo"]) {
-      url.searchParams.delete(key);
+    const options: DashboardMiniLinkOptions = { section };
+    if (section === "map") {
+      const groupId = activeSection === "overview"
+        ? overviewGroupFilterId
+        : mapGroupFilter;
+      if (vehicleStateFilter !== "all") options.state = vehicleStateFilter;
+      if (
+        groupId !== "all" &&
+        hasAccess("groups.view")
+      ) {
+        options.groupId = groupId;
+        if (activeSection === "overview") setMapGroupFilter(groupId);
+      }
+    } else if (section === "alerts") {
+      const groupId = activeSection === "overview"
+        ? overviewGroupFilterId
+        : activeSection === "map"
+          ? mapGroupFilter
+          : alertGroupFilterId;
+      if (groupId !== "all" && hasAccess("groups.view")) {
+        options.groupId = groupId;
+        setAlertGroupFilterId(groupId);
+      } else {
+        setAlertGroupFilterId("all");
+      }
+    } else if (section === "trips" && tripPeriod === "today") {
+      options.period = "today";
     }
-    if (params) {
-      if (params.filtro) url.searchParams.set("filtro", params.filtro);
-      if (params.periodo) url.searchParams.set("periodo", params.periodo);
-      if (params.tipo) url.searchParams.set("tipo", params.tipo);
-      window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
-    } else {
-      window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
-    }
+    replaceDashboardLocation(options);
     closeSidebar();
+  }
+
+  function openDashboardMiniLink(options: DashboardMiniLinkOptions) {
+    if (!canOpenSection(options.section)) return;
+    setViewingVehicle(null);
+    setActiveSection(options.section);
+    if (options.section === "map") {
+      setVehicleStateFilter(options.state || "all");
+      setMapGroupFilter(
+        options.groupId && hasAccess("groups.view") ? options.groupId : "all",
+      );
+    } else if (options.section === "vehicles") {
+      setVehicleListStateFilter(options.state || "all");
+      setVehicleIncompleteOnly(options.incomplete === true);
+      setShowDeletedVehicles(false);
+      setVehicleTab("vehicles");
+      setVehicleListGroupFilter("all");
+      if (options.incomplete) setSearch("");
+    } else if (options.section === "alerts") {
+      setAlertStatusFilter(options.status || "all");
+      setAlertCategoryFilter(options.category || "all");
+      setAlertGroupFilterId(
+        options.groupId && hasAccess("groups.view") ? options.groupId : "all",
+      );
+      setAlertWorkspaceTab("events");
+    } else if (options.section === "trips" && options.period === "today") {
+      setTripPeriod("today");
+    }
+    pushDashboardLocation(options);
+    closeSidebar();
+  }
+
+  function getDashboardMiniLinkProps(options: DashboardMiniLinkOptions) {
+    return {
+      href: buildDashboardMiniLink(options),
+      onClick: (event: React.MouseEvent<HTMLAnchorElement>) => {
+        if (
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) {
+          return;
+        }
+        event.preventDefault();
+        openDashboardMiniLink(options);
+      },
+    };
   }
 
   function openVehicleProfile(device: Device) {
@@ -1537,168 +1659,6 @@ export default function Dashboard() {
     setSelectedDeviceId(device.id);
     setVehicleProfileTab("summary");
     setViewingVehicle(device);
-  }
-
-  function openAlertRuleEditor(
-    targetType: "vehicle" | "group",
-    targetId: string,
-    currentLimit: number | null,
-  ) {
-    if (
-      (targetType === "vehicle" && !hasAccess("vehicles.edit")) ||
-      (targetType === "group" && !hasAccess("groups.edit")) ||
-      !hasAccess("alerts.view")
-    ) return;
-    setAlertRuleTargetType(targetType);
-    setAlertRuleTargetId(targetId);
-    setAlertRuleValue(currentLimit === null ? "" : String(currentLimit));
-    setAlertRuleFormOpen(true);
-    setAlertWorkspaceTab("rules");
-    navigateToSection("alerts");
-  }
-
-  function openAlertRuleForDevice(device: Device) {
-    const group = vehicleGroups.find((item) =>
-      item.vehicle_group_members?.some((member) =>
-        member.traccar_device_id === device.id,
-      ),
-    );
-    if (
-      device.speedLimitKmh !== null &&
-      device.speedLimitKmh !== undefined &&
-      hasAccess("vehicles.edit")
-    ) {
-      openAlertRuleEditor("vehicle", String(device.id), device.speedLimitKmh);
-    } else if (group && hasAccess("groups.edit")) {
-      openAlertRuleEditor("group", group.id, group.speed_limit_kmh ?? null);
-    } else if (hasAccess("vehicles.edit")) {
-      openAlertRuleEditor("vehicle", String(device.id), null);
-    }
-  }
-
-  async function saveSpeedLimitRule(removeLimit = false) {
-    if (!supabase) return;
-    if (
-      (alertRuleTargetType === "vehicle" && !hasAccess("vehicles.edit")) ||
-      (alertRuleTargetType === "group" && !hasAccess("groups.edit"))
-    ) {
-      showFeedback("error", "Não tem permissão para alterar esta regra.");
-      return;
-    }
-
-    const parsedDeviceId = alertRuleTargetType === "vehicle"
-      ? Number(alertRuleTargetId)
-      : null;
-    const parsedLimit = alertRuleValue.trim() === ""
-      ? null
-      : Number(alertRuleValue);
-    if (
-      alertRuleTargetId.length === 0 ||
-      (alertRuleTargetType === "vehicle" &&
-        (!Number.isSafeInteger(parsedDeviceId) || Number(parsedDeviceId) <= 0)) ||
-      (!removeLimit &&
-        (parsedLimit === null ||
-          !Number.isInteger(parsedLimit) ||
-          parsedLimit < 1 ||
-          parsedLimit > 300))
-    ) {
-      showFeedback("error", "Escolha um veículo ou grupo e indique um limite inteiro entre 1 e 300 km/h.");
-      return;
-    }
-
-    setAlertRuleSaving(true);
-    try {
-      const { data } = await supabase.auth.getSession();
-      const token = data.session?.access_token;
-      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-      if (!token || !baseUrl) {
-        throw new Error("A sessão ou a configuração da API está indisponível.");
-      }
-
-      const endpoint = alertRuleTargetType === "vehicle"
-        ? `${baseUrl}/api/devices/${parsedDeviceId}`
-        : `${baseUrl}/api/groups/${encodeURIComponent(alertRuleTargetId)}`;
-      const response = await fetch(endpoint, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ speedLimitKmh: removeLimit ? null : parsedLimit }),
-      });
-      if (!response.ok) {
-        throw new Error(await apiFailureMessage(
-          response,
-          "Não foi possível guardar a regra de velocidade.",
-        ));
-      }
-
-      const updatedLimit = removeLimit ? null : parsedLimit;
-      const savedRule: unknown = await response.json();
-      const limitField = alertRuleTargetType === "vehicle"
-        ? "speedLimitKmh"
-        : "speed_limit_kmh";
-      if (
-        typeof savedRule !== "object" ||
-        savedRule === null ||
-        Array.isArray(savedRule) ||
-        !Object.prototype.hasOwnProperty.call(savedRule, limitField) ||
-        (savedRule as Record<string, unknown>)[limitField] !== updatedLimit
-      ) {
-        throw new Error(
-          "A API não confirmou o limite guardado. A versão da API em uso pode estar desactualizada; a regra não foi confirmada.",
-        );
-      }
-
-      if (alertRuleTargetType === "vehicle" && parsedDeviceId !== null) {
-        setDevices((current) => current.map((device) =>
-          device.id === parsedDeviceId
-            ? { ...device, speedLimitKmh: updatedLimit }
-            : device,
-        ));
-        setViewingVehicle((current) => current?.id === parsedDeviceId
-          ? { ...current, speedLimitKmh: updatedLimit }
-          : current);
-        setEditingVehicle((current) => current?.id === parsedDeviceId
-          ? { ...current, speedLimitKmh: updatedLimit }
-          : current);
-      } else {
-        setVehicleGroups((current) => current.map((group) =>
-          group.id === alertRuleTargetId
-            ? { ...group, speed_limit_kmh: updatedLimit }
-            : group,
-        ));
-      }
-      setAlertRuleValue(updatedLimit === null ? "" : String(updatedLimit));
-      setAlertRuleFormOpen(false);
-      showFeedback(
-        "success",
-        removeLimit
-          ? "Limite removido; será aplicado o limite herdado ou o padrão Traccar."
-          : "Regra de excesso de velocidade guardada.",
-      );
-    } catch (error) {
-      showFeedback(
-        "error",
-        error instanceof Error ? error.message : "Não foi possível guardar a regra.",
-      );
-    } finally {
-      setAlertRuleSaving(false);
-    }
-  }
-
-  function openUserOverview(user: FleetUser) {
-    if (!canManageUsers()) return;
-    setUserOverviewAuditEntries([]);
-    setUserOverviewAuditError("");
-    setUserOverviewTarget(user);
-  }
-
-  function openVehicleFromUserOverview(device: Device) {
-    if (!hasAccess("vehicles.view")) return;
-    setUserOverviewTarget(null);
-    navigateToSection("vehicles");
-    openVehicleProfile(device);
   }
 
   function toggleVehicleActionMenu(
@@ -1729,12 +1689,19 @@ export default function Dashboard() {
 
   function clearSessionData() {
     tripLoadRequestRef.current += 1;
+    tripReportRequestRef.current += 1;
+    setSettingsProfile(null);
+    setSettingsProfileError("");
     setDevices([]);
     setPositions([]);
     setSelectedDeviceId(undefined);
+    setVehicleStateFilter("all");
+    setMapGroupFilter("all");
+    setVehicleListStateFilter("all");
+    setVehicleIncompleteOnly(false);
     setAccessRole("Não disponível");
     setAccessRoleCode("");
-    setAccessOrganizationId(null);
+    setSessionUserId(null);
     setAccessLoaded(false);
     setAccessDeviceIds([]);
     setEffectivePermissions([]);
@@ -1744,13 +1711,32 @@ export default function Dashboard() {
     setPlanOptionsLoading(false);
     setPlanOptionsError("");
     setOrganizations([]);
+    setOrganizationStatusTab("active");
     setOrganizationsLoadError("");
     setVehicleGroups([]);
     setGroupsLoadError("");
+    setGroupCreateState({
+      organizationId: "",
+      deviceIds: [],
+      saving: false,
+      error: "",
+    });
+    setEditingVehicleGroup(null);
     setOverviewGroupFilterId("all");
     setAlerts([]);
     setAlertsLoadError("");
+    setAlertStatusFilter("all");
+    setAlertCategoryFilter("all");
+    setAlertGroupFilterId("all");
     setTrips([]);
+    setTripDeviceIds(null);
+    setTripPickerOpen(false);
+    setTripReportDeviceIds([]);
+    setTripFailedIds([]);
+    setTripStopDuration(null);
+    setTripsLoading(false);
+    setTripsLoadError("");
+    setRolePresetsOpen(false);
     setOverviewTrips([]);
     setOverviewTripsError("");
     setSelectedTrip(null);
@@ -1761,6 +1747,8 @@ export default function Dashboard() {
     setTripStops([]);
     setFleetUsers([]);
     setUsersLoadError("");
+    setUsersActiveTab("users");
+    setUserStatusTab("active");
     setGeofences([]);
     setGeofenceLoadError("");
     setGeofenceSelectedDeviceIds([]);
@@ -1772,11 +1760,73 @@ export default function Dashboard() {
     setAuditTotal(0);
     setAuditTotalPages(0);
     setNotifications([]);
+    setDeletionRequests([]);
+    setDeletionRequestsError("");
+    setLifecycleAction(null);
+    setNotificationsLoading(true);
+    setNotificationsLoadError("");
+    setNotificationChannels(null);
+    setNotificationChannelsLoading(true);
+    setNotificationOpen(false);
     setAlertsLoadError("");
     setDataWarning("");
     setLastDataUpdatedAt(null);
     setActionFeedback(null);
   }
+
+  useEffect(() => {
+    if (activeSection !== "trips") {
+      setTripDeviceIds(null);
+      setTripPickerOpen(false);
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    if (!tripPickerOpen) return;
+    const closeOnOutside = (event: MouseEvent | TouchEvent) => {
+      if (event.target instanceof Node && !tripPickerRef.current?.contains(event.target)) {
+        setTripPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", closeOnOutside);
+    document.addEventListener("touchstart", closeOnOutside);
+    return () => {
+      document.removeEventListener("mousedown", closeOnOutside);
+      document.removeEventListener("touchstart", closeOnOutside);
+    };
+  }, [tripPickerOpen]);
+
+  useEffect(() => {
+    if (!tripExportOpen) return;
+    const closeOnOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !tripExportRef.current?.contains(event.target)) {
+        setTripExportOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setTripExportOpen(false);
+        tripExportRef.current?.querySelector("summary")?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", closeOnOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [tripExportOpen]);
+
+  useEffect(() => {
+    if (tripSummaryOpen) tripSummaryContentRef.current?.focus();
+  }, [tripSummaryOpen]);
+
+  useEffect(() => {
+    if (activeSection !== "trips") {
+      setTripExportOpen(false);
+      setTripSummaryOpen(false);
+    }
+  }, [activeSection]);
 
   useEffect(() => {
     const closeOnOutsidePointer = (event: PointerEvent) => {
@@ -1785,16 +1835,15 @@ export default function Dashboard() {
           !notificationWrapRef.current.contains(event.target)) {
         setNotificationOpen(false);
       }
-      if (profileWrapRef.current &&
-          !profileWrapRef.current.contains(event.target)) {
-        setProfileMenuOpen(false);
-      }
       document.querySelectorAll<HTMLDetailsElement>(".info-tip[open]").forEach((tip) => {
         if (!tip.contains(event.target as Node)) tip.open = false;
       });
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (notificationWrapRef.current?.contains(document.activeElement)) {
+        notificationWrapRef.current.querySelector<HTMLButtonElement>(".notification-button")?.focus();
+      }
       setNotificationOpen(false);
       document.querySelectorAll<HTMLDetailsElement>(".info-tip[open]").forEach((tip) => {
         tip.open = false;
@@ -1845,12 +1894,51 @@ export default function Dashboard() {
   }, [supabase]);
 
   useEffect(() => {
+    setUserCreatePreset(null);
+    setUserCreatePresetError("");
+    setUserCreatePresetLoading(false);
+    if (!userCreateOpen || !supabase || !sessionReady || userCreateRole === "owner" ||
+        (accessRoleCode === "developer" && !userCreateOrganizationId)) return;
+    const client = supabase;
+    const controller = new AbortController();
+    const scope = `${accessRoleCode}:${userCreateOrganizationId}:${userCreateRole}`;
+    async function loadPreset() {
+      setUserCreatePresetLoading(true);
+      try {
+        const { data } = await client.auth.getSession();
+        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+        if (!data.session?.access_token || !baseUrl) throw new Error("Sessão ou API indisponível.");
+        const query = accessRoleCode === "developer"
+          ? `?${new URLSearchParams({ organizationId: userCreateOrganizationId })}` : "";
+        const response = await fetch(`${baseUrl}/api/access/role-presets${query}`, {
+          headers: { Authorization: `Bearer ${data.session.access_token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(await apiFailureMessage(response, "Não foi possível carregar o preset"));
+        const preset = parseRolePresets(await response.json()).find((item) => item.role === userCreateRole);
+        if (!preset) throw new Error("Preset do papel indisponível.");
+        if (!controller.signal.aborted) setUserCreatePreset({ scope, preset, permissions: [...preset.permissions] });
+      } catch (error) {
+        if (!controller.signal.aborted) setUserCreatePresetError(
+          error instanceof Error ? error.message : "Não foi possível carregar o preset.",
+        );
+      } finally {
+        if (!controller.signal.aborted) setUserCreatePresetLoading(false);
+      }
+    }
+    void loadPreset();
+    return () => controller.abort();
+  }, [accessRoleCode, sessionReady, supabase, userCreateOpen, userCreateOrganizationId, userCreateRole, userCreatePresetRefresh]);
+
+  useEffect(() => {
     if (!supabase || !sessionReady) return;
 
     const loadAccess = async () => {
       try {
         const { data } = await supabase.auth.getSession();
         const token = data.session?.access_token;
+        setSessionUserId(data.session?.user.id || null);
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
         if (!token || !baseUrl) return;
 
@@ -1867,7 +1955,6 @@ export default function Dashboard() {
         const access = (await response.json()) as {
           role: string;
           displayName: string | null;
-          organizationId?: string | null;
           deviceIds?: number[];
           effectivePermissions?: string[];
           planCode?: string | null;
@@ -1876,7 +1963,6 @@ export default function Dashboard() {
         };
         setAccessRole(access.displayName || access.role);
         setAccessRoleCode(access.role);
-        setAccessOrganizationId(access.organizationId || null);
         setAccessDeviceIds(access.deviceIds || []);
         setEffectivePermissions(access.effectivePermissions || []);
         setPlanCode(access.planCode || null);
@@ -1995,6 +2081,7 @@ export default function Dashboard() {
     }
 
     const load = async () => {
+      const speedLimitMutations = new Map(speedLimitMutationsRef.current);
       setDataRefreshing(true);
       try {
         const { data: sessionData } = await supabase.auth.getSession();
@@ -2045,7 +2132,13 @@ export default function Dashboard() {
             ? allDeviceList.filter((device) => Boolean(device.deletedAt))
             : [],
         );
-        setDevices(deviceList);
+        setDevices((current) => deviceList.map((device) => {
+          if (speedLimitMutations.get(device.id) === speedLimitMutationsRef.current.get(device.id)) {
+            return device;
+          }
+          const previous = current.find((item) => item.id === device.id);
+          return previous ? { ...device, speedLimitKmh: previous.speedLimitKmh } : device;
+        }));
         const accessibleDeviceIds = new Set(deviceList.map((device) => device.id));
         const accessiblePositions = canViewVehicles
           ? positionList.filter((position) =>
@@ -2092,111 +2185,88 @@ export default function Dashboard() {
 
   useEffect(() => {
     if (!sessionReady || !accessLoaded) return;
-    const params = new URLSearchParams(window.location.search);
-    const queryDeviceId = Number(params.get("vehicle"));
-    if (Number.isSafeInteger(queryDeviceId) && queryDeviceId > 0) {
-      setSelectedDeviceId(queryDeviceId);
-      setMapFocusRequest((request) => request + 1);
-    }
-    if (params.get("section") === "map" && hasAccess("map.view")) {
-      setActiveSection("map");
-    }
-    const vehicleFilter = params.get("filtro");
-    if (vehicleFilter && hasAccess("vehicles.view")) {
-      if (vehicleFilter === "incomplete") {
-        setVehicleIncompleteOnly(true);
-        setVehicleListStateFilter("all");
-        setShowDeletedVehicles(false);
-        setVehicleTab("vehicles");
-        setActiveSection("vehicles");
-      } else if (["moving", "parked", "idle", "offline"].includes(vehicleFilter)) {
-        setVehicleIncompleteOnly(false);
-        setVehicleListStateFilter(
-          vehicleFilter as "moving" | "parked" | "idle" | "offline",
-        );
-        setShowDeletedVehicles(false);
-        setVehicleTab("vehicles");
-        setActiveSection("vehicles");
-      }
-    }
-    if (params.get("periodo") === "week" && hasAccess("trips.view")) {
-      if (hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays >= 7)) {
-        setTripPeriod("week");
-        setActiveSection("trips");
-      } else {
-        showFeedback("error", "Sem permissão histórica suficiente para abrir os últimos 7 dias.");
-        setActiveSection("overview");
-      }
-    }
-    const alertType = params.get("tipo");
-    if (alertType && ["overspeed", "geofence", "harsh", "alarm"].includes(alertType)) {
-      if (hasAccess("alerts.view")) {
-        setAlertTypeFilter(
-          alertType as "overspeed" | "geofence" | "harsh" | "alarm",
-        );
-        setAlertStatusFilter("open");
-        setActiveSection("alerts");
-      } else {
-        showFeedback("error", "Sem permissão para consultar alertas.");
-        setActiveSection("overview");
-      }
-    }
-    if (vehicleFilter === "audit" && hasAccess("audit.view")) {
-      setActiveSection("audit");
-    } else if (vehicleFilter === "audit") {
-      showFeedback("error", "Sem permissão para consultar a auditoria.");
-      setActiveSection("overview");
-    }
-  }, [accessLoaded, effectivePermissions, sessionReady]);
-
-  useEffect(() => {
-    const handlePopState = () => {
+    const syncFromLocation = () => {
       const params = new URLSearchParams(window.location.search);
-      setVehicleListStateFilter("all");
-      setVehicleIncompleteOnly(false);
-      setAlertTypeFilter("all");
-      setAlertStatusFilter("all");
-
-      const vehicleFilter = params.get("filtro");
-      if (vehicleFilter === "incomplete" && hasAccess("vehicles.view")) {
-        setVehicleListStateFilter("all");
-        setVehicleIncompleteOnly(true);
-        setVehicleTab("vehicles");
-        setActiveSection("vehicles");
-      } else if (
-        ["moving", "parked", "idle", "offline"].includes(vehicleFilter || "") &&
-        hasAccess("vehicles.view")
-      ) {
-        setVehicleListStateFilter(
-          vehicleFilter as "moving" | "parked" | "idle" | "offline",
-        );
-        setVehicleTab("vehicles");
-        setActiveSection("vehicles");
-      } else if (params.get("periodo") === "week" && hasAccess("trips.view")) {
-        setTripPeriod("week");
-        setActiveSection("trips");
-      } else {
-        const alertType = params.get("tipo");
-        if (alertType && ["overspeed", "geofence", "harsh", "alarm"].includes(alertType) &&
-          hasAccess("alerts.view")) {
-          setAlertTypeFilter(
-            alertType as "overspeed" | "geofence" | "harsh" | "alarm",
-          );
-          setAlertStatusFilter("open");
-          setActiveSection("alerts");
-        } else if (vehicleFilter === "audit" && hasAccess("audit.view")) {
-          setActiveSection("audit");
-        } else if (![...params.keys()].some((key) =>
-          ["filtro", "periodo", "tipo"].includes(key),
-        )) {
-          setTripPeriod("today");
-          setActiveSection("overview");
-        }
+      const queryDeviceId = Number(params.get("vehicle"));
+      if (Number.isSafeInteger(queryDeviceId) && queryDeviceId > 0) {
+        setSelectedDeviceId(queryDeviceId);
+        setMapFocusRequest((request) => request + 1);
       }
+
+      const requestedSection = getDashboardSection(params.get("section"));
+      const section = requestedSection && canOpenSection(requestedSection)
+        ? requestedSection
+        : canOpenSection("overview")
+          ? "overview"
+          : null;
+      if (section) setActiveSection(section);
+
+      const queryState = params.get("state");
+      setVehicleStateFilter(
+        section === "map" &&
+          hasAccess("map.view") &&
+          isDashboardVehicleState(queryState)
+          ? queryState
+          : "all",
+      );
+      setVehicleListStateFilter(
+        section === "vehicles" &&
+          hasAccess("vehicles.view") &&
+          isDashboardVehicleState(queryState)
+          ? queryState
+          : "all",
+      );
+
+      const queryGroupId = params.get("group");
+      const validGroupId = queryGroupId && isUuid(queryGroupId)
+        ? queryGroupId
+        : "all";
+      setMapGroupFilter(
+        section === "map" && hasAccess("groups.view")
+          ? validGroupId
+          : "all",
+      );
+      setAlertGroupFilterId(
+        section === "alerts" && hasAccess("groups.view")
+          ? validGroupId
+          : "all",
+      );
+      setVehicleIncompleteOnly(
+        section === "vehicles" &&
+          hasAccess("vehicles.view") &&
+          params.get("incomplete") === "true",
+      );
+      setShowDeletedVehicles(false);
+      if (section === "vehicles") {
+        setVehicleTab("vehicles");
+        setVehicleListGroupFilter("all");
+        if (params.get("incomplete") === "true") setSearch("");
+      }
+
+      const status = params.get("status");
+      const category = params.get("category");
+      setAlertStatusFilter(
+        section === "alerts" &&
+          hasAccess("alerts.view") &&
+          isAlertStatusFilter(status)
+          ? status
+          : "all",
+      );
+      setAlertCategoryFilter(
+        section === "alerts" &&
+          hasAccess("alerts.view") &&
+          isOverviewAlertCategory(category)
+          ? category
+          : "all",
+      );
+      if (section === "alerts") setAlertWorkspaceTab("events");
+      if (section === "trips") setTripPeriod("today");
     };
-    window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
-  }, [accessLoaded, accessRoleCode, effectivePermissions]);
+
+    syncFromLocation();
+    window.addEventListener("popstate", syncFromLocation);
+    return () => window.removeEventListener("popstate", syncFromLocation);
+  }, [accessLoaded, effectivePermissions, sessionReady]);
 
   useEffect(() => {
     if (!supabase || !sessionReady || !accessLoaded || !hasAccess("map.view")) {
@@ -2204,15 +2274,18 @@ export default function Dashboard() {
     }
 
     const controller = new AbortController();
-    let reconnectTimer: number | undefined;
-    let liveRateLimited = false;
 
     const connectLive = async () => {
+      let failures = 0;
+      while (!controller.signal.aborted) {
       try {
         const { data } = await supabase.auth.getSession();
         const token = data.session?.access_token;
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-        if (!token || !baseUrl) return;
+        if (!token || !baseUrl) {
+          console.warn("Sessão ou configuração indisponível para a ligação em tempo real.");
+          return;
+        }
 
         const response = await fetch(`${baseUrl}/api/live`, {
           headers: {
@@ -2221,12 +2294,13 @@ export default function Dashboard() {
           },
           signal: controller.signal,
         });
-        if (response.status === 429) {
-          liveRateLimited = true;
-          console.warn("Live feed is rate limited; REST polling remains active.");
+        if (response.status === 401 || response.status === 403) {
+          console.warn("A ligação em tempo real foi recusada pela API.");
           return;
         }
-        if (!response.ok || !response.body) return;
+        if (!response.ok || !response.body) {
+          throw new Error(`Ligação em tempo real indisponível (${response.status}).`);
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -2255,14 +2329,18 @@ export default function Dashboard() {
             try {
               message = JSON.parse(line.slice(6));
             } catch {
+              console.warn("Mensagem em tempo real inválida.");
               continue;
             }
+            failures = 0;
 
             if (message.accessChanged) {
+              controller.abort();
               window.location.reload();
               return;
             }
             if (message.accessRevoked) {
+              controller.abort();
               clearSessionData();
               setAuthError("O acesso desta conta foi revogado. Contacte o administrador.");
               const { error } = await supabase.auth.signOut();
@@ -2272,10 +2350,7 @@ export default function Dashboard() {
             }
 
             if (message.devices?.length) {
-              setDevices((current) => mergeDeviceUpdates(
-                current,
-                message.devices || [],
-              ));
+              setDevices((current) => mergeDeviceUpdates(current, message.devices || []));
             }
 
             if (message.positions?.length) {
@@ -2284,16 +2359,25 @@ export default function Dashboard() {
               );
             }
 
-            if (message.events?.length && "Notification" in window) {
-              for (const liveEvent of message.events as Array<{ type: string }>) {
-                if (Notification.permission === "granted") {
-                  new Notification("Novo evento da frota", {
-                    body: `Evento recebido: ${liveEvent.type}`,
-                  });
+            if (Array.isArray(message.events) && message.events.length) {
+              if (hasAccess("alerts.view")) {
+                alertLiveRefreshRef.current?.(message.events);
+                notificationLiveRefreshRef.current?.(message.events);
+              }
+              if ("Notification" in window) {
+                for (const liveEvent of message.events as Array<{ type: string }>) {
+                  if (Notification.permission === "granted") {
+                    new Notification("Novo evento da frota", {
+                      body: `Evento recebido: ${liveEvent.type}`,
+                    });
+                  }
                 }
               }
             }
           }
+        }
+        if (!controller.signal.aborted) {
+          console.warn("A ligação em tempo real terminou; será retomada.");
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -2303,20 +2387,23 @@ export default function Dashboard() {
           );
         }
       }
+      if (controller.signal.aborted) break;
+      const delay = Math.min(30_000, 1_000 * 2 ** Math.min(failures++, 5));
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(done, delay);
+        function done() {
+          window.clearTimeout(timer);
+          controller.signal.removeEventListener("abort", done);
+          resolve();
+        }
+        controller.signal.addEventListener("abort", done, { once: true });
+        if (controller.signal.aborted) done();
+      });
+      }
     };
 
-    const reconnectLive = () => {
-      if (controller.signal.aborted || liveRateLimited) return;
-      reconnectTimer = window.setTimeout(() => {
-        void connectLive().finally(reconnectLive);
-      }, 3000);
-    };
-
-    void connectLive().finally(reconnectLive);
-    return () => {
-      controller.abort();
-      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
-    };
+    void connectLive();
+    return () => controller.abort();
   }, [accessLoaded, accessRoleCode, effectivePermissions, sessionReady, supabase]);
 
   async function signIn(event: React.FormEvent) {
@@ -2387,11 +2474,13 @@ export default function Dashboard() {
 
   async function enableBrowserNotifications() {
     if (!("Notification" in window)) {
+      setBrowserNotificationPermission("unsupported");
       showFeedback("error", "Este navegador não suporta notificações.");
       return;
     }
     try {
       const permission = await Notification.requestPermission();
+      setBrowserNotificationPermission(permission);
       showFeedback(
         permission === "granted" ? "success" : "info",
         permission === "granted"
@@ -2405,7 +2494,7 @@ export default function Dashboard() {
 
   async function createOrganization(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase) return;
+    if (!supabase || accessRoleCode !== "developer") return;
     const form = event.currentTarget;
     const formData = new FormData(form);
     setOrganizationCreateError("");
@@ -2502,63 +2591,40 @@ export default function Dashboard() {
     }
   }
 
-  async function changeOrganizationArchiveState(organization: Organization) {
-    if (
-      !supabase ||
-      (accessRoleCode !== "developer" && accessRoleCode !== "owner") ||
-      organizationActionId === organization.id
-    ) return;
-
-    const shouldArchive = !organization.archived_at;
-    const confirmed = await requestConfirmation({
-      title: shouldArchive ? "Arquivar organização" : "Restaurar organização",
-      description: shouldArchive
-        ? `A organização ${organization.name} será arquivada. Os dados e as organizações-filhas serão mantidos, mas o acesso da árvore ficará bloqueado até restaurar esta organização.`
-        : `A organização ${organization.name} será restaurada e poderá voltar a permitir acesso à sua árvore.`,
-      confirmLabel: shouldArchive ? "Arquivar" : "Restaurar",
-    });
-    if (!confirmed) return;
-
-    setOrganizationActionId(organization.id);
+  async function changeOrganizationStatus(organization: Organization) {
+    if (!supabase || accessRoleCode !== "developer" || organizationStatusSavingId) return;
+    const status = organization.status === "active" ? "suspended" : "active";
+    if (!await requestConfirmation({
+      title: status === "suspended" ? "Suspender organização" : "Restaurar organização",
+      description: status === "suspended"
+        ? `Suspender ${organization.name} bloqueia o acesso dos seus utilizadores. Confirma?`
+        : `Confirma restaurar ${organization.name}? Os restantes limites de acesso continuam aplicáveis.`,
+      confirmLabel: status === "suspended" ? "Suspender" : "Restaurar",
+      destructive: status === "suspended",
+    })) return;
+    setOrganizationStatusSavingId(organization.id);
     try {
       const { data } = await supabase.auth.getSession();
-      const token = data.session?.access_token;
       const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-      if (!token || !baseUrl) {
-        showFeedback("error", "A sessão ou a configuração da API está indisponível.");
-        return;
+      if (!data.session?.access_token || !baseUrl) throw new Error("Sessão ou API indisponível.");
+      const response = await fetch(`${baseUrl}/api/organizations/${encodeURIComponent(organization.id)}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${data.session.access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (!response.ok) throw new Error(await apiFailureMessage(response, "Não foi possível alterar a organização"));
+      const result: unknown = await response.json();
+      if (!result || typeof result !== "object" || !("id" in result) || result.id !== organization.id ||
+          !("status" in result) || result.status !== status) {
+        throw new Error("Resposta inesperada; confirme o estado antes de repetir.");
       }
-
-      const action = shouldArchive ? "archive" : "restore";
-      const response = await fetch(
-        `${baseUrl}/api/organizations/${organization.id}/${action}`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}` },
-        },
-      );
-      if (!response.ok) {
-        showFeedback(
-          "error",
-          await apiFailureMessage(response, "Não foi possível alterar o estado da organização."),
-        );
-        return;
-      }
-
-      const updatedOrganization = (await response.json()) as Organization;
-      setOrganizations((current) => current.map((item) =>
-        item.id === organization.id ? { ...item, ...updatedOrganization } : item,
-      ));
-      showFeedback(
-        "success",
-        shouldArchive
-          ? "Organização arquivada; os dados foram preservados."
-          : "Organização restaurada.",
-      );
-    } catch {
-      showFeedback("error", "Falha de comunicação ao alterar a organização.");
+      setOrganizations((current) => current.map((item) => item.id === organization.id ? { ...item, status } : item));
+      showFeedback("success", status === "suspended" ? "Organização suspensa." : "Organização restaurada.");
+    } catch (error) {
+      setOrganizationRefreshVersion((version) => version + 1);
+      showFeedback("error", `${error instanceof Error ? error.message : "Falha de comunicação."} Confirme o estado antes de repetir.`);
     } finally {
-      setOrganizationActionId(null);
+      setOrganizationStatusSavingId(null);
     }
   }
 
@@ -2569,18 +2635,31 @@ export default function Dashboard() {
     const formData = new FormData(form);
     const organizationId = String(formData.get("groupOrganization") || "");
     const name = String(formData.get("groupName") || "").trim();
-    const deviceIds = formData.getAll("groupDeviceIds")
-      .map((value) => Number(String(value)))
-      .filter((deviceId) => Number.isInteger(deviceId) && deviceId > 0);
-    if (!organizationId || !name) return;
-    const { data } = await supabase.auth.getSession();
-    const token = data.session?.access_token;
-    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-    if (!token || !baseUrl) {
-      showFeedback("error", "A sessão ou a configuração da API está indisponível.");
+    const description = String(formData.get("groupDescription") || "").trim();
+    const deviceIds = Array.from(new Set(
+      formData.getAll("deviceIds").map((value) => Number(String(value))),
+    ));
+    if (deviceIds.some((deviceId) => !Number.isSafeInteger(deviceId) || deviceId <= 0)) {
+      setGroupCreateState((current) => ({
+        ...current,
+        error: "A seleção de veículos é inválida.",
+      }));
       return;
     }
+
+    setGroupCreateState((current) => ({ ...current, saving: true, error: "" }));
     try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        setGroupCreateState((current) => ({
+          ...current,
+          error: "A sessão ou a configuração da API está indisponível.",
+        }));
+        return;
+      }
+
       const response = await fetch(`${baseUrl}/api/groups`, {
         method: "POST",
         headers: {
@@ -2590,77 +2669,148 @@ export default function Dashboard() {
         body: JSON.stringify({
           organizationId,
           name,
-          description: String(formData.get("groupDescription") || "").trim() || undefined,
+          description: description || undefined,
           deviceIds,
         }),
       });
       if (!response.ok) {
-        showFeedback("error", await apiFailureMessage(response, "Não foi possível criar o grupo"));
+        const message = await apiFailureMessage(response, "Não foi possível criar o grupo");
+        setGroupCreateState((current) => ({
+          ...current,
+          error: response.status === 409
+            ? `Conflito na atribuição de veículos: ${message}`
+            : message,
+        }));
         return;
       }
-      const group = (await response.json()) as VehicleGroup;
+
+      const createdGroup = await response.json() as VehicleGroup;
       setVehicleGroups((current) => [
         ...current,
         {
-          ...group,
-          vehicle_group_members: deviceIds.map((traccar_device_id) => ({ traccar_device_id })),
+          ...createdGroup,
+          vehicle_group_members: createdGroup.vehicle_group_members ??
+            deviceIds.map((deviceId) => ({ traccar_device_id: deviceId })),
         },
       ]);
       form.reset();
+      setGroupCreateState({
+        organizationId: "",
+        deviceIds: [],
+        saving: false,
+        error: "",
+      });
       showFeedback("success", "Grupo criado.");
     } catch {
-      showFeedback("error", "Falha de comunicação ao criar o grupo.");
+      setGroupCreateState((current) => ({
+        ...current,
+        error: "Falha de comunicação ao criar o grupo.",
+      }));
+    } finally {
+      setGroupCreateState((current) => ({ ...current, saving: false }));
     }
   }
 
-  async function saveVehicleGroup(event: React.FormEvent<HTMLFormElement>) {
+  function getDevicesForGroupOrganization(organizationId: string): Device[] {
+    return devices.filter((device) =>
+      !device.deletedAt &&
+      (
+        device.organizationId === organizationId ||
+        device.customerOrganizationId === organizationId
+      ),
+    );
+  }
+
+  function startEditingVehicleGroup(group: VehicleGroup) {
+    setEditingVehicleGroup({
+      id: group.id,
+      name: group.name,
+      description: group.description || "",
+      deviceIds: group.vehicle_group_members?.map(
+        (member) => member.traccar_device_id,
+      ) || [],
+      saving: false,
+      error: "",
+    });
+  }
+
+  async function updateVehicleGroup(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase || !editingVehicleGroup) return;
-    const form = new FormData(event.currentTarget);
-    const name = String(form.get("editGroupName") || "").trim();
-    const description = String(form.get("editGroupDescription") || "").trim();
-    const { data } = await supabase.auth.getSession();
-    const token = data.session?.access_token;
-    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-    if (!token || !baseUrl) {
-      showFeedback("error", "A sessão ou a configuração da API está indisponível.");
+    const formData = new FormData(event.currentTarget);
+    const deviceIds = Array.from(new Set(
+      formData.getAll("deviceIds").map((value) => Number(String(value))),
+    ));
+    if (deviceIds.some((deviceId) => !Number.isSafeInteger(deviceId) || deviceId <= 0)) {
+      setEditingVehicleGroup((current) => current
+        ? { ...current, error: "A seleção de veículos é inválida." }
+        : current);
       return;
     }
+
+    const groupId = editingVehicleGroup.id;
+    const payload = {
+      name: String(formData.get("groupEditName") || "").trim(),
+      description: String(formData.get("groupEditDescription") || "").trim() || null,
+      deviceIds,
+    };
+    setEditingVehicleGroup((current) => current
+      ? { ...current, saving: true, error: "" }
+      : current);
+
     try {
-      const headers = {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      };
-      const nameResponse = await fetch(
-        `${baseUrl}/api/groups/${editingVehicleGroup.id}`,
-        {
-          method: "PUT",
-          headers,
-          body: JSON.stringify({ name, description }),
-        },
-      );
-      if (!nameResponse.ok) {
-        showFeedback("error", await apiFailureMessage(nameResponse, "Não foi possível editar o grupo"));
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        setEditingVehicleGroup((current) => current
+          ? { ...current, error: "A sessão ou a configuração da API está indisponível." }
+          : current);
         return;
       }
-      const devicesResponse = await fetch(
-        `${baseUrl}/api/groups/${editingVehicleGroup.id}/devices`,
-        {
-          method: "PUT",
-          headers,
-          body: JSON.stringify({ deviceIds: vehicleGroupDeviceIds }),
+
+      const response = await fetch(`${baseUrl}/api/groups/${groupId}`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
         },
-      );
-      if (!devicesResponse.ok) {
-        showFeedback("error", await apiFailureMessage(devicesResponse, "Não foi possível atualizar os veículos"));
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const message = await apiFailureMessage(response, "Não foi possível atualizar o grupo");
+        setEditingVehicleGroup((current) => current
+          ? {
+              ...current,
+              error: response.status === 409
+                ? `Conflito na atribuição de veículos: ${message}`
+                : message,
+            }
+          : current);
         return;
       }
-      setGroupsRefreshVersion((version) => version + 1);
+
+      const updatedGroup = await response.json() as VehicleGroup;
+      setVehicleGroups((current) => current.map((group) =>
+        group.id === groupId
+          ? {
+              ...group,
+              ...updatedGroup,
+              vehicle_group_members: updatedGroup.vehicle_group_members ??
+                deviceIds.map((deviceId) => ({ traccar_device_id: deviceId })),
+            }
+          : group,
+      ));
       setEditingVehicleGroup(null);
-      setVehicleGroupDeviceIds([]);
       showFeedback("success", "Grupo atualizado.");
     } catch {
-      showFeedback("error", "Falha de comunicação ao editar o grupo.");
+      setEditingVehicleGroup((current) => current
+        ? { ...current, error: "Falha de comunicação ao atualizar o grupo." }
+        : current);
+    } finally {
+      setEditingVehicleGroup((current) => current
+        ? { ...current, saving: false }
+        : current);
     }
   }
 
@@ -2682,6 +2832,7 @@ export default function Dashboard() {
         showFeedback("error", await apiFailureMessage(response, "Não foi possível marcar a notificação como lida"));
         return;
       }
+      notificationMutationRef.current += 1;
       setNotifications((current) =>
         current.map((notification) =>
           notification.id === notificationId
@@ -2723,47 +2874,64 @@ export default function Dashboard() {
         showFeedback("error", "A data inicial não pode ser posterior à data final.");
         return null;
       }
-      const startOfSelectedDay = new Date(`${customFrom}T00:00:00+02:00`);
       const endOfSelectedDay = new Date(`${customTo}T23:59:59+02:00`);
-      if (!Number.isFinite(startOfSelectedDay.getTime()) ||
-          !Number.isFinite(endOfSelectedDay.getTime())) {
-        showFeedback("error", "O intervalo personalizado contém uma data inválida.");
-        return null;
-      }
       return {
-        from: startOfSelectedDay.toISOString(),
+        from: new Date(`${customFrom}T00:00:00+02:00`).toISOString(),
         to: new Date(Math.min(endOfSelectedDay.getTime(), Date.now())).toISOString(),
       };
     }
     return null;
   }
 
-  function selectTripPeriod(period: "today" | "week" | "month" | "custom") {
-    setTripPeriod(period);
-    setCustomRangeNeedsApply(false);
+  function clearTripReport() {
+    tripReportRequestRef.current += 1;
+    tripLoadRequestRef.current += 1;
+    setTrips([]);
+    setTripsLoading(false);
+    setTripsLoadError("");
+    setTripStopDuration(null);
+    setTripReportDeviceIds([]);
+    setTripFailedIds([]);
+    setSelectedTrip(null);
+    setTripRoute([]);
+    setTripPlaybackIndex(0);
+    setTripPlaybackPlaying(false);
+    setTripStops([]);
   }
 
   async function loadTrips() {
-    const requestId = ++tripLoadRequestRef.current;
-    const profileDeviceId = viewingVehicle?.id ?? selectedDevice?.id;
-    const deviceIds = activeSection === "trips"
-      ? [...new Set(devices.map((device) => device.id))].sort((a, b) => a - b)
-      : profileDeviceId
-        ? [profileDeviceId]
-        : [];
-    if (!supabase || deviceIds.length === 0) {
-      setTrips([]);
-      setTripsLoading(false);
-      setTripsLoadError("");
-      setSelectedTrip(null);
-      setTripRoute([]);
-      setTripStops([]);
+    if (!supabase) return;
+    const ids = activeSection === "trips"
+      ? selectedTripDeviceIds
+      : selectedDevice ? [selectedDevice.id] : [];
+    if (!ids.length || ids.length > 50) {
+      clearTripReport();
+      setTripsLoadError("Selecione entre 1 e 50 veículos.");
       return;
     }
+    const reportRequest = ++tripReportRequestRef.current;
+    tripLoadRequestRef.current += 1;
+    const { data } = await supabase.auth.getSession();
+    if (reportRequest !== tripReportRequestRef.current) return;
+    const token = data.session?.access_token;
+    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+    if (!token || !baseUrl) {
+      const message = "A sessão ou a configuração da API está indisponível.";
+      setTripsLoading(false);
+      setTripsLoadError(message);
+      showFeedback("error", message);
+      return;
+    }
+
     const range = getTripRange();
-    if (!range) return;
+    if (!range) {
+      setTripsLoading(false);
+      return;
+    }
     setTripsLoading(true);
     setTripsLoadError("");
+    setTripFailedIds([]);
+    setTripStopDuration(null);
     setSelectedTrip(null);
     setTripRoute([]);
     setTripPlaybackIndex(0);
@@ -2771,62 +2939,92 @@ export default function Dashboard() {
     setTripStops([]);
 
     try {
-      const { data } = await supabase.auth.getSession();
-      if (requestId !== tripLoadRequestRef.current) return;
-      const token = data.session?.access_token;
-      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-      if (!token || !baseUrl) {
-        const message = "A sessão ou a configuração da API está indisponível.";
+      const params = ids.length === 1
+        ? reportRangeParams({ deviceId: ids[0], ...range })
+        : new URLSearchParams({ from: range.from, to: range.to });
+      if (ids.length > 1) ids.forEach((id) => params.append("deviceIds", String(id)));
+      const response = await fetch(
+        `${baseUrl}/api/reports/trips${ids.length > 1 ? "/batch" : ""}?${params.toString()}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        },
+      );
+      if (reportRequest !== tripReportRequestRef.current) return;
+      if (!response.ok) {
         setTrips([]);
+        const message = await apiFailureMessage(response, "Não foi possível carregar as viagens");
+        if (reportRequest !== tripReportRequestRef.current) return;
         setTripsLoadError(message);
         showFeedback("error", message);
         return;
       }
-
-      const reports: TripReport[] = [];
-      for (let offset = 0; offset < deviceIds.length; offset += 4) {
-        const batch = deviceIds.slice(offset, offset + 4);
-        const batchReports = await Promise.all(batch.map(async (deviceId) => {
-          const params = new URLSearchParams({
-            deviceId: String(deviceId),
-            from: range.from,
-            to: range.to,
-          });
-          const response = await fetch(
-            `${baseUrl}/api/reports/trips?${params.toString()}`,
-            {
-              headers: { Authorization: `Bearer ${token}` },
-              cache: "no-store",
-            },
-          );
-          if (!response.ok) {
-            throw new Error(await apiFailureMessage(
-              response,
-              "Não foi possível carregar as viagens",
-            ));
-          }
-          const report: unknown = await response.json();
-          if (!Array.isArray(report)) {
-            throw new Error("O relatório devolveu um formato de viagens inesperado.");
-          }
-          return normalizeTripReports(report);
-        }));
-        if (requestId !== tripLoadRequestRef.current) return;
-        reports.push(...batchReports.flat());
+      const report: unknown = await response.json();
+      if (reportRequest !== tripReportRequestRef.current) return;
+      let reports: unknown[];
+      let failedIds: number[] = [];
+      let successfulIds = ids;
+      if (ids.length === 1 && Array.isArray(report)) {
+        reports = report;
+      } else if (ids.length > 1 && report && typeof report === "object" &&
+        "tripsByDevice" in report && "failedDeviceIds" in report &&
+        report.tripsByDevice && typeof report.tripsByDevice === "object" &&
+        !Array.isArray(report.tripsByDevice) && Array.isArray(report.failedDeviceIds) &&
+        report.failedDeviceIds.every((id: unknown) => typeof id === "number" && ids.includes(id)) &&
+        Object.entries(report.tripsByDevice).every(([id, value]) => ids.includes(Number(id)) && Array.isArray(value))) {
+        const batch = report as TripsBatchResponse;
+        failedIds = batch.failedDeviceIds;
+        successfulIds = ids.filter((id) => Object.prototype.hasOwnProperty.call(batch.tripsByDevice, String(id)));
+        const omittedIds = ids.filter((id) => !successfulIds.includes(id) && !failedIds.includes(id));
+        failedIds = [...failedIds, ...omittedIds];
+        reports = successfulIds.flatMap((id) => batch.tripsByDevice[String(id)].map((trip) =>
+          trip && typeof trip === "object" && !("deviceId" in trip) ? { ...trip, deviceId: id } : trip));
+      } else {
+        throw new TypeError("Formato de viagens inesperado.");
       }
-
-      if (requestId !== tripLoadRequestRef.current) return;
-      setTrips(reports);
-    } catch (error) {
-      if (requestId !== tripLoadRequestRef.current) return;
+      setTrips(normalizeTripReports(reports));
+      setTripReportDeviceIds(ids);
+      setTripFailedIds(failedIds);
+      let stopDuration = 0;
+      let stopsFailed = failedIds.length > 0;
+      for (let offset = 0; offset < successfulIds.length; offset += 4) {
+        const results = await Promise.all(successfulIds.slice(offset, offset + 4).map(async (deviceId) => {
+          try {
+            const stopResponse = await fetch(`${baseUrl}/api/reports/stops?${reportRangeParams({ deviceId, ...range })}`, {
+              headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
+            });
+            if (!stopResponse.ok) return null;
+            const stops: unknown = await stopResponse.json();
+            if (!Array.isArray(stops)) return null;
+            let total = 0;
+            for (const stop of stops) {
+              if (!stop || typeof stop !== "object") return null;
+              const duration = typeof stop.duration === "number" ? stop.duration :
+                Date.parse(stop.endTime) - Date.parse(stop.startTime);
+              if (!Number.isFinite(duration) || duration < 0) return null;
+              total += duration;
+            }
+            return total;
+          } catch {
+            return null;
+          }
+        }));
+        if (reportRequest !== tripReportRequestRef.current) return;
+        for (const result of results) {
+          if (result === null) stopsFailed = true;
+          else stopDuration += result;
+        }
+      }
+      setTripStopDuration(stopsFailed ? null : stopDuration);
+      if (stopsFailed && !failedIds.length) showFeedback("error", "Não foi possível calcular o tempo parado para todos os veículos.");
+    } catch {
+      if (reportRequest !== tripReportRequestRef.current) return;
       setTrips([]);
-      const message = error instanceof Error
-        ? error.message
-        : "Falha de comunicação ao carregar as viagens.";
+      const message = "Falha de comunicação ao carregar as viagens.";
       setTripsLoadError(message);
       showFeedback("error", message);
     } finally {
-      if (requestId === tripLoadRequestRef.current) setTripsLoading(false);
+      if (reportRequest === tripReportRequestRef.current) setTripsLoading(false);
     }
   }
 
@@ -2856,6 +3054,7 @@ export default function Dashboard() {
         showFeedback("error", await apiFailureMessage(response, "Não foi possível atualizar o alerta"));
         return;
       }
+      alertMutationRef.current += 1;
       setAlerts((current) =>
         current.map((alert) =>
           alert.event_id === eventId ? { ...alert, status } : alert,
@@ -2864,6 +3063,127 @@ export default function Dashboard() {
       showFeedback("success", status === "acknowledged" ? "Alerta reconhecido." : "Alerta resolvido.");
     } catch {
       showFeedback("error", "Falha de comunicação ao atualizar o alerta.");
+    }
+  }
+
+  function openSpeedRuleForm(device?: Device) {
+    if (!canManageVehicleSpeedRules()) return;
+    const target = device ?? devices.find((item) => !item.deletedAt);
+    setSpeedRuleDeviceId(target ? String(target.id) : "");
+    setSpeedRuleValue(
+      target?.speedLimitKmh == null ? "" : String(target.speedLimitKmh),
+    );
+    setSpeedRuleFeedback(null);
+    setSpeedRuleFormOpen(true);
+    setAlertWorkspaceTab("rules");
+  }
+
+  async function saveSpeedLimitRule(removeLimit = false) {
+    if (!canManageVehicleSpeedRules()) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: "Não tem permissão para alterar regras de velocidade.",
+      });
+      return;
+    }
+    if (!supabase) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: "A sessão de autenticação está indisponível.",
+      });
+      return;
+    }
+
+    const deviceId = Number(speedRuleDeviceId);
+    const device = devices.find(
+      (item) => item.id === deviceId && !item.deletedAt,
+    );
+    const parsedLimit = speedRuleValue.trim() === ""
+      ? null
+      : Number(speedRuleValue);
+    if (
+      !Number.isSafeInteger(deviceId) ||
+      deviceId <= 0 ||
+      !device ||
+      (!removeLimit &&
+        parsedLimit !== null &&
+        (!Number.isInteger(parsedLimit) ||
+          parsedLimit < 1 ||
+          parsedLimit > 300))
+    ) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: "Escolha um veículo e indique um limite inteiro entre 1 e 300 km/h ou deixe o campo vazio.",
+      });
+      return;
+    }
+
+    setSpeedRuleSaving(true);
+    setSpeedRuleFeedback(null);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        throw new Error("A sessão ou a configuração da API está indisponível.");
+      }
+
+      const response = await fetch(`${baseUrl}/api/devices/${deviceId}`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          speedLimitKmh: removeLimit ? null : parsedLimit,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(await apiFailureMessage(
+          response,
+          "Não foi possível guardar a regra de velocidade.",
+        ));
+      }
+
+      let savedRule: unknown;
+      try {
+        savedRule = await response.json();
+      } catch {
+        savedRule = null;
+      }
+      const updatedLimit = removeLimit ? null : parsedLimit;
+      if (!hasConfirmedSpeedLimit(savedRule, updatedLimit)) {
+        throw new Error(
+          "A API não confirmou o limite guardado. A regra não foi confirmada.",
+        );
+      }
+
+      speedLimitMutationsRef.current.set(
+        deviceId,
+        (speedLimitMutationsRef.current.get(deviceId) ?? 0) + 1,
+      );
+      setDevices((current) => current.map((item) =>
+        item.id === deviceId
+          ? { ...item, speedLimitKmh: updatedLimit }
+          : item,
+      ));
+      setSpeedRuleValue(updatedLimit === null ? "" : String(updatedLimit));
+      setSpeedRuleFormOpen(false);
+      setSpeedRuleFeedback({
+        kind: "success",
+        message: updatedLimit === null
+          ? "Limite removido."
+          : "Regra de excesso de velocidade guardada.",
+      });
+    } catch (error) {
+      setSpeedRuleFeedback({
+        kind: "error",
+        message: error instanceof Error
+          ? error.message
+          : "Não foi possível guardar a regra.",
+      });
+    } finally {
+      setSpeedRuleSaving(false);
     }
   }
 
@@ -2890,6 +3210,11 @@ export default function Dashboard() {
       chassis: String(form.get("chassis") || "").trim() || undefined,
       simPhone: String(form.get("simPhone") || "").trim() || undefined,
     };
+    if (!payload.name || !payload.plate || !payload.imei) {
+      setVehicleFormError("Preencha nome, matrícula e IMEI.");
+      setVehicleFormSaving(false);
+      return;
+    }
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -2930,6 +3255,7 @@ export default function Dashboard() {
   async function saveGeofence(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase) return;
+    setGeofenceFormError("");
     const formElement = event.currentTarget;
     const form = new FormData(formElement);
     const rawDeviceIds = form.getAll("deviceIds")
@@ -2947,11 +3273,15 @@ export default function Dashboard() {
       deviceIds: Array.from(new Set(deviceIds)),
     };
     if (!payload.area) {
-      showFeedback("error", "Defina a área da geocerca no mapa antes de guardar.");
+      setGeofenceFormError("Defina a área da geocerca no mapa antes de guardar.");
       return;
     }
     if (!payload.deviceIds.length) {
-      showFeedback("error", "Atribua a geocerca a pelo menos um veículo para que possa gerar eventos.");
+      setGeofenceFormError("Atribua a geocerca a pelo menos um veículo para que possa gerar eventos.");
+      return;
+    }
+    if (payload.name.length < 2) {
+      setGeofenceFormError("O nome deve ter pelo menos 2 caracteres.");
       return;
     }
 
@@ -3023,7 +3353,7 @@ export default function Dashboard() {
 
   async function createUser(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase) return;
+    if (!supabase || userCreateSaving || userCreatePartial) return;
     setUserCreateSaving(true);
     setUserCreateError("");
 
@@ -3038,54 +3368,38 @@ export default function Dashboard() {
     const deviceIds = Array.from(new Set(
       form.getAll("deviceIds").map((value) => Number(String(value))),
     ));
-    const activeOrganizations = organizations.filter((organization) =>
-      !organization.archived_at
-    );
-    const requiresExplicitOrganization = accessRoleCode === "developer" ||
-      (accessRoleCode === "owner" && organizations.length > 1);
-    const selectedOrganizationId = String(form.get("organizationId") || "").trim();
-    const organizationId = selectedOrganizationId ||
-      (!requiresExplicitOrganization && accessRoleCode === "owner" &&
-          activeOrganizations.length === 1
-        ? activeOrganizations[0].id
-        : "");
-    if (
-      !organizationId ||
-      !activeOrganizations.some((organization) => organization.id === organizationId)
-    ) {
-      setUserCreateError(
-        activeOrganizations.length === 0
-          ? accessRoleCode === "owner"
-            ? "A sua conta não está associada a uma organização activa. Contacte o Programador."
-            : "Não há organizações activas disponíveis. Crie ou restaure uma antes de criar utilizadores."
-          : "Escolha uma organização activa para o novo utilizador.",
-      );
-      setUserCreateSaving(false);
-      return;
-    }
-
     const payload = {
       email: String(form.get("email") || "").trim().toLowerCase(),
       password,
       displayName: String(form.get("displayName") || "").trim(),
-      role: String(form.get("role") || "manager"),
-      organizationId,
+      role: String(form.get("role") || "viewer"),
+      organizationId: accessRoleCode === "developer"
+        ? String(form.get("organizationId") || "") || undefined
+        : undefined,
+      planId: accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId
+        ? String(form.get("planId") || "") : undefined,
       deviceIds,
-      preset: String(form.get("preset") || "") || null,
-      permissions: form.getAll("permissions").map(String),
-      sensitivePermissions: form.getAll("sensitivePermissions").map(String),
-      playbackMaxDays: Number(form.get("playbackMaxDays")),
     };
-    if (
-      !Number.isInteger(payload.playbackMaxDays) ||
-      payload.playbackMaxDays < 0 ||
-      payload.playbackMaxDays > 365
-    ) {
-      setUserCreateError("O limite de reprodução deve ser um número entre 0 e 365 dias.");
+    if (accessRoleCode === "developer" && payload.role === "owner" && !payload.organizationId &&
+      (!activePlanOptions.some((plan) => plan.id === payload.planId) || deviceIds.length > 0)) {
+      setUserCreateError("Escolha um plano ativo e atribua veículos após criar o Admin.");
+      setUserCreateSaving(false);
+      return;
+    }
+    if (payload.displayName.length < 2) {
+      setUserCreateError("O nome deve ter pelo menos 2 caracteres.");
       setUserCreateSaving(false);
       return;
     }
 
+    const scope = `${accessRoleCode}:${userCreateOrganizationId}:${userCreateRole}`;
+    const selectedPreset = userCreatePreset?.scope === scope ? userCreatePreset : null;
+    const customPermissions = selectedPreset &&
+      (selectedPreset.permissions.length !== selectedPreset.preset.permissions.length ||
+        selectedPreset.permissions.some((permission) => !selectedPreset.preset.permissions.includes(permission)))
+      ? [...selectedPreset.permissions] : null;
+    let postStarted = false;
+    let createdId: string | null = null;
     try {
       const { data } = await supabase.auth.getSession();
       const token = data.session?.access_token;
@@ -3095,6 +3409,7 @@ export default function Dashboard() {
         return;
       }
 
+      postStarted = true;
       const response = await fetch(`${baseUrl}/api/access/users`, {
         method: "POST",
         headers: {
@@ -3104,7 +3419,13 @@ export default function Dashboard() {
         body: JSON.stringify(payload),
       });
       if (!response.ok) {
-        setUserCreateError(await apiFailureMessage(response, "Não foi possível criar o utilizador"));
+        const message = await apiFailureMessage(response, "Não foi possível criar o utilizador");
+        if (response.status >= 500) {
+          setUserCreatePartial(`${message} Confirme se a conta foi criada antes de repetir.`);
+          setUsersRefreshVersion((version) => version + 1);
+        } else {
+          setUserCreateError(message);
+        }
         return;
       }
 
@@ -3115,11 +3436,11 @@ export default function Dashboard() {
         role: string;
         deviceIds: number[];
         organizationId: string;
-        preset: string | null;
-        permissions: string[];
-        sensitivePermissions: string[];
-        playbackMaxDays: number;
       };
+      if (!created || typeof created.id !== "string" || !created.id) {
+        throw new Error("A API não confirmou o identificador da conta.");
+      }
+      createdId = created.id;
       setFleetUsers((current) => [
         ...current,
         {
@@ -3128,17 +3449,64 @@ export default function Dashboard() {
           createdAt: new Date().toISOString(),
         },
       ]);
+      if (payload.role === "owner" && !payload.organizationId) {
+        setOrganizationRefreshVersion((version) => version + 1);
+      }
+      if (customPermissions) {
+        const usersResponse = await fetch(`${baseUrl}/api/access/users`, {
+          headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
+        });
+        if (!usersResponse.ok) throw new Error("Não foi possível verificar os limites da nova conta.");
+        const users: unknown = await usersResponse.json();
+        const createdUser: unknown = Array.isArray(users)
+          ? users.find((user: unknown) => user && typeof user === "object" && "id" in user && user.id === createdId)
+          : null;
+        if (!createdUser || typeof createdUser !== "object" ||
+            !("playbackMaxDays" in createdUser) || typeof createdUser.playbackMaxDays !== "number" ||
+            !Number.isInteger(createdUser.playbackMaxDays) || createdUser.playbackMaxDays < 0 || createdUser.playbackMaxDays > 365 ||
+            !("sensitivePermissions" in createdUser) || !Array.isArray(createdUser.sensitivePermissions) ||
+            !createdUser.sensitivePermissions.every((permission: unknown) => typeof permission === "string")) {
+          throw new Error("Não foi possível confirmar os limites e permissões sensíveis da nova conta.");
+        }
+        const permissionsResponse = await fetch(`${baseUrl}/api/access/users/${encodeURIComponent(created.id)}/permissions`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            preset: null,
+            permissions: customPermissions,
+            sensitivePermissions: createdUser.sensitivePermissions,
+            playbackMaxDays: createdUser.playbackMaxDays,
+          }),
+        });
+        if (!permissionsResponse.ok) throw new Error(await apiFailureMessage(permissionsResponse, "Não foi possível aplicar as permissões"));
+        const result: unknown = await permissionsResponse.json();
+        const returnedPermissions = result && typeof result === "object" && "permissions" in result ? result.permissions : null;
+        const returnedSensitive = result && typeof result === "object" && "sensitive_permissions" in result ? result.sensitive_permissions : null;
+        if (!Array.isArray(returnedPermissions) || returnedPermissions.length !== customPermissions.length ||
+            !customPermissions.every((permission) => returnedPermissions.includes(permission)) ||
+            !Array.isArray(returnedSensitive) || returnedSensitive.length !== createdUser.sensitivePermissions.length ||
+            !createdUser.sensitivePermissions.every((permission: string) => returnedSensitive.includes(permission)) ||
+            !result || typeof result !== "object" || !("playback_max_days" in result) ||
+            result.playback_max_days !== createdUser.playbackMaxDays) {
+          throw new Error("A API não confirmou as permissões e os limites pretendidos.");
+        }
+        setUsersRefreshVersion((version) => version + 1);
+      }
       setUserCreateOpen(false);
-      setUserStatusTab("active");
       setUserCreateDeviceIds([]);
-      setUserCreatePreset("consulta");
-      setUserCreatePlaybackMaxDays(0);
       showFeedback(
         "success",
         "Utilizador criado. A conta já está ativa; partilhe a senha inicial por um canal seguro.",
       );
-    } catch {
-      setUserCreateError("Falha de comunicação ao criar o utilizador.");
+    } catch (error) {
+      if (postStarted) {
+        setUsersRefreshVersion((version) => version + 1);
+        setUserCreatePartial(createdId
+          ? `A conta ${payload.email} foi criada e está ativa, mas as permissões personalizadas não foram confirmadas. ${error instanceof Error ? error.message : ""} Verifique e ajuste as permissões antes de entregar a senha.`
+          : "Não foi possível confirmar a criação. Verifique a lista de utilizadores antes de repetir.");
+      } else {
+        setUserCreateError("Falha de comunicação ao criar o utilizador.");
+      }
     } finally {
       setUserCreateSaving(false);
     }
@@ -3161,6 +3529,10 @@ export default function Dashboard() {
       role: String(form.get("role") || "") as FleetUser["role"],
       deviceIds: Array.from(new Set(deviceIds)),
     };
+    if (payload.displayName.length < 2) {
+      setUserEditError("O nome deve ter pelo menos 2 caracteres.");
+      return;
+    }
     try {
       const { data } = await supabase.auth.getSession();
       const token = data.session?.access_token;
@@ -3203,167 +3575,114 @@ export default function Dashboard() {
     }
   }
 
-  async function postAccountLifecycleAction(
-    userId: string,
-    action: "block" | "unblock" | "delete" | "restore",
-    body: Record<string, unknown> = {},
-  ): Promise<{
-    blockedUntil?: string | null;
-    deletedAt?: string;
-    reason?: string;
-  }> {
-    if (!supabase) throw new Error("A sessão Supabase está indisponível.");
-    const { data } = await supabase.auth.getSession();
-    const token = data.session?.access_token;
-    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-    if (!token || !baseUrl) {
-      throw new Error("A sessão ou a configuração da API está indisponível.");
-    }
-
-    const response = await fetch(
-      `${baseUrl}/api/access/users/${userId}/${action}`,
-      {
+  async function changeUserLifecycle(user: FleetUser, action: UserLifecycleAction | "unblock", body: Record<string, unknown>) {
+    if (!supabase || lifecycleSaving) return false;
+    setLifecycleSaving(true);
+    setLifecycleError("");
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) throw new Error("A sessão ou a configuração da API está indisponível.");
+      const response = await fetch(`${baseUrl}/api/access/users/${encodeURIComponent(user.id)}/${action}`, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      },
-    );
-    if (!response.ok) {
-      throw new Error(await apiFailureMessage(response, "Não foi possível alterar a conta"));
+      });
+      setUsersRefreshVersion((version) => version + 1);
+      setDeletionRequestsRefreshVersion((version) => version + 1);
+      if (!response.ok) {
+        const message = await apiFailureMessage(response, "Não foi possível alterar a conta");
+        setLifecycleError(message);
+        showFeedback("error", message);
+        return false;
+      }
+      const result: unknown = await response.json().catch(() => null);
+      const payload = result && typeof result === "object" ? result as Record<string, unknown> : null;
+      const isRequest = action === "delete" && accessRoleCode !== "developer";
+      const expectedStatus = action === "block" ? "disabled" : action === "delete" ? "deleted" : "active";
+      if (!payload || (isRequest
+        ? response.status !== 202 || payload.status !== "pending" || typeof payload.requestId !== "string"
+        : response.status !== 200 || payload.id !== user.id || payload.status !== expectedStatus)) {
+        throw new Error("Resposta inesperada; confirme o estado da conta e da auditoria antes de repetir.");
+      }
+      showFeedback("success", action === "delete" && accessRoleCode !== "developer"
+        ? "Pedido de eliminação enviado."
+        : action === "block" ? "Utilizador desativado."
+          : action === "unblock" ? "Utilizador reativado."
+            : action === "restore" ? "Utilizador restaurado." : "Utilizador eliminado.");
+      return true;
+    } catch (error) {
+      setUsersRefreshVersion((version) => version + 1);
+      setDeletionRequestsRefreshVersion((version) => version + 1);
+      const message = error instanceof TypeError
+        ? "Falha de comunicação; confirme o estado da conta antes de repetir."
+        : error instanceof Error ? error.message : "Não foi possível alterar a conta.";
+      setLifecycleError(message);
+      showFeedback("error", message);
+      return false;
+    } finally {
+      setLifecycleSaving(false);
     }
-    return await response.json() as {
-      blockedUntil?: string | null;
-      deletedAt?: string;
-      reason?: string;
-    };
   }
 
-  async function submitAccountLifecycleAction() {
-    if (!accountLifecycleDialog) return;
-    if (
-      accountLifecycleDialog.action === "delete" &&
-      accessRoleCode !== "developer"
-    ) {
-      setAccountLifecycleError("A eliminação de contas é reservada ao Programador.");
-      return;
-    }
-
-    let durationDays: number | null = null;
-    if (accountLifecycleDialog.action === "block" && !blockIndefinite) {
-      durationDays = Number(blockDurationDays);
-      if (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > 365) {
-        setAccountLifecycleError("Escolha uma duração entre 1 e 365 dias.");
+  async function submitUserLifecycle(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!lifecycleAction) return;
+    const form = new FormData(event.currentTarget);
+    let body: Record<string, unknown>;
+    if (lifecycleAction.action === "block") {
+      const value = String(form.get("blockedUntil") || "");
+      const timestamp = lifecycleDuration === "temporary" ? Date.parse(value) : null;
+      if (timestamp !== null && (!Number.isFinite(timestamp) || timestamp <= Date.now())) {
+        setLifecycleError("Escolha uma data e hora futuras.");
         return;
       }
-    }
-    if (accountLifecycleDialog.action === "delete" && deletionReason.trim().length < 3) {
-      setAccountLifecycleError("Indique um motivo com pelo menos 3 caracteres.");
-      return;
-    }
-
-    setAccountLifecycleSaving(true);
-    setAccountLifecycleError("");
-    try {
-      const { action, user } = accountLifecycleDialog;
-      if (action === "block") {
-        const result = await postAccountLifecycleAction(user.id, "block", {
-          durationDays,
-        });
-        setFleetUsers((current) => current.map((item) =>
-          item.id === user.id
-            ? { ...item, disabled: true, blockedUntil: result.blockedUntil ?? null }
-            : item,
-        ));
-        setUserStatusTab("blocked");
-        showFeedback(
-          "success",
-          durationDays === null
-            ? "Conta bloqueada por tempo indeterminado."
-            : `Conta bloqueada por ${durationDays} dias.`,
-        );
-      } else {
-        const result = await postAccountLifecycleAction(user.id, "delete", {
-          reason: deletionReason.trim(),
-        });
-        setFleetUsers((current) => current.map((item) =>
-          item.id === user.id
-            ? {
-                ...item,
-                disabled: true,
-                blockedUntil: null,
-                deletedAt: result.deletedAt || new Date().toISOString(),
-                deletionReason: result.reason || deletionReason.trim(),
-              }
-            : item,
-        ));
-        setUserStatusTab("deleted");
-        showFeedback("success", "Conta eliminada logicamente. O email continua reservado.");
+      body = { blockedUntil: timestamp === null ? null : new Date(timestamp).toISOString() };
+    } else {
+      const reason = String(form.get("reason") || "").trim();
+      if (reason.length < 3 || reason.length > 500) {
+        setLifecycleError("O motivo deve ter entre 3 e 500 caracteres.");
+        return;
       }
-      setAccountLifecycleDialog(null);
-      setDeletionReason("");
-      setBlockDurationDays("7");
-      setBlockIndefinite(false);
-    } catch (error) {
-      setAccountLifecycleError(
-        error instanceof Error ? error.message : "Não foi possível alterar a conta.",
-      );
-    } finally {
-      setAccountLifecycleSaving(false);
+      body = { reason };
+    }
+    if (await changeUserLifecycle(lifecycleAction.user, lifecycleAction.action, body)) {
+      setLifecycleAction(null);
     }
   }
 
-  async function unblockUser(user: FleetUser) {
-    setAccountActionUserId(user.id);
+  async function reviewDeletionRequest(request: DeletionRequest, decision: "approve" | "reject") {
+    if (!supabase || reviewingRequestId) return;
+    setReviewingRequestId(request.id);
     try {
-      await postAccountLifecycleAction(user.id, "unblock");
-      setFleetUsers((current) => current.map((item) =>
-        item.id === user.id
-          ? { ...item, disabled: false, blockedUntil: null }
-          : item,
-      ));
-      setUserStatusTab("active");
-      showFeedback("success", "Conta desbloqueada.");
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) throw new Error("A sessão ou a configuração da API está indisponível.");
+      const response = await fetch(`${baseUrl}/api/access/deletion-requests/${encodeURIComponent(request.id)}/${decision}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        showFeedback("error", await apiFailureMessage(response, "Não foi possível rever o pedido"));
+      } else {
+        const result: unknown = await response.json().catch(() => null);
+        const payload = result && typeof result === "object" ? result as Record<string, unknown> : null;
+        if (response.status !== 200 || !payload || payload.requestId !== request.id ||
+            payload.status !== (decision === "approve" ? "approved" : "rejected")) {
+          throw new Error("Resposta inesperada; confirme o estado do pedido e da auditoria antes de repetir.");
+        }
+        showFeedback("success", decision === "approve" ? "Eliminação confirmada." : "Pedido rejeitado.");
+      }
     } catch (error) {
-      showFeedback(
-        "error",
-        error instanceof Error ? error.message : "Não foi possível desbloquear a conta.",
-      );
+      showFeedback("error", error instanceof TypeError
+        ? "Falha de comunicação; confirme o estado do pedido antes de repetir."
+        : error instanceof Error ? error.message : "Não foi possível rever o pedido.");
     } finally {
-      setAccountActionUserId(null);
-    }
-  }
-
-  async function restoreUser(user: FleetUser) {
-    if (accessRoleCode !== "developer") {
-      showFeedback("error", "A restauração é reservada ao Programador.");
-      return;
-    }
-    setAccountActionUserId(user.id);
-    try {
-      await postAccountLifecycleAction(user.id, "restore");
-      setFleetUsers((current) => current.map((item) =>
-        item.id === user.id
-          ? {
-              ...item,
-              disabled: false,
-              blockedUntil: null,
-              deletedAt: null,
-              deletionReason: null,
-            }
-          : item,
-      ));
-      setUserStatusTab("active");
-      showFeedback("success", "Conta restaurada.");
-    } catch (error) {
-      showFeedback(
-        "error",
-        error instanceof Error ? error.message : "Não foi possível restaurar a conta.",
-      );
-    } finally {
-      setAccountActionUserId(null);
+      setUsersRefreshVersion((version) => version + 1);
+      setDeletionRequestsRefreshVersion((version) => version + 1);
+      setReviewingRequestId(null);
     }
   }
 
@@ -3426,7 +3745,11 @@ export default function Dashboard() {
           user.id === editingUser.id ? { ...user, ...updatedFields } : user,
         ),
       );
-      setEditingUser(null);
+      setEditingUser((current) =>
+        current?.id === editingUser.id
+          ? { ...current, ...updatedFields }
+          : current,
+      );
       setUserPermissionsError("");
       showFeedback("success", "Permissões do utilizador atualizadas.");
     } catch {
@@ -3564,6 +3887,12 @@ export default function Dashboard() {
       chassis: String(form.get("chassis") || "").trim() || undefined,
       simPhone: String(form.get("simPhone") || "").trim() || undefined,
     };
+
+    if (payload.name.length < 2 || !payload.plate ||
+        (accessRoleCode === "developer" && !payload.imei)) {
+      setVehicleEditError("Preencha nome, matrícula e, quando solicitado, IMEI.");
+      return;
+    }
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -3778,8 +4107,8 @@ export default function Dashboard() {
         return;
       }
 
-      const params = new URLSearchParams({
-        deviceId: String(trip.deviceId),
+      const params = reportRangeParams({
+        deviceId: trip.deviceId,
         from: new Date(trip.startTime).toISOString(),
         to: new Date(trip.endTime).toISOString(),
       });
@@ -3825,32 +4154,34 @@ export default function Dashboard() {
   }
 
   useEffect(() => {
+    if (activeSection === "trips" && tripPeriod === "custom") clearTripReport();
+  }, [activeSection, tripPeriod]);
+
+  useEffect(() => {
     const profileTripsVisible = Boolean(
       viewingVehicle &&
       vehicleProfileTab === "trips" &&
       hasAccess("trips.view"),
     );
+    if (activeSection === "trips" && selectedTripDeviceIds.length === 0) {
+      clearTripReport();
+      return;
+    }
     if (
       (activeSection === "trips" || profileTripsVisible) &&
       sessionReady &&
-      tripFiltersReady &&
-      (tripPeriod !== "custom" ||
-        (Boolean(customFrom && customTo) && !customRangeNeedsApply))
+      tripPeriod !== "custom"
     ) {
       void loadTrips();
     }
   }, [
     activeSection,
-    customFrom,
-    customRangeNeedsApply,
-    customTo,
     tripPeriod,
-    tripFiltersReady,
     selectedDeviceId,
     sessionReady,
     viewingVehicle?.id,
     vehicleProfileTab,
-    tripDeviceIdsSignature,
+    tripVisibleDeviceIdsSignature,
     effectivePermissions,
   ]);
 
@@ -3884,21 +4215,12 @@ export default function Dashboard() {
           return;
         }
 
-        const canUseWeekOverview =
-          accessRoleCode === "developer" ||
-          (hasAccess("playback.view") && playbackMaxDays >= 7);
-        const range = canUseWeekOverview
-          ? getMaputoWeekRange()
-          : getMaputoDayRange();
+        const range = getMaputoDayRange();
         const reports: TripReport[] = [];
         for (let offset = 0; offset < reportDeviceIds.length; offset += 4) {
           const batch = reportDeviceIds.slice(offset, offset + 4);
           const batchReports = await Promise.all(batch.map(async (deviceId) => {
-            const params = new URLSearchParams({
-              deviceId: String(deviceId),
-              from: range.from,
-              to: range.to,
-            });
+            const params = reportRangeParams({ deviceId, ...range });
             const response = await fetch(
               `${baseUrl}/api/reports/trips?${params.toString()}`,
               {
@@ -3946,7 +4268,6 @@ export default function Dashboard() {
     activeSection,
     dataRefreshVersion,
     effectivePermissions,
-    playbackMaxDays,
     overviewDeviceIdsSignature,
     sessionReady,
     supabase,
@@ -3959,6 +4280,7 @@ export default function Dashboard() {
       hasAccess("alerts.view"),
     );
     const shouldLoadAlerts = activeSection === "alerts" ||
+      (activeSection === "geofences" && hasAccess("alerts.view")) ||
       profileAlertsVisible ||
       (activeSection === "overview" &&
         (accessRoleCode === "developer" ||
@@ -3967,34 +4289,41 @@ export default function Dashboard() {
 
     let active = true;
     const controller = new AbortController();
-    const loadAlerts = async () => {
-      setAlertsLoading(true);
-      setAlertsLoadError("");
+    const loadAlerts = async (): Promise<number[] | null> => {
+      const mutation = alertMutationRef.current;
       try {
         const { data } = await supabase.auth.getSession();
-        if (!active) return;
+        if (!active) return null;
         const token = data.session?.access_token;
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
         if (!token || !baseUrl) {
           const message = "A sessão ou a configuração da API está indisponível.";
           setAlertsLoadError(message);
           if (activeSection === "alerts") showFeedback("error", message);
-          return;
+          return null;
         }
         const response = await fetch(`${baseUrl}/api/alerts`, {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
           signal: controller.signal,
         });
-        if (!active) return;
+        if (!active) return null;
         if (!response.ok) {
           setAlerts([]);
           const message = await apiFailureMessage(response, "Não foi possível carregar os alertas");
           setAlertsLoadError(message);
           if (activeSection === "alerts") showFeedback("error", message);
-          return;
+          return null;
         }
-        setAlerts((await response.json()) as FleetAlert[]);
+        const result = await response.json() as FleetAlert[];
+        if (!active) return null;
+        if (mutation !== alertMutationRef.current) {
+          refreshQueue.refresh();
+          return [];
+        }
+        setAlerts(result);
+        setAlertsLoadError("");
+        return result.map((alert) => alert.event_id);
       } catch {
         if (active && !controller.signal.aborted) {
           setAlerts([]);
@@ -4002,14 +4331,23 @@ export default function Dashboard() {
           setAlertsLoadError(message);
           if (activeSection === "alerts") showFeedback("error", message);
         }
+        return null;
       } finally {
         if (active) setAlertsLoading(false);
       }
     };
 
-    void loadAlerts();
+    const refreshQueue = createLiveRefreshQueue(loadAlerts, () =>
+      showFeedback("error", "Não foi possível confirmar os eventos recentes. Atualize a lista."),
+    );
+    alertLiveRefreshRef.current = refreshQueue.notify;
+    setAlertsLoading(true);
+    setAlertsLoadError("");
+    refreshQueue.refresh();
     return () => {
       active = false;
+      alertLiveRefreshRef.current = null;
+      refreshQueue.stop();
       controller.abort();
     };
   }, [
@@ -4027,9 +4365,8 @@ export default function Dashboard() {
     const adminOverview = activeSection === "overview" &&
       (accessRoleCode === "developer" ||
         (accessRoleCode === "owner" && effectivePermissions.includes("users.manage")));
-    const tripUserFilter = activeSection === "trips" && canManageUsers();
     if (!supabase || !sessionReady ||
-        (activeSection !== "users" && !adminOverview && !tripUserFilter)) return;
+        (activeSection !== "users" && !adminOverview)) return;
 
     let active = true;
     const controller = new AbortController();
@@ -4062,7 +4399,7 @@ export default function Dashboard() {
         }
         setFleetUsers((await response.json()) as FleetUser[]);
 
-        if (activeSection !== "users") return;
+        if (activeSection !== "users" || (accessRoleCode !== "developer" && accessRoleCode !== "owner")) return;
         const [organizationsResponse, groupsResponse] = await Promise.all([
           fetch(`${baseUrl}/api/organizations`, {
             headers: { Authorization: `Bearer ${token}` },
@@ -4114,27 +4451,61 @@ export default function Dashboard() {
     activeSection,
     effectivePermissions,
     organizationRefreshVersion,
+    usersRefreshVersion,
     sessionReady,
     supabase,
   ]);
 
   useEffect(() => {
-    if (activeSection !== "users") return;
-    const now = Date.now();
-    const nextExpiry = fleetUsers
-      .filter((user): user is FleetUser & { blockedUntil: string } =>
-        user.disabled && !user.deletedAt && typeof user.blockedUntil === "string")
-      .map((user) => Date.parse(user.blockedUntil))
-      .filter((expiresAt) => Number.isFinite(expiresAt) && expiresAt > now)
-      .sort((a, b) => a - b)[0];
-    if (nextExpiry === undefined) return;
-
-    const timer = window.setTimeout(
-      () => setOrganizationRefreshVersion((version) => version + 1),
-      Math.max(0, nextExpiry - now + 250),
-    );
-    return () => window.clearTimeout(timer);
-  }, [activeSection, fleetUsers]);
+    if (!supabase || !sessionReady || !accessLoaded || accessRoleCode !== "developer") {
+      setDeletionRequests([]);
+      setDeletionRequestsError("");
+      setDeletionRequestsLoading(false);
+      return;
+    }
+    let active = true;
+    let inFlight = false;
+    const controller = new AbortController();
+    const loadRequests = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      setDeletionRequestsLoading(true);
+      try {
+        const { data } = await supabase.auth.getSession();
+        const token = data.session?.access_token;
+        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+        if (!token || !baseUrl) throw new Error("A sessão ou a configuração da API está indisponível.");
+        const response = await fetch(`${baseUrl}/api/access/deletion-requests`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(await apiFailureMessage(response, "Não foi possível carregar os pedidos"));
+        const result: unknown = await response.json();
+        if (!Array.isArray(result) || !result.every(isDeletionRequest)) throw new Error("Resposta de pedidos inválida.");
+        if (active) {
+          setDeletionRequests(result);
+          setDeletionRequestsError("");
+        }
+      } catch (error) {
+        if (active && !controller.signal.aborted) {
+          setDeletionRequestsError(error instanceof TypeError
+            ? "Falha de comunicação ao carregar pedidos."
+            : error instanceof Error ? error.message : "Não foi possível carregar os pedidos.");
+        }
+      } finally {
+        inFlight = false;
+        if (active) setDeletionRequestsLoading(false);
+      }
+    };
+    void loadRequests();
+    const interval = window.setInterval(() => void loadRequests(), 15000);
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(interval);
+    };
+  }, [accessLoaded, accessRoleCode, deletionRequestsRefreshVersion, sessionReady, supabase]);
 
   useEffect(() => {
     if (!supabase ||
@@ -4164,7 +4535,7 @@ export default function Dashboard() {
                 signal: controller.signal,
               })
             : Promise.resolve(null),
-          canManageUsers()
+          hasAccess("users.manage")
             ? fetch(`${baseUrl}/api/organizations`, {
                 headers: { Authorization: `Bearer ${token}` },
                 cache: "no-store",
@@ -4213,57 +4584,11 @@ export default function Dashboard() {
   ]);
 
   useEffect(() => {
-    if (activeSection !== "alerts" || alertWorkspaceTab !== "rules") return;
-    const editableVehicles = hasAccess("vehicles.edit") ? devices : [];
-    const editableGroups = hasAccess("groups.edit") ? vehicleGroups : [];
-    let targetType = alertRuleTargetType;
-    if (targetType === "vehicle" && !editableVehicles.length && editableGroups.length) {
-      targetType = "group";
-    } else if (targetType === "group" && !editableGroups.length && editableVehicles.length) {
-      targetType = "vehicle";
-    }
-
-    const currentTargetExists = targetType === "vehicle"
-      ? editableVehicles.some((device) => String(device.id) === alertRuleTargetId)
-      : editableGroups.some((group) => group.id === alertRuleTargetId);
-    if (currentTargetExists && targetType === alertRuleTargetType) return;
-
-    if (targetType === "vehicle") {
-      const target = currentTargetExists
-        ? editableVehicles.find((device) => String(device.id) === alertRuleTargetId)
-        : editableVehicles[0];
-      setAlertRuleTargetType("vehicle");
-      setAlertRuleTargetId(target ? String(target.id) : "");
-      setAlertRuleValue(
-        target?.speedLimitKmh == null ? "" : String(target.speedLimitKmh),
-      );
-    } else {
-      const target = currentTargetExists
-        ? editableGroups.find((group) => group.id === alertRuleTargetId)
-        : editableGroups[0];
-      setAlertRuleTargetType("group");
-      setAlertRuleTargetId(target?.id || "");
-      setAlertRuleValue(
-        target?.speed_limit_kmh == null ? "" : String(target.speed_limit_kmh),
-      );
-    }
-  }, [
-    activeSection,
-    alertRuleTargetId,
-    alertRuleTargetType,
-    alertWorkspaceTab,
-    accessRoleCode,
-    devices,
-    effectivePermissions,
-    vehicleGroups,
-  ]);
-
-  useEffect(() => {
     if (!supabase ||
         !sessionReady ||
         (activeSection !== "map" &&
-          activeSection !== "alerts" &&
-          !(activeSection === "vehicles" && vehicleTab === "vehicles")) ||
+          !(activeSection === "vehicles" && vehicleTab === "vehicles") &&
+          !(activeSection === "alerts" && alertGroupFilterId !== "all")) ||
         !hasAccess("groups.view")) return;
 
     let active = true;
@@ -4309,6 +4634,7 @@ export default function Dashboard() {
       controller.abort();
     };
   }, [
+    alertGroupFilterId,
     activeSection,
     effectivePermissions,
     groupsRefreshVersion,
@@ -4372,44 +4698,165 @@ export default function Dashboard() {
     if (!supabase || !sessionReady || !accessLoaded) return;
     if (!hasAccess("alerts.view")) {
       setNotifications([]);
+      setNotificationsLoading(false);
+      setNotificationsLoadError("Não tens permissão para consultar notificações.");
+      setNotificationChannels(null);
+      setNotificationChannelsLoading(false);
       return;
     }
 
-    const loadNotifications = async () => {
+    let active = true;
+    let channelsInFlight = false;
+    const controller = new AbortController();
+    const loadNotifications = async (): Promise<number[] | null> => {
+      const mutation = notificationMutationRef.current;
       try {
-        const { data } = await supabase.auth.getSession();
+        const { data, error } = await supabase.auth.getSession();
+        if (!active) return null;
         const token = data.session?.access_token;
         const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-        if (!token || !baseUrl) return;
-        const response = await fetch(`${baseUrl}/api/notifications`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: "no-store",
-        });
-        if (response.ok) {
-          setNotifications((await response.json()) as NotificationEntry[]);
+        if (error || !token) throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+        if (!baseUrl) throw new Error("Configuração da API indisponível.");
+        if (!channelsInFlight) {
+          channelsInFlight = true;
+          setNotificationChannelsLoading(true);
+          void (async () => {
+            try {
+              const response = await fetch(`${baseUrl}/api/notifications/channels`, {
+                headers: { Authorization: `Bearer ${token}` },
+                cache: "no-store",
+                signal: controller.signal,
+              });
+              if (!response.ok) throw new Error("Canais de notificação indisponíveis.");
+              const channels: unknown = await response.json();
+              if (!isNotificationChannelConfig(channels)) throw new Error("Resposta de canais inválida.");
+              if (active) setNotificationChannels(channels);
+            } catch {
+              if (active) setNotificationChannels(null);
+            } finally {
+              channelsInFlight = false;
+              if (active) setNotificationChannelsLoading(false);
+            }
+          })();
         }
-        const channelsResponse = await fetch(`${baseUrl}/api/notifications/channels`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: "no-store",
-        });
-        if (channelsResponse.ok) {
-          setNotificationChannels(await channelsResponse.json());
+        try {
+          const response = await fetch(`${baseUrl}/api/notifications`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          if (response.status === 401) throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+          if (response.status === 403) throw new Error("Não tens permissão para consultar notificações.");
+          if (response.status === 429) throw new Error("Demasiadas tentativas. Aguarde e tente novamente.");
+          if (!response.ok) throw new Error(`Não foi possível carregar notificações (HTTP ${response.status}).`);
+          const result: unknown = await response.json();
+          if (!Array.isArray(result)) throw new Error("Resposta de notificações inválida.");
+          if (active) {
+            if (mutation !== notificationMutationRef.current) {
+              refreshQueue.refresh();
+              return [];
+            }
+            setNotifications(result as NotificationEntry[]);
+            setNotificationsLoadError("");
+          }
+          return (result as NotificationEntry[]).flatMap((notification) =>
+            notification.event_id === null ? [] : [notification.event_id],
+          );
+        } catch (cause) {
+          if (active) {
+            setNotifications([]);
+            setNotificationsLoadError(cause instanceof TypeError
+              ? "Falha de comunicação ao carregar notificações."
+              : cause instanceof SyntaxError
+                ? "Resposta de notificações inválida."
+                : cause instanceof Error ? cause.message : "Não foi possível carregar notificações.");
+          }
+          return null;
+        } finally {
+          if (active) setNotificationsLoading(false);
         }
-      } catch {
-        setNotifications([]);
+      } catch (cause) {
+        if (active) {
+          setNotifications([]);
+          setNotificationsLoadError(cause instanceof TypeError
+            ? "Falha de comunicação ao carregar notificações."
+            : cause instanceof Error ? cause.message : "Não foi possível carregar notificações.");
+          setNotificationsLoading(false);
+          setNotificationChannels(null);
+          setNotificationChannelsLoading(false);
+        }
+        return null;
       }
     };
 
-    void loadNotifications();
-    const interval = window.setInterval(loadNotifications, 15000);
-    return () => window.clearInterval(interval);
+    const refreshQueue = createLiveRefreshQueue(loadNotifications, () =>
+      showFeedback("error", "Não foi possível confirmar os eventos recentes. Atualize a lista."),
+    );
+    notificationLiveRefreshRef.current = refreshQueue.notify;
+    setNotificationsLoading(true);
+    refreshQueue.refresh();
+    const interval = window.setInterval(refreshQueue.refresh, 15000);
+    return () => {
+      active = false;
+      notificationLiveRefreshRef.current = null;
+      refreshQueue.stop();
+      controller.abort();
+      window.clearInterval(interval);
+    };
   }, [
     accessLoaded,
     accessRoleCode,
     effectivePermissions,
+    notificationsRefreshVersion,
     sessionReady,
     supabase,
   ]);
+
+  useEffect(() => {
+    if (!supabase || !sessionReady || activeSection !== "settings" || accessRoleCode !== "developer") return;
+
+    let active = true;
+    const controller = new AbortController();
+    setSettingsProfile(null);
+    setSettingsProfileError("");
+    setSettingsProfileLoading(true);
+    const loadProfile = async () => {
+      try {
+        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+        if (!baseUrl) throw new Error("Configuração da API indisponível.");
+        const { data, error } = await supabase.auth.getSession();
+        if (error || !data.session?.access_token) {
+          throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+        }
+        const response = await fetch(`${baseUrl}/api/access/me/profile`, {
+          headers: { Authorization: `Bearer ${data.session.access_token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.status === 401) throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
+        if (response.status === 429) throw new Error("Demasiadas tentativas. Aguarde e tente novamente.");
+        if (!response.ok) throw new Error(`Não foi possível carregar o perfil (HTTP ${response.status}).`);
+        const profile: unknown = await response.json();
+        if (!isOwnProfile(profile)) throw new Error("Resposta de perfil inválida.");
+        if (active) setSettingsProfile(profile);
+      } catch (cause) {
+        if (active) setSettingsProfileError(
+          cause instanceof TypeError
+            ? "Falha de comunicação ao carregar o perfil."
+            : cause instanceof SyntaxError
+              ? "Resposta de perfil inválida."
+              : cause instanceof Error ? cause.message : "Não foi possível carregar o perfil.",
+        );
+      } finally {
+        if (active) setSettingsProfileLoading(false);
+      }
+    };
+    void loadProfile();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [accessRoleCode, activeSection, platformSettingsRefreshVersion, profileRefreshVersion, sessionReady, supabase]);
 
   useEffect(() => {
     if (
@@ -4680,92 +5127,6 @@ export default function Dashboard() {
     supabase,
   ]);
 
-  const userOverviewCanViewAudit =
-    accessRoleCode === "developer" || effectivePermissions.includes("audit.view");
-  useEffect(() => {
-    const userId = userOverviewTarget?.id;
-    if (!userId) {
-      setUserOverviewAuditEntries([]);
-      setUserOverviewAuditError("");
-      setUserOverviewAuditLoading(false);
-      return;
-    }
-    if (!userOverviewCanViewAudit) {
-      setUserOverviewAuditEntries([]);
-      setUserOverviewAuditError("");
-      setUserOverviewAuditLoading(false);
-      return;
-    }
-    if (!sessionReady) {
-      setUserOverviewAuditLoading(true);
-      return;
-    }
-    if (!supabase) {
-      setUserOverviewAuditEntries([]);
-      setUserOverviewAuditError("A sessão ou a configuração da API está indisponível.");
-      setUserOverviewAuditLoading(false);
-      return;
-    }
-
-    let active = true;
-    const controller = new AbortController();
-    const loadUserAudit = async () => {
-      setUserOverviewAuditLoading(true);
-      setUserOverviewAuditError("");
-      try {
-        const { data } = await supabase.auth.getSession();
-        if (!active) return;
-        const token = data.session?.access_token;
-        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-        if (!token || !baseUrl) {
-          throw new Error("A sessão ou a configuração da API está indisponível.");
-        }
-        const params = new URLSearchParams({ userId, pageSize: "5" });
-        const response = await fetch(`${baseUrl}/api/audit?${params.toString()}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        if (!active) return;
-        if (!response.ok) {
-          throw new Error(await apiFailureMessage(
-            response,
-            "Não foi possível carregar as ações recentes.",
-          ));
-        }
-        const result: unknown = await response.json();
-        if (!result || typeof result !== "object" ||
-            !Array.isArray((result as AuditResponse).entries)) {
-          throw new Error("A plataforma devolveu ações recentes num formato inesperado.");
-        }
-        setUserOverviewAuditEntries((result as AuditResponse).entries);
-      } catch (error) {
-        if (active && !controller.signal.aborted) {
-          setUserOverviewAuditEntries([]);
-          setUserOverviewAuditError(
-            error instanceof Error
-              ? error.message
-              : "Falha de comunicação ao carregar as ações recentes.",
-          );
-        }
-      } finally {
-        if (active) setUserOverviewAuditLoading(false);
-      }
-    };
-    void loadUserAudit();
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [
-    accessRoleCode,
-    effectivePermissions,
-    sessionReady,
-    supabase,
-    userOverviewCanViewAudit,
-    userOverviewTarget?.id,
-  ]);
-
   const vehicleListSource = showDeletedVehicles && accessRoleCode === "developer"
     ? deletedVehicles
     : devices;
@@ -4778,7 +5139,7 @@ export default function Dashboard() {
   });
 
   const vehicleListDevices = searchedDevices.filter((device) => {
-    const state = getVehicleDisplayState(positionsByDevice.get(device.id), device.status);
+    const state = getVehicleDisplayState(positionsByDevice.get(device.id), device);
     const matchesState = vehicleListStateFilter === "all" ||
       (vehicleListStateFilter === "offline"
         ? state === "offline" || state === "stale" || state === "unknown"
@@ -4792,81 +5153,19 @@ export default function Dashboard() {
       !device.plate || !device.ownerName;
     return matchesState && matchesGroup && matchesCompleteness;
   });
-  const filteredAlerts = alerts.filter((alert) => {
-    const matchesStatus = alertStatusFilter === "all" ||
-      alert.status === alertStatusFilter;
-    const matchesType =
-      alertTypeFilter === "all" ||
-      (alertTypeFilter === "overspeed" && /overspeed/i.test(alert.type)) ||
-      (alertTypeFilter === "geofence" && /geofence/i.test(alert.type)) ||
-      (alertTypeFilter === "harsh" && /harsh/i.test(alert.type)) ||
-      (alertTypeFilter === "alarm" && /alarm/i.test(alert.type));
-    return matchesStatus && matchesType;
-  });
-  const alertRuleEditableVehicles = hasAccess("vehicles.edit") ? devices : [];
-  const alertRuleEditableGroups = hasAccess("groups.edit") ? vehicleGroups : [];
-  const unconfiguredAlertVehicle = alertRuleEditableVehicles.find((device) =>
-    device.speedLimitKmh === null || device.speedLimitKmh === undefined,
-  );
-  const unconfiguredAlertGroup = alertRuleEditableGroups.find((group) =>
-    group.speed_limit_kmh === null || group.speed_limit_kmh === undefined,
-  );
-  const alertRuleCreationTarget = unconfiguredAlertVehicle
-    ? { targetType: "vehicle" as const, targetId: String(unconfiguredAlertVehicle.id) }
-    : unconfiguredAlertGroup
-      ? { targetType: "group" as const, targetId: unconfiguredAlertGroup.id }
-      : null;
-  const editingVehicleMembershipGroup = editingVehicle
-    ? vehicleGroups.find((group) =>
-        group.vehicle_group_members?.some((member) =>
-          member.traccar_device_id === editingVehicle.id,
+  const mapScopeDevices = mapGroupFilter === "all" ||
+      !hasAccess("groups.view")
+    ? devices
+    : devices.filter((device) =>
+        vehicleGroups.some((group) =>
+          group.id === mapGroupFilter &&
+          group.vehicle_group_members?.some(
+            (member) => member.traccar_device_id === device.id,
+          ),
         ),
-      )
-    : undefined;
-  const editingVehicleSpeedRule = editingVehicle?.speedLimitKmh != null
-    ? `${editingVehicle.speedLimitKmh} km/h · regra do veículo`
-    : editingVehicleMembershipGroup?.speed_limit_kmh != null
-      ? `${editingVehicleMembershipGroup.speed_limit_kmh} km/h · grupo ${editingVehicleMembershipGroup.name}`
-      : null;
-  const configuredSpeedLimitRules: Array<{
-    id: string;
-    targetType: "vehicle" | "group";
-    targetId: string;
-    label: string;
-    limitKmh: number;
-    canEdit: boolean;
-  }> = [
-    ...(hasAccess("vehicles.view")
-      ? devices.flatMap((device) =>
-          device.speedLimitKmh === null || device.speedLimitKmh === undefined
-            ? []
-            : [{
-                id: `vehicle-${device.id}`,
-                targetType: "vehicle" as const,
-                targetId: String(device.id),
-                label: device.plate || device.name,
-                limitKmh: device.speedLimitKmh,
-                canEdit: hasAccess("vehicles.edit"),
-              }],
-        )
-      : []),
-    ...(hasAccess("groups.view")
-      ? vehicleGroups.flatMap((group) =>
-          group.speed_limit_kmh === null || group.speed_limit_kmh === undefined
-            ? []
-            : [{
-                id: `group-${group.id}`,
-                targetType: "group" as const,
-                targetId: group.id,
-                label: group.name,
-                limitKmh: group.speed_limit_kmh,
-                canEdit: hasAccess("groups.edit"),
-              }],
-        )
-      : []),
-  ];
+      );
   const mapSearchTerm = `${search} ${mapSearch}`.trim().toLowerCase();
-  const mapFilteredDevices = devices
+  const mapFilteredDevices = mapScopeDevices
     .filter((device) => {
       if (!mapSearchTerm) return true;
       return `${device.name} ${device.plate || ""}`
@@ -4874,7 +5173,7 @@ export default function Dashboard() {
         .includes(mapSearchTerm);
     })
     .filter((device) => {
-      const state = getVehicleDisplayState(positionsByDevice.get(device.id), device.status);
+      const state = getVehicleDisplayState(positionsByDevice.get(device.id), device);
       const matchesState = vehicleStateFilter === "all" ||
         (vehicleStateFilter === "offline"
           ? state === "offline" || state === "stale" || state === "unknown"
@@ -4887,8 +5186,8 @@ export default function Dashboard() {
       return matchesState && matchesGroup;
     })
     .sort((left, right) => {
-      const leftState = getVehicleDisplayState(positionsByDevice.get(left.id), left.status);
-      const rightState = getVehicleDisplayState(positionsByDevice.get(right.id), right.status);
+      const leftState = getVehicleDisplayState(positionsByDevice.get(left.id), left);
+      const rightState = getVehicleDisplayState(positionsByDevice.get(right.id), right);
       if ((leftState === "moving") !== (rightState === "moving")) {
         return leftState === "moving" ? -1 : 1;
       }
@@ -4920,11 +5219,34 @@ export default function Dashboard() {
     if (ungrouped.length) sections.push({ id: "ungrouped", name: "Sem grupo", devices: ungrouped });
     return sections.length ? sections : [{ id: "all", name: "", devices: mapFilteredDevices }];
   })();
+  const mapStateCounts = {
+    moving: mapScopeDevices.filter((device) =>
+      getVehicleDisplayState(positionsByDevice.get(device.id), device) === "moving",
+    ).length,
+    parked: mapScopeDevices.filter((device) =>
+      getVehicleDisplayState(positionsByDevice.get(device.id), device) === "parked",
+    ).length,
+    idle: mapScopeDevices.filter((device) =>
+      getVehicleDisplayState(positionsByDevice.get(device.id), device) === "idle",
+    ).length,
+    offline: mapScopeDevices.filter((device) => {
+      const state = getVehicleDisplayState(positionsByDevice.get(device.id), device);
+      return state === "offline" || state === "stale" || state === "unknown";
+    }).length,
+  };
+  const mapStateLinkOptions = (state: DashboardVehicleState): DashboardMiniLinkOptions => ({
+    section: "map",
+    state,
+    ...(mapGroupFilter !== "all" && hasAccess("groups.view")
+      ? { groupId: mapGroupFilter }
+      : {}),
+  });
   const mapHasActiveFilter = vehicleStateFilter !== "all" ||
     mapGroupFilter !== "all" ||
     Boolean(mapSearchTerm);
   function focusMapVehicle(device: Device) {
     const position = positionsByDevice.get(device.id);
+    setSelectedDeviceId(device.id);
     if (!position || !isValidCoordinates(position.latitude, position.longitude)) {
       showFeedback(
         "info",
@@ -4932,7 +5254,6 @@ export default function Dashboard() {
       );
       return;
     }
-    setSelectedDeviceId(device.id);
     setMapFocusRequest((request) => request + 1);
   }
 
@@ -4967,23 +5288,26 @@ export default function Dashboard() {
   }, [activeSection, selectedDevice?.id, sessionReady]);
 
   function downloadTripReportCsv() {
-    if (!hasAccess("trips.export") || tripsLoading || visibleTrips.length === 0) return;
+    if (!hasAccess("trips.export") || tripsLoading || trips.length === 0) return;
 
+    const reportDevice = devices.find((device) => device.id === tripReportDeviceIds[0]);
     const csv = buildTripReportCsv({
-      deviceName: tripReportScopeLabel,
+      deviceName: reportDevice?.name || "Veículo",
+      plate: reportDevice?.plate,
+      vehicles: tripReportDeviceIds.map((id) => {
+        const device = devices.find((item) => item.id === id);
+        return { id, name: device?.name || `Veículo ${id}`, plate: device?.plate, failed: tripFailedIds.includes(id) };
+      }),
       period: tripReportPeriodLabel,
-      trips: visibleTrips,
-      devicesById: tripReportDevices,
-      selectedTrip: selectedTrip && visibleTrips.includes(selectedTrip)
-        ? selectedTrip
-        : null,
+      trips,
+      selectedTrip,
       stops: tripStops,
     });
     const blob = new Blob([`\uFEFF${csv}`], {
       type: "text/csv;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
-    const vehicleFileName = (tripUserFilter === "all" ? "frota" : "utilizador")
+    const vehicleFileName = (tripReportDeviceIds.length > 1 ? "frota" : reportDevice?.name || "veiculo")
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
@@ -4998,13 +5322,16 @@ export default function Dashboard() {
   }
 
   function printTripReport() {
-    if (!hasAccess("reports.export") || tripsLoading || visibleTrips.length === 0) return;
+    if (!hasAccess("reports.export") || tripsLoading || trips.length === 0) return;
     window.print();
   }
 
   const selectedPosition = selectedDevice
     ? positionsByDevice.get(selectedDevice.id)
     : undefined;
+  const canEditVehicleGroups =
+    (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+    hasAccess("groups.edit");
   if (!sessionReady) {
     return (
       <main className="login-shell">
@@ -5161,10 +5488,7 @@ export default function Dashboard() {
     );
   }
 
-  const selectedVehicleDisplayState = getVehicleDisplayState(
-    selectedPosition,
-    selectedDevice?.status,
-  );
+  const selectedPositionStatus = getLivePositionStatus(selectedPosition);
   const hasValidCoordinates = Boolean(
     selectedPosition &&
       isValidCoordinates(selectedPosition.latitude, selectedPosition.longitude),
@@ -5175,10 +5499,11 @@ export default function Dashboard() {
   const longitude = hasValidCoordinates && selectedPosition
     ? selectedPosition.longitude
     : 32.5478;
+  const isMoving = selectedPositionStatus === "moving";
   function renderVehicleQuickDetails(device: Device, compact = false) {
     const position = positionsByDevice.get(device.id);
-    const state = getVehicleDisplayState(position, device.status);
-    const positionTime = position?.fixTime || device.lastUpdate;
+    const state = getVehicleDisplayState(position, device);
+    const positionTime = position?.fixTime || position?.deviceTime || undefined;
     const ageMs = positionTime ? Date.now() - Date.parse(positionTime) : NaN;
     const positionIsStale = !Number.isFinite(ageMs) ||
       ageMs < 0 ||
@@ -5201,21 +5526,38 @@ export default function Dashboard() {
           value: `${knotsToKilometersPerHour(position.speed).toFixed(1)} km/h`,
         });
       } else {
+        technicalFields.push({ label: "Velocidade GPS", value: "—" });
         missingTechnicalFields.push("velocidade GPS");
       }
 
-      const telemetryFields = getVehicleTelemetryFields(attributes);
-      for (const telemetryField of telemetryFields) {
-        technicalFields.push(telemetryField);
-      }
-
-      if (!telemetryFields.some((field) => field.label === "Sinal")) {
+      const rssiValue = attributes.rssi;
+      if (typeof rssiValue === "number" || typeof rssiValue === "string") {
+        technicalFields.push({ label: "Sinal", value: String(rssiValue) });
+      } else {
+        technicalFields.push({ label: "Sinal", value: "—" });
         missingTechnicalFields.push("sinal");
       }
-      if (!telemetryFields.some((field) => field.label === "Ignição")) {
+
+      const ignitionValue = attributes.ignition;
+      if (typeof ignitionValue === "boolean" || typeof ignitionValue === "string") {
+        technicalFields.push({
+          label: "Ignição",
+          value: ignitionValue === true || ignitionValue === "true"
+            ? "Ligada"
+            : ignitionValue === false || ignitionValue === "false"
+              ? "Desligada"
+              : ignitionValue,
+        });
+      } else {
+        technicalFields.push({ label: "Ignição", value: "—" });
         missingTechnicalFields.push("ignição");
       }
-      if (!telemetryFields.some((field) => field.label === "Bateria")) {
+
+      const batteryValue = attributes.batteryLevel;
+      if (typeof batteryValue === "number" && Number.isFinite(batteryValue)) {
+        technicalFields.push({ label: "Bateria", value: `${batteryValue}%` });
+      } else {
+        technicalFields.push({ label: "Bateria", value: "—" });
         missingTechnicalFields.push("bateria");
       }
 
@@ -5227,14 +5569,27 @@ export default function Dashboard() {
         });
       }
 
+      if (accessRoleCode === "developer") {
+        const satelliteValue = attributes.sat;
+        if (typeof satelliteValue === "number" && Number.isFinite(satelliteValue)) {
+          technicalFields.push({ label: "Satélites", value: String(satelliteValue) });
+        }
+        const motionValue = attributes.motion;
+        if (typeof motionValue === "boolean" || typeof motionValue === "string") {
+          technicalFields.push({
+            label: "Flag de movimento",
+            value: motionValue === true || motionValue === "true" ? "Em movimento" : "Parado",
+          });
+        }
+      }
     }
 
-    const warning = state === "offline"
+    const warning = state === "stale" || (state === "parked" && positionIsStale)
+      ? `Última posição recebida ${formatRelativeTime(positionTime).toLocaleLowerCase("pt-MZ")}; estes dados não representam o estado actual.`
+      : state === "offline"
         ? positionTime
           ? `Sem sinal recente. Última posição ${formatRelativeTime(positionTime).toLocaleLowerCase("pt-MZ")}.`
           : "Este veículo nunca enviou uma posição GPS."
-        : positionIsStale
-          ? `Última posição recebida ${formatRelativeTime(positionTime).toLocaleLowerCase("pt-MZ")}; estado baseado na última leitura GPS.`
         : state === "unknown"
           ? "Não foi possível determinar o estado actual do veículo com os dados disponíveis."
           : null;
@@ -5245,6 +5600,7 @@ export default function Dashboard() {
         plate={device.plate}
         state={state}
         stateLabel={getVehicleDisplayStateLabel(state)}
+        stateIcon={getVehicleStateIcon(state)}
         speedKmh={speedKmh}
         lastUpdate={positionTime ? formatRelativeTime(positionTime) : "—"}
         address={position?.address}
@@ -5272,7 +5628,7 @@ export default function Dashboard() {
       longitude: position.longitude,
       label: device.plate || device.name,
       course: position.course,
-      state: getVehicleDisplayState(position, device.status),
+      state: getVehicleDisplayState(position, device),
       popup: renderVehicleQuickDetails(device, true),
     }];
   });
@@ -5299,9 +5655,9 @@ export default function Dashboard() {
       ? geofenceSelectedDevices[0].plate || geofenceSelectedDevices[0].name
       : `${geofenceSelectedDevices.length} veículos seleccionados`;
   const profileVehicleState = selectedDevice
-    ? getVehicleDisplayState(selectedPosition, selectedDevice?.status)
+    ? getVehicleDisplayState(selectedPosition, selectedDevice)
     : "offline";
-  const profilePositionTime = selectedPosition?.fixTime || selectedDevice?.lastUpdate || "";
+  const profilePositionTime = selectedPosition?.fixTime || selectedPosition?.deviceTime || "";
   const profilePositionAge = profilePositionTime
     ? Date.now() - Date.parse(profilePositionTime)
     : NaN;
@@ -5314,32 +5670,16 @@ export default function Dashboard() {
       selectedPosition.speed >= 0
     ? knotsToKilometersPerHour(selectedPosition.speed)
     : null;
-  const profilePositionWarning = profileVehicleState === "offline"
+  const profilePositionWarning = profileVehicleState === "stale" ||
+      (profileVehicleState === "parked" && profilePositionIsStale)
+    ? `Última posição ${formatRelativeTime(profilePositionTime).toLocaleLowerCase("pt-MZ")}; estes dados podem não representar o estado actual.`
+    : profileVehicleState === "offline"
       ? profilePositionTime
         ? `Última posição ${formatRelativeTime(profilePositionTime).toLocaleLowerCase("pt-MZ")}; o veículo está sem sinal recente.`
         : "Este veículo nunca enviou uma posição GPS."
-      : profilePositionIsStale
-        ? `Última posição ${formatRelativeTime(profilePositionTime).toLocaleLowerCase("pt-MZ")}; estado baseado na última leitura GPS.`
       : profileVehicleState === "unknown"
         ? "Não foi possível determinar o estado actual do veículo com os dados disponíveis."
         : undefined;
-  const profileGroup = selectedDevice
-    ? vehicleGroups.find((group) =>
-        group.vehicle_group_members?.some((member) =>
-          member.traccar_device_id === selectedDevice.id,
-        ),
-      )
-    : undefined;
-  const profileSpeedLimitKmh = selectedDevice?.speedLimitKmh ??
-    profileGroup?.speed_limit_kmh ??
-    null;
-  const profileSpeedLimitSource = selectedDevice?.speedLimitKmh !== null &&
-      selectedDevice?.speedLimitKmh !== undefined
-    ? "Veículo"
-    : profileGroup?.speed_limit_kmh !== null &&
-        profileGroup?.speed_limit_kmh !== undefined
-      ? `Grupo: ${profileGroup.name}`
-      : "Padrão global Traccar";
   const profileTrips = selectedDevice
     ? trips.filter((trip) => trip.deviceId === selectedDevice.id)
     : [];
@@ -5389,20 +5729,6 @@ export default function Dashboard() {
                 : activeSection === "audit"
                   ? "Histórico de acções dentro do seu âmbito de acesso."
                   : "Estado dos serviços da plataforma.";
-  const activeFleetUserCount = fleetUsers.filter(
-    (user) => !user.disabled && !user.deletedAt,
-  ).length;
-  const blockedFleetUserCount = fleetUsers.filter(
-    (user) => user.disabled && !user.deletedAt,
-  ).length;
-  const deletedFleetUserCount = fleetUsers.filter(
-    (user) => Boolean(user.deletedAt),
-  ).length;
-  const usersForStatus = fleetUsers.filter((user) => {
-    if (userStatusTab === "deleted") return Boolean(user.deletedAt);
-    if (userStatusTab === "blocked") return user.disabled && !user.deletedAt;
-    return !user.disabled && !user.deletedAt;
-  });
   return (
     <div
       className="app-shell"
@@ -5449,13 +5775,14 @@ export default function Dashboard() {
           </button>
         </div>
         <nav>
+          {(canOpenSection("overview") || hasAccess("map.view") || hasAccess("trips.view") || hasAccess("alerts.view")) && <span className="nav-section-title">Operação</span>}
           {canOpenSection("overview") && (
             <button
               className={`nav-item ${activeSection === "overview" ? "active" : ""}`}
               onClick={() => navigateToSection("overview")}
               aria-current={activeSection === "overview" ? "page" : undefined}
             >
-              <Home size={18} />Visão geral
+              <LayoutDashboard size={18} />Visão geral
             </button>
           )}
           {hasAccess("map.view") && <button
@@ -5463,35 +5790,29 @@ export default function Dashboard() {
             onClick={() => navigateToSection("map")}
             aria-current={activeSection === "map" ? "page" : undefined}
           >
-            <MapPinned size={18} />Mapa
-          </button>}
-          {hasAccess("vehicles.view") && <button
-            className={`nav-item ${activeSection === "vehicles" ? "active" : ""}`}
-            onClick={() => navigateToSection("vehicles")}
-            aria-current={activeSection === "vehicles" ? "page" : undefined}
-          >
-            <Navigation size={18} />Veículos
+            <MapIcon size={18} />Mapa
           </button>}
           {hasAccess("trips.view") && <button
             className={`nav-item ${activeSection === "trips" ? "active" : ""}`}
             onClick={() => navigateToSection("trips")}
             aria-current={activeSection === "trips" ? "page" : undefined}
           >
-            <Activity size={18} />Viagens
+            <Route size={18} />Viagens
           </button>}
           {hasAccess("alerts.view") && <button
             className={`nav-item ${activeSection === "alerts" ? "active" : ""}`}
             onClick={() => navigateToSection("alerts")}
             aria-current={activeSection === "alerts" ? "page" : undefined}
           >
-            <CircleGauge size={18} />Alertas
+            <Bell size={18} />Alertas
           </button>}
-          {canManageUsers() && <button
-            className={`nav-item ${activeSection === "users" ? "active" : ""}`}
-            onClick={() => navigateToSection("users")}
-            aria-current={activeSection === "users" ? "page" : undefined}
+          {(hasAccess("vehicles.view") || hasAccess("geofences.view")) && <span className="nav-section-title">Frota</span>}
+          {hasAccess("vehicles.view") && <button
+            className={`nav-item ${activeSection === "vehicles" ? "active" : ""}`}
+            onClick={() => navigateToSection("vehicles")}
+            aria-current={activeSection === "vehicles" ? "page" : undefined}
           >
-            <Users size={18} />Utilizadores
+            <Truck size={18} />Veículos
           </button>}
           {hasAccess("geofences.view") && <button
             className={`nav-item ${activeSection === "geofences" ? "active" : ""}`}
@@ -5501,7 +5822,22 @@ export default function Dashboard() {
               navigateToSection("geofences");
             }}
           >
-            <MapPinned size={18} />Geocercas
+            <Pentagon size={18} />Geocercas
+          </button>}
+          {(hasAccess("users.manage") || hasAccess("audit.view") || accessRoleCode === "developer") && <span className="nav-section-title">Administração</span>}
+          {hasAccess("users.manage") && <button
+            className={`nav-item ${activeSection === "users" && usersActiveTab === "users" ? "active" : ""}`}
+            onClick={() => { navigateToSection("users"); setUsersActiveTab("users"); }}
+            aria-current={activeSection === "users" && usersActiveTab === "users" ? "page" : undefined}
+          >
+            <Users size={18} />Utilizadores
+          </button>}
+          {hasAccess("users.manage") && (accessRoleCode === "developer" || accessRoleCode === "owner") && <button
+            className={`nav-item ${activeSection === "users" && usersActiveTab === "organizations" ? "active" : ""}`}
+            onClick={() => { navigateToSection("users"); setUsersActiveTab("organizations"); }}
+            aria-current={activeSection === "users" && usersActiveTab === "organizations" ? "page" : undefined}
+          >
+            <Building2 size={18} />Organizações
           </button>}
           {hasAccess("audit.view") && (
             <button
@@ -5509,7 +5845,7 @@ export default function Dashboard() {
               onClick={() => navigateToSection("audit")}
               aria-current={activeSection === "audit" ? "page" : undefined}
             >
-              <ShieldCheck size={18} />Auditoria
+              <ScrollText size={18} />Auditoria
             </button>
           )}
           {accessRoleCode === "developer" && (
@@ -5558,17 +5894,25 @@ export default function Dashboard() {
           </label>
           <div className="notification-wrap" ref={notificationWrapRef}>
             <button
+              type="button"
               className="icon-button notification-button"
-              onClick={() => setNotificationOpen((value) => !value)}
+              onClick={() => {
+                setBrowserNotificationPermission("Notification" in window ? Notification.permission : "unsupported");
+                setNotificationOpen((value) => !value);
+              }}
               aria-label="Abrir notificações"
+              aria-expanded={notificationOpen}
+              aria-controls="notification-panel"
             >
               <Bell size={18} />
-              {notifications.filter((notification) => notification.status === "unread").length > 0 && (
-                <span />
+              {notifications.filter((notification) => notification.status === "unread").length + deletionRequests.length > 0 && (
+                <span className="notification-count">
+                  {notifications.filter((notification) => notification.status === "unread").length + deletionRequests.length}
+                </span>
               )}
             </button>
             {notificationOpen && (
-              <div className="notification-panel">
+              <div id="notification-panel" className="notification-panel" role="region" aria-label="Notificações">
                 <div className="notification-heading">
                   <strong>Notificações</strong>
                   <button type="button" onClick={() => void enableBrowserNotifications()}>
@@ -5576,13 +5920,61 @@ export default function Dashboard() {
                   </button>
                 </div>
                 <div className="notification-channels">
-                  <span>Email: {notificationChannels.email ? "Ativo" : "Não configurado"}</span>
-                  <span>WhatsApp: {notificationChannels.whatsapp ? "Ativo" : "Não configurado"}</span>
+                  <span>App: {notificationChannelsLoading ? "A verificar" : !notificationChannels ? "Indisponível" : notificationChannels.inApp ? "Ativo" : "Indisponível"}</span>
+                  <span>Navegador: {browserNotificationPermission === "granted" ? "Permitido" : browserNotificationPermission === "denied" ? "Bloqueado" : browserNotificationPermission === "default" ? "Por ativar" : "Indisponível"}</span>
+                  <span>Email: {notificationChannelsLoading ? "A verificar" : !notificationChannels ? "Indisponível" : notificationChannels.email ? "Webhook configurado" : "Webhook não configurado"}</span>
+                  <span>WhatsApp: {notificationChannelsLoading ? "A verificar" : !notificationChannels ? "Indisponível" : notificationChannels.whatsapp ? "Webhook configurado" : "Webhook não configurado"}</span>
                   <InfoTip label="Sobre os canais de notificação">
-                    Email e WhatsApp dependem de webhooks configurados no backend. “Ativo” indica configuração disponível, não confirmação de entrega. Notificações do navegador exigem permissão neste dispositivo.
+                    Email e WhatsApp dependem de webhooks configurados na API, não no perfil. A configuração não confirma a entrega. Notificações do navegador exigem permissão neste dispositivo.
                   </InfoTip>
                 </div>
-                {notifications.length === 0 ? (
+                {accessRoleCode === "developer" && (
+                  <section className="deletion-request-list" aria-label="Pedidos de eliminação">
+                    <strong>Pedidos de eliminação ({deletionRequests.length})</strong>
+                    {deletionRequestsLoading && deletionRequests.length === 0 && !deletionRequestsError && (
+                      <p role="status">A carregar pedidos…</p>
+                    )}
+                    {deletionRequestsError && (
+                      <div role="alert">
+                        <p>{deletionRequestsError}</p>
+                        <button type="button" className="secondary-button" onClick={() => setDeletionRequestsRefreshVersion((version) => version + 1)}>
+                          Tentar novamente
+                        </button>
+                      </div>
+                    )}
+                    {deletionRequests.map((request) => {
+                      const requester = fleetUsers.find((user) => user.id === request.requested_by);
+                      const target = fleetUsers.find((user) => user.id === request.target_user_id);
+                      return (
+                        <article className="deletion-request-card" key={request.id}>
+                          <span>Pedido por: {requester?.displayName || requester?.email || request.requested_by}</span>
+                          <span>Utilizador: {target?.displayName || target?.email || request.target_user_id}</span>
+                          <span>Motivo: {request.reason}</span>
+                          <div>
+                            <button type="button" className="secondary-button" disabled={Boolean(reviewingRequestId)} onClick={() => void reviewDeletionRequest(request, "approve")}>
+                              Confirmar eliminação
+                            </button>
+                            <button type="button" className="secondary-button" disabled={Boolean(reviewingRequestId)} onClick={() => void reviewDeletionRequest(request, "reject")}>
+                              Rejeitar
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </section>
+                )}
+                {notificationsLoading ? (
+                  <p className="notification-empty" role="status">A carregar notificações…</p>
+                ) : notificationsLoadError ? (
+                  <div className="notification-error">
+                    <p role="alert">{notificationsLoadError}</p>
+                    <button type="button" className="secondary-button" onClick={() => {
+                      notificationWrapRef.current?.querySelector<HTMLButtonElement>(".notification-button")?.focus();
+                      setNotificationsLoading(true);
+                      setNotificationsRefreshVersion((version) => version + 1);
+                    }}>Tentar novamente</button>
+                  </div>
+                ) : notifications.length === 0 ? (
                   <EmptyState
                     className="notification-empty-state"
                     compact
@@ -5613,52 +6005,13 @@ export default function Dashboard() {
               </div>
             )}
           </div>
-          <div className="profile-wrap" ref={profileWrapRef}>
-            <button
-              type="button"
-              className="profile-button"
-              aria-expanded={profileMenuOpen}
-              aria-haspopup="menu"
-              onClick={() => setProfileMenuOpen((open) => !open)}
-            >
-              <div className="avatar" aria-hidden="true">{getInitials(profileName)}</div>
-              <div>
-                <strong>{profileName}</strong>
-                <span>{profileRole}</span>
-              </div>
-            </button>
-            {profileMenuOpen && (
-              <div className="profile-menu" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setProfileMenuOpen(false);
-                    setProfileNameInput(profileName);
-                    void supabase?.auth.getUser().then(({ data }) => {
-                      const user = data.user;
-                      setProfileEmailInput(user?.email || "");
-                      setProfileContactInput(String(user?.user_metadata?.contact || ""));
-                      setProfileWhatsAppInput(String(user?.user_metadata?.whatsapp || ""));
-                    });
-                    setProfileDrawerOpen(true);
-                  }}
-                >
-                  Editar perfil
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setProfileMenuOpen(false);
-                    setAccountDrawerOpen(true);
-                  }}
-                >
-                  Gerir conta
-                </button>
-              </div>
-            )}
-          </div>
+          <AccountMenu
+            name={profileName}
+            role={profileRole}
+            initials={getInitials(profileName)}
+            onNameChange={setAccessRole}
+            onProfileChange={() => setProfileRefreshVersion((version) => version + 1)}
+          />
         </header>
         {accessBlockedReason && (
           <div className="access-blocked-banner" role="alert">
@@ -5672,7 +6025,6 @@ export default function Dashboard() {
 
         <section className="content">
           <PageHeader
-            eyebrow={activeSection === "overview" ? "" : "CENTRO DE OPERAÇÕES"}
             title={pageTitle}
             description={pageDescription}
             status={(
@@ -5702,6 +6054,38 @@ export default function Dashboard() {
                   ))}
                 </select>
               </label>
+            ) : activeSection === "trips" ? (
+              <div className="trip-header-actions">
+              <button type="button" className="secondary-button trip-summary-trigger"
+                ref={tripSummaryTriggerRef} onClick={() => setTripSummaryOpen(true)}>
+                Resumo
+              </button>
+              {(hasAccess("trips.export") || hasAccess("reports.export")) && (
+              <details ref={tripExportRef} className="trip-export-actions" open={tripExportOpen}
+                onToggle={(event) => setTripExportOpen(event.currentTarget.open)}>
+                <summary className="primary-button"><Download size={16} aria-hidden="true" /> Exportar <ChevronDown size={16} aria-hidden="true" /></summary>
+                <div className="trip-export-menu" aria-label="Exportar relatório">
+                {tripsLoading ? <p>A carregar viagens…</p> : tripsLoadError ? (
+                  <p>Relatório indisponível.</p>
+                ) : trips.length === 0 ? <p>Sem viagens para exportar.</p> : null}
+                {hasAccess("trips.export") && (
+                  <button type="button" title="Descarregar relatório CSV"
+                    disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
+                    onClick={() => { setTripExportOpen(false); tripExportRef.current?.querySelector("summary")?.focus(); downloadTripReportCsv(); }}>
+                    <Download size={14} aria-hidden="true" /> CSV
+                  </button>
+                )}
+                {hasAccess("reports.export") && (
+                  <button type="button" title="Imprimir ou guardar como PDF"
+                    disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
+                    onClick={() => { setTripExportOpen(false); tripExportRef.current?.querySelector("summary")?.focus(); printTripReport(); }}>
+                    <Printer size={14} aria-hidden="true" /> PDF
+                  </button>
+                )}
+                </div>
+              </details>
+              )}
+              </div>
             ) : activeSection === "vehicles" && hasAccess("vehicles.create") ? (
               <button
                 type="button"
@@ -5710,23 +6094,27 @@ export default function Dashboard() {
               >
                 Novo veículo
               </button>
-            ) : activeSection === "users" && canManageUsers() ? (
-              <button
-                type="button"
-                className="primary-button"
-                onClick={usersActiveTab === "organizations"
-                  ? () => setOrganizationCreateOpen(true)
-                  : openUserCreateDrawer}
-              >
-                {usersActiveTab === "organizations" ? "Nova organização" : "Novo utilizador"}
-              </button>
+            ) : activeSection === "users" && hasAccess("users.manage") &&
+              (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+              (usersActiveTab !== "organizations" || accessRoleCode === "developer") ? (
+              <>
+                {usersActiveTab === "users" && effectivePermissions.includes("users.manage") && (
+                  <button type="button" className="secondary-button" onClick={() => setRolePresetsOpen(true)}>
+                    Permissões por Papel
+                  </button>
+                )}
+                <button type="button" className="primary-button"
+                  onClick={usersActiveTab === "organizations" ? () => setOrganizationCreateOpen(true) : openUserCreateDrawer}>
+                  {usersActiveTab === "organizations" ? "Nova organização" : "Novo utilizador"}
+                </button>
+              </>
             ) : undefined}
           />
 
           {actionFeedback && (
             <div
-              ref={actionFeedbackRef}
               className={`action-feedback ${actionFeedback.kind}`}
+              ref={actionFeedbackRef}
               role={actionFeedback.kind === "error" ? "alert" : "status"}
               aria-live={actionFeedback.kind === "error" ? "assertive" : "polite"}
             >
@@ -5745,39 +6133,59 @@ export default function Dashboard() {
             <div className="metrics">
               <KpiCard
                 icon={<Activity size={18} />}
-                tone="green"
+                tone="moving"
                 label="Em movimento"
-                value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id), device.status) === "moving",
-                ).length}
+                value={mapStateCounts.moving}
+                note={(
+                  <a
+                    className="dashboard-mini-link status-moving"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("moving"))}
+                  >
+                    Ver no mapa
+                  </a>
+                )}
               />
               <KpiCard
                 icon={<CircleGauge size={18} />}
                 tone="parked"
                 label="Parados"
-                value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id), device.status) === "parked",
-                ).length}
+                value={mapStateCounts.parked}
+                note={(
+                  <a
+                    className="dashboard-mini-link status-parked"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("parked"))}
+                  >
+                    Ver no mapa
+                  </a>
+                )}
               />
               <KpiCard
                 icon={<Clock3 size={18} />}
-                tone="amber"
+                tone="idle"
                 label="Ociosos"
-                value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id), device.status) === "idle",
-                ).length}
+                value={mapStateCounts.idle}
+                note={(
+                  <a
+                    className="dashboard-mini-link status-idle"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("idle"))}
+                  >
+                    Ver no mapa
+                  </a>
+                )}
               />
               <KpiCard
-                icon={<ShieldCheck size={18} />}
-                tone="red"
+                icon={<WifiOff size={18} />}
+                tone="unreliable"
                 label="Offline / sem estado fiável"
-                value={devices.filter((device) => {
-                    const state = getVehicleDisplayState(
-                      positionsByDevice.get(device.id),
-                      device.status,
-                    );
-                    return state === "offline" || state === "stale" || state === "unknown";
-                  }).length}
+                value={mapStateCounts.offline}
+                note={(
+                  <a
+                    className="dashboard-mini-link status-unreliable"
+                    {...getDashboardMiniLinkProps(mapStateLinkOptions("offline"))}
+                  >
+                    Ver veículos sem estado fiável
+                  </a>
+                )}
               />
             </div>
           ) : activeSection === "vehicles" ? (
@@ -5789,34 +6197,155 @@ export default function Dashboard() {
                 label="Cadastro incompleto"
                 value={devices.filter((device) => !device.plate || !device.ownerName).length}
                 note={(
-                  <button
-                    type="button"
+                  <a
                     className="vehicle-incomplete-link"
-                    onClick={() => {
-                      setVehicleIncompleteOnly(true);
-                      setShowDeletedVehicles(false);
-                      setVehicleTab("vehicles");
-                      setVehicleListStateFilter("all");
-                      navigateToSection("vehicles", { filtro: "incomplete" });
-                    }}
+                    {...getDashboardMiniLinkProps({
+                      section: "vehicles",
+                      incomplete: true,
+                    })}
                   >
                     Ver veículos a completar
-                  </button>
+                  </a>
                 )}
               />
             </div>
           ) : activeSection === "trips" ? (
-            <div className="metrics">
+            <>
+            <div className="trips-toolbar">
+              <details ref={tripPickerRef} className="trip-device-picker" open={tripPickerOpen}
+                onToggle={(event) => {
+                  setTripPickerOpen(event.currentTarget.open);
+                  if (event.currentTarget.open) setTripSelectionLimitWarning(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    setTripPickerOpen(false);
+                    event.currentTarget.querySelector("summary")?.focus();
+                  }
+                }}>
+                <summary className="secondary-button">
+                  Veículos selecionados ({selectedTripDeviceIds.length})
+                  <ChevronDown size={16} aria-hidden="true" />
+                </summary>
+                <div className="trip-device-menu">
+                  <button type="button" className="secondary-button"
+                    disabled={devices.length === 0}
+                    onClick={() => {
+                      setTripDeviceIds(devices.map((device) => device.id));
+                      setTripSelectionLimitWarning(devices.length > 50);
+                    }}>
+                    Selecionar todos
+                  </button>
+                  <button type="button" className="secondary-button"
+                    onClick={() => { setTripDeviceIds([]); setTripSelectionLimitWarning(false); }}>
+                    Desselecionar todos
+                  </button>
+                  {tripSelectionLimitWarning && (
+                    <p className="section-note" role="status">Limite: 50 veículos por relatório.</p>
+                  )}
+                  <div className="trip-device-options">
+                    {devices.map((device) => (
+                      <label className="geofence-vehicle-option" key={device.id}>
+                        <input type="checkbox" checked={selectedTripDeviceSet.has(device.id)}
+                          onChange={(event) => {
+                            if (event.target.checked && selectedTripDeviceIds.length >= 50) {
+                              setTripSelectionLimitWarning(true);
+                              return;
+                            }
+                            setTripSelectionLimitWarning(false);
+                            setTripDeviceIds(event.target.checked
+                              ? [...selectedTripDeviceIds, device.id] : selectedTripDeviceIds.filter((id) => id !== device.id));
+                          }} />
+                        <span><strong>{device.plate || device.name}</strong></span>
+                      </label>
+                    ))}
+                  </div>
+                  <button type="button" className="primary-button" disabled={tripsLoading}
+                    onClick={() => { setTripPickerOpen(false); void loadTrips(); }}>Aplicar veículos</button>
+                </div>
+              </details>
+              <div className="period-tabs">
+                <button className={tripPeriod === "today" ? "active" : ""}
+                  onClick={() => { setTripPeriod("today"); replaceDashboardLocation({ section: "trips", period: "today" }); }}>
+                  Hoje
+                </button>
+                {hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays >= 7) && (
+                  <button className={tripPeriod === "week" ? "active" : ""}
+                    onClick={() => { setTripPeriod("week"); replaceDashboardLocation({ section: "trips" }); }}>7 dias</button>
+                )}
+                {hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays >= tripMonthPlaybackDays) && (
+                  <button className={tripPeriod === "month" ? "active" : ""}
+                    onClick={() => { setTripPeriod("month"); replaceDashboardLocation({ section: "trips" }); }}>Mês</button>
+                )}
+                {hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays > 0) && (
+                  <button className={tripPeriod === "custom" ? "active" : ""}
+                    onClick={() => { setTripPeriod("custom"); replaceDashboardLocation({ section: "trips" }); }}>Personalizado</button>
+                )}
+              </div>
+              {tripPeriod === "custom" && (
+                <div className="custom-period">
+                  <label>De<input type="date" min={playbackMinDate || undefined} max={todayDate}
+                    value={customFrom} onChange={(event) => setCustomFrom(event.target.value)} /></label>
+                  <label>Até<input type="date" min={playbackMinDate || undefined} max={todayDate}
+                    value={customTo} onChange={(event) => setCustomTo(event.target.value)} /></label>
+                  <button type="button" className="apply-period" onClick={() => void loadTrips()}>Aplicar período</button>
+                </div>
+              )}
+            </div>
+            {tripSummaryOpen && createPortal(
+              <Drawer open title="Resumo por veículo" closeLabel="Fechar resumo" className="trip-summary-modal"
+                backdropClassName="trip-summary-backdrop"
+                onClose={() => { setTripSummaryOpen(false); tripSummaryTriggerRef.current?.focus(); }}>
+                <div className="trip-summary-content" ref={tripSummaryContentRef} tabIndex={-1}>
+                  <p className="trip-summary-period">{tripReportPeriodLabel}</p>
+                  {tripsLoading ? <p>A carregar resumo…</p> : tripsLoadError ? (
+                    <p className="form-error" role="alert">{tripsLoadError}</p>
+                  ) : tripReportDeviceIds.length === 0 ? (
+                    <p>Não há relatório carregado.</p>
+                  ) : (
+                    <ul className="trip-summary-list">
+                      {tripReportDeviceIds.map((id) => {
+                        const device = devices.find((item) => item.id === id);
+                        const summary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
+                        return (
+                          <li key={id}>
+                            <strong>{device?.name || `Veículo ${id}`}</strong>
+                            {tripFailedIds.includes(id) ? <span>Dados indisponíveis</span> : (
+                              <span>{summary.validCount} viagens · {summary.distanceKm.toFixed(2)} km</span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </Drawer>, document.body
+            )}
+            <div className="metrics trips-metrics">
               <KpiCard
                 icon={<Activity size={18} />}
                 label="Viagens"
-                value={tripsLoading ? "Carregando" : visibleTrips.length}
+                value={tripsLoading ? "Carregando" : tripSummary.validCount}
               />
               <KpiCard
                 icon={<Navigation size={18} />}
                 tone="green"
                 label="Distância"
                 value={`${tripSummary.distanceKm.toFixed(2)} km`}
+              />
+              <KpiCard
+                icon={<Clock3 size={18} />}
+                label="Tempo em movimento"
+                value={tripsLoading ? "Carregando" : tripsLoadError || !tripReportDeviceIds.length
+                  ? "—" : formatDuration(Math.round(tripSummary.durationMs / 60000) * 60000)}
+              />
+              <KpiCard
+                icon={<Clock3 size={18} />}
+                label="Tempo parado"
+                value={tripsLoading ? "Carregando" : tripStopDuration === null
+                  ? "—" : formatDuration(Math.round(tripStopDuration / 60000) * 60000)}
+                note={!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 0 && tripStopDuration === null
+                  ? "Dados incompletos" : undefined}
               />
               <KpiCard
                 icon={<CircleGauge size={18} />}
@@ -5849,46 +6378,109 @@ export default function Dashboard() {
                   : `${tripSummary.maxSpeedKmh.toFixed(1)} km/h`}
               />
             </div>
+            </>
           ) : activeSection === "alerts" ? (
             <div className="metrics">
-              <KpiCard icon={<CircleGauge size={18} />} label="Alertas abertos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "open").length} />
+              <KpiCard
+                icon={<CircleGauge size={18} />}
+                label="Alertas abertos"
+                value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "open").length}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      status: "open",
+                      ...(alertGroupFilterId !== "all"
+                        ? { groupId: alertGroupFilterId }
+                        : {}),
+                    })}
+                  >
+                    Ver alertas abertos
+                  </a>
+                )}
+              />
               <KpiCard
                 icon={<CircleGauge size={18} />}
                 tone="amber"
-                label="Excesso de velocidade"
-                value={alertsLoading
-                  ? "Carregando"
-                  : alerts.filter((alert) =>
-                      alert.status === "open" && /overspeed/i.test(alert.type),
-                    ).length}
+                label="Velocidade / geocerca abertas"
+                value={alertsLoading ? "Carregando" : alertsLoadError ? "—" : alertScopeAlerts.filter((alert) =>
+                  alert.status === "open" &&
+                  (getOverviewAlertCategory(alert) === "overspeed" || getOverviewAlertCategory(alert) === "geofence"),
+                ).length}
+              />
+              <KpiCard
+                icon={<ShieldCheck size={18} />}
+                tone="green"
+                label="Reconhecidos"
+                value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "acknowledged").length}
                 note={(
-                  <button
-                    type="button"
-                    className="vehicle-incomplete-link"
-                    onClick={() => {
-                      setAlertStatusFilter("open");
-                      setAlertTypeFilter("overspeed");
-                      navigateToSection("alerts", { tipo: "overspeed" });
-                    }}
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      status: "acknowledged",
+                      ...(alertGroupFilterId !== "all"
+                        ? { groupId: alertGroupFilterId }
+                        : {}),
+                    })}
                   >
-                    Ver excesso de velocidade
-                  </button>
+                    Ver reconhecidos
+                  </a>
                 )}
               />
-              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Reconhecidos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "acknowledged").length} />
-              <KpiCard icon={<ShieldCheck size={18} />} tone="navy" label="Resolvidos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "resolved").length} />
+              <KpiCard
+                icon={<ShieldCheck size={18} />}
+                tone="navy"
+                label="Resolvidos"
+                value={alertsLoading ? "Carregando" : alertScopeAlerts.filter((alert) => alert.status === "resolved").length}
+                note={(
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      status: "resolved",
+                      ...(alertGroupFilterId !== "all"
+                        ? { groupId: alertGroupFilterId }
+                        : {}),
+                    })}
+                  >
+                    Ver resolvidos
+                  </a>
+                )}
+              />
             </div>
           ) : activeSection === "users" ? (
-            <div className="metrics">
-              <KpiCard icon={<Users size={18} />} label="Utilizadores ativos" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.filter((user) => !user.disabled).length} />
-              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Utilizadores bloqueados" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.filter((user) => user.disabled).length} />
-              <KpiCard icon={<Navigation size={18} />} tone="amber" label="Veículos atribuídos" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.length ? new Set(fleetUsers.flatMap((user) => user.deviceIds)).size : (accessLoaded ? accessDeviceIds.length : "Carregando")} />
+            <div className="metrics users-metrics">
+              <KpiCard icon={<Users size={18} />} label="Utilizadores ativos" value={usersLoading ? "Carregando" : fleetUsers.filter((user) => !user.disabled).length || (accessLoaded ? 1 : 0)} />
+              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Perfis de permissão" value={permissionPresetOptions.length} />
+              <KpiCard icon={<Navigation size={18} />} tone="amber" label="Veículos atribuídos" value={fleetUsers.length ? new Set(fleetUsers.flatMap((user) => user.deviceIds)).size : (accessLoaded ? accessDeviceIds.length : "Carregando")} />
             </div>
           ) : activeSection === "geofences" ? (
             <div className="metrics">
               <KpiCard icon={<MapPinned size={18} />} label="Geocercas" value={geofencesLoading ? "Carregando" : geofences.length} />
               <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Veículos permitidos" value={devices.length} />
-              <KpiCard icon={<CircleGauge size={18} />} tone="amber" label="Com alertas" value={alerts.filter((alert) => /geofence/i.test(alert.type)).length} />
+              <KpiCard
+                icon={<CircleGauge size={18} />}
+                tone="amber"
+                label="Com alertas"
+                value={alertsLoading
+                  ? "Carregando"
+                  : alertsLoadError
+                    ? "—"
+                    : alerts.filter((alert) => /geofence/i.test(alert.type)).length}
+                note={canOpenSection("alerts") ? (
+                  <a
+                    className="dashboard-mini-link"
+                    {...getDashboardMiniLinkProps({
+                      section: "alerts",
+                      category: "geofence",
+                    })}
+                  >
+                    Ver alertas de geocerca
+                  </a>
+                ) : undefined}
+              />
               <KpiCard icon={<Activity size={18} />} tone="navy" label="Estado" value="Operacional" />
             </div>
           ) : null}
@@ -5903,15 +6495,19 @@ export default function Dashboard() {
                   <p>Posição da frota, viagens e alertas reais do sistema.</p>
                 </div>
                 <div className="overview-command-stats">
-                  <div>
+                  <div className="moving">
                     <strong>{dataWarning ? "—" : overviewFleetCounts.moving}</strong>
                     <span>Em movimento</span>
                   </div>
-                  <div>
-                    <strong>{dataWarning ? "—" : overviewFleetCounts.parked + overviewFleetCounts.idle}</strong>
+                  <div className="parked">
+                    <strong>{dataWarning ? "—" : overviewFleetCounts.parked}</strong>
                     <span>Parados</span>
                   </div>
-                  <div>
+                  <div className="idle">
+                    <strong>{dataWarning ? "—" : overviewFleetCounts.idle}</strong>
+                    <span>Ociosos</span>
+                  </div>
+                  <div className="unreliable">
                     <strong>{dataWarning ? "—" : overviewFleetCounts.unavailable}</strong>
                     <span>Sem estado fiável</span>
                   </div>
@@ -5941,40 +6537,39 @@ export default function Dashboard() {
                   {hasAccess("map.view") && (
                     <KpiCard
                       variant="overview"
+                      tone="moving"
                       icon={<Activity size={20} />}
                       label="Em movimento"
                       value={dataWarning ? "—" : overviewFleetCounts.moving}
-                      note={
-                        <>
-                          {dataWarning
-                            ? "Dados indisponíveis"
-                            : overviewFleetCounts.total
-                              ? `${Math.round(overviewFleetCounts.moving / overviewFleetCounts.total * 100)}% do âmbito`
-                              : "Sem veículos visíveis"}
-                          {overviewFleetCounts.moving > 0 && hasAccess("vehicles.view") && (
-                            <button
-                              type="button"
-                              className="overview-link"
-                              onClick={() => {
-                                setVehicleListStateFilter("moving");
-                                setVehicleIncompleteOnly(false);
-                                setShowDeletedVehicles(false);
-                                setVehicleTab("vehicles");
-                                navigateToSection("vehicles", { filtro: "moving" });
-                              }}
+                      note={dataWarning
+                        ? "Dados indisponíveis"
+                        : (
+                          <>
+                            {overviewFleetCounts.total
+                              ? `${Math.round(overviewFleetCounts.moving / overviewFleetCounts.total * 100)}% do âmbito · `
+                              : "Sem veículos visíveis · "}
+                            <a
+                              className="dashboard-mini-link status-moving"
+                              {...getDashboardMiniLinkProps({
+                                section: "map",
+                                state: "moving",
+                                ...(overviewGroupFilterId !== "all" &&
+                                  hasAccess("groups.view")
+                                  ? { groupId: overviewGroupFilterId }
+                                  : {}),
+                              })}
                             >
-                              Ver em movimento
-                            </button>
-                          )}
-                        </>
-                      }
+                              Ver no mapa
+                            </a>
+                          </>
+                        )}
                     />
                   )}
                   {hasAccess("trips.view") && (
                     <KpiCard
                       variant="overview"
                       icon={<Route size={20} />}
-                      label="Distância percorrida · 7 dias"
+                      label="Distância percorrida hoje"
                       value={overviewTripsLoading
                         ? "A carregar…"
                         : overviewTripsError || dataWarning
@@ -5986,7 +6581,19 @@ export default function Dashboard() {
                           ? "Dados indisponíveis"
                           : overviewTripsLoading
                             ? "A actualizar o relatório"
-                            : overviewScopeLabel}
+                            : (
+                              <>
+                                <a
+                                  className="dashboard-mini-link"
+                                  {...getDashboardMiniLinkProps({
+                                    section: "trips",
+                                    period: "today",
+                                  })}
+                                >
+                                  Ver viagens de hoje
+                                </a>
+                              </>
+                            )}
                     />
                   )}
                   {hasAccess("map.view") && (
@@ -6022,8 +6629,7 @@ export default function Dashboard() {
                       <section className="overview-panel">
                         <header className="overview-panel-heading">
                           <div>
-                            <p className="eyebrow">ESTADO ATUAL</p>
-                            <h3>Estado da frota</h3>
+                            <p className="eyebrow" role="heading" aria-level={3}>ESTADO ATUAL</p>
                           </div>
                           <button
                             type="button"
@@ -6052,34 +6658,23 @@ export default function Dashboard() {
                             {overviewStatusSegments.map((segment) => (
                               <li key={segment.label}>
                                 <span
-                                  className="overview-status-dot"
-                                  style={{ backgroundColor: segment.color }}
+                                  className={`overview-status-dot ${segment.state === "offline" ? "unreliable" : segment.state}`}
                                   aria-hidden="true"
                                 />
-                                <button
-                                  type="button"
-                                  className="overview-status-link"
-                                  onClick={() => {
-                                    if (!hasAccess("vehicles.view")) return;
-                                    const filtro =
-                                      segment.label === "Em movimento"
-                                        ? "moving"
-                                        : segment.label === "Parado"
-                                          ? "parked"
-                                          : segment.label === "Ocioso"
-                                            ? "idle"
-                                            : "offline";
-                                    setVehicleListStateFilter(
-                                      filtro as "moving" | "parked" | "idle" | "offline",
-                                    );
-                                    setVehicleIncompleteOnly(false);
-                                    setShowDeletedVehicles(false);
-                                    setVehicleTab("vehicles");
-                                    navigateToSection("vehicles", { filtro });
-                                  }}
+                                <a
+                                  className={`dashboard-mini-link overview-status-link ${segment.state === "offline" ? "status-unreliable" : `status-${segment.state}`}`}
+                                  aria-label={`Filtrar mapa: ${segment.label}`}
+                                  {...getDashboardMiniLinkProps({
+                                    section: "map",
+                                    state: segment.state,
+                                    ...(overviewGroupFilterId !== "all" &&
+                                      hasAccess("groups.view")
+                                      ? { groupId: overviewGroupFilterId }
+                                      : {}),
+                                  })}
                                 >
                                   {segment.label}
-                                </button>
+                                </a>
                                 <strong>{dataWarning ? "—" : segment.count}</strong>
                                 <small>
                                   {dataWarning || overviewFleetCounts.total === 0
@@ -6098,28 +6693,19 @@ export default function Dashboard() {
                         <section className="overview-panel">
                           <header className="overview-panel-heading">
                             <div>
-                              <p className="eyebrow">ÚLTIMOS 7 DIAS · PT-MZ</p>
+                              <p className="eyebrow">HOJE · PT-MZ</p>
                               <h3>Viagens recentes</h3>
-                              <small className="overview-panel-caption">{overviewScopeLabel}</small>
                             </div>
                             <button
                               type="button"
                               className="overview-link"
-                              onClick={() => {
-                                if (hasAccess("playback.view") &&
-                                  (unlimitedTripHistory || playbackMaxDays >= 7)) {
-                                  selectTripPeriod("week");
-                                  navigateToSection("trips", { periodo: "week" });
-                                } else {
-                                  navigateToSection("trips");
-                                }
-                              }}
+                              onClick={() => navigateToSection("trips")}
                             >
                               Ver viagens <ArrowRight size={14} aria-hidden="true" />
                             </button>
                           </header>
                           {overviewTripsLoading ? (
-                            <p className="overview-state-message" role="status">A carregar viagens dos últimos 7 dias…</p>
+                            <p className="overview-state-message" role="status">A carregar viagens de hoje…</p>
                           ) : overviewTripsError ? (
                             <p className="overview-state-message error" role="alert">{overviewTripsError}</p>
                           ) : (
@@ -6148,19 +6734,11 @@ export default function Dashboard() {
                         </section>
                       ) : (
                         <div className="overview-empty-trip-strip" role="status">
-                          <span><Route size={17} aria-hidden="true" />Sem viagens nos últimos 7 dias em {overviewScopeLabel.toLowerCase()}.</span>
+                          <span><Route size={17} aria-hidden="true" />Sem viagens recentes em {overviewScopeLabel.toLowerCase()}.</span>
                           <button
                             type="button"
                             className="overview-link"
-                            onClick={() => {
-                              if (hasAccess("playback.view") &&
-                                (unlimitedTripHistory || playbackMaxDays >= 7)) {
-                                selectTripPeriod("week");
-                                navigateToSection("trips", { periodo: "week" });
-                              } else {
-                                navigateToSection("trips");
-                              }
-                            }}
+                            onClick={() => navigateToSection("trips")}
                           >
                             Ver viagens <ArrowRight size={14} aria-hidden="true" />
                           </button>
@@ -6177,17 +6755,10 @@ export default function Dashboard() {
                     <h2 className="overview-attention-heading" id="overview-attention-heading">
                       Precisam de atenção
                     </h2>
-                    <small className="overview-section-scope">{overviewScopeLabel}</small>
                     <button
                       type="button"
                       className="overview-link"
-                      onClick={() => {
-                        setVehicleListStateFilter("offline");
-                        setVehicleIncompleteOnly(false);
-                        setShowDeletedVehicles(false);
-                        setVehicleTab("vehicles");
-                        navigateToSection("vehicles", { filtro: "offline" });
-                      }}
+                      onClick={() => navigateToSection("vehicles")}
                     >
                       Ver veículos <ArrowRight size={14} aria-hidden="true" />
                     </button>
@@ -6242,7 +6813,6 @@ export default function Dashboard() {
                 <section className="overview-section" aria-labelledby="overview-alerts-heading">
                   <div className="overview-section-heading overview-section-heading-action">
                     <h2 id="overview-alerts-heading">Alertas da frota</h2>
-                    <small className="overview-section-scope">{overviewScopeLabel}</small>
                     <button
                       type="button"
                       className="overview-link"
@@ -6250,19 +6820,6 @@ export default function Dashboard() {
                     >
                       Ver alertas <ArrowRight size={14} aria-hidden="true" />
                     </button>
-                    {hasAccess("alerts.view") && (
-                      <button
-                        type="button"
-                        className="overview-link"
-                        onClick={() => {
-                          setAlertStatusFilter("open");
-                          setAlertTypeFilter("geofence");
-                          navigateToSection("alerts", { tipo: "geofence" });
-                        }}
-                      >
-                        Alertas de geocerca <ArrowRight size={14} aria-hidden="true" />
-                      </button>
-                    )}
                   </div>
                   {alertsLoadError && (
                     <p className="overview-state-message error" role="alert">{alertsLoadError}</p>
@@ -6270,22 +6827,98 @@ export default function Dashboard() {
                   <div className="overview-alert-grid">
                     <article className="overview-alert-card critical">
                       <span><Gauge size={18} aria-hidden="true" /></span>
-                      <div><strong>Excesso de velocidade</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Excesso de velocidade</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "overspeed",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.overspeed}</b>
                     </article>
                     <article className="overview-alert-card attention">
                       <span><Power size={18} aria-hidden="true" /></span>
-                      <div><strong>Ignição (On/Off)</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Ignição (On/Off)</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "ignition",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.ignition}</b>
                     </article>
                     <article className="overview-alert-card critical">
                       <span><BatteryWarning size={18} aria-hidden="true" /></span>
-                      <div><strong>Bateria / desconexão</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Bateria / desconexão</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "batteryOrOffline",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.batteryOrOffline}</b>
                     </article>
                     <article className="overview-alert-card attention">
                       <span><MapPinned size={18} aria-hidden="true" /></span>
-                      <div><strong>Geocercas</strong><small>Abertos</small></div>
+                      <div>
+                        <strong>Geocercas</strong>
+                        <small>
+                          Abertos ·{" "}
+                          <a
+                            className="dashboard-mini-link"
+                            {...getDashboardMiniLinkProps({
+                              section: "alerts",
+                              status: "open",
+                              category: "geofence",
+                              ...(overviewGroupFilterId !== "all" &&
+                                hasAccess("groups.view")
+                                ? { groupId: overviewGroupFilterId }
+                                : {}),
+                            })}
+                          >
+                            Ver ocorrências
+                          </a>
+                        </small>
+                      </div>
                       <b>{alertsLoading ? "…" : alertsLoadError ? "—" : overviewAlertCounts.geofence}</b>
                     </article>
                   </div>
@@ -6299,7 +6932,7 @@ export default function Dashboard() {
                       <h2 id="overview-admin-heading">Gestão &amp; auditoria</h2>
                     </div>
                     <div className="overview-two-column">
-                      {canManageUsers() && (
+                      {hasAccess("users.manage") && (
                         <section className="overview-panel">
                           <header className="overview-panel-heading">
                             <div>
@@ -6336,7 +6969,7 @@ export default function Dashboard() {
                             <button
                               type="button"
                               className="overview-link"
-                              onClick={() => navigateToSection("audit", { filtro: "audit" })}
+                              onClick={() => navigateToSection("audit")}
                             >
                               Ver auditoria <ArrowRight size={14} aria-hidden="true" />
                             </button>
@@ -6415,34 +7048,6 @@ export default function Dashboard() {
                   </span>
                 </div>
                 <div className="vehicle-list-filters">
-                  {(vehicleListStateFilter !== "all" || vehicleIncompleteOnly) && (
-                    <button
-                      type="button"
-                      className="mini-link-filter-chip"
-                      aria-label="Remover filtro de veículos"
-                      onClick={() => {
-                        setVehicleListStateFilter("all");
-                        setVehicleIncompleteOnly(false);
-                        setSearch("");
-                        const url = new URL(window.location.href);
-                        url.searchParams.delete("filtro");
-                        window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
-                      }}
-                    >
-                      Filtro:
-                      {" "}
-                      {vehicleIncompleteOnly
-                        ? "Cadastro incompleto"
-                        : vehicleListStateFilter === "offline"
-                          ? "Offline / sem dados actuais"
-                          : vehicleListStateFilter === "moving"
-                            ? "Em movimento"
-                            : vehicleListStateFilter === "parked"
-                              ? "Parado"
-                              : "Ocioso"}
-                      <X size={14} aria-hidden="true" />
-                    </button>
-                  )}
                   {hasAccess("groups.view") && vehicleGroups.length > 0 && !showDeletedVehicles && (
                     <select
                       value={vehicleListGroupFilter}
@@ -6456,13 +7061,22 @@ export default function Dashboard() {
                     </select>
                   )}
                   {!showDeletedVehicles && (
-                    <select
+                    <div className={`state-filter-control ${vehicleListStateFilter !== "all" ? vehicleListStateFilter : ""}`}>
+                      {getVehicleStateIcon(vehicleListStateFilter)}
+                      <select
                       value={vehicleListStateFilter}
-                      onChange={(event) =>
-                        setVehicleListStateFilter(
-                          event.target.value as typeof vehicleListStateFilter,
-                        )
-                      }
+                      onChange={(event) => {
+                        const state = event.target.value;
+                        if (state !== "all" && !isDashboardVehicleState(state)) {
+                          return;
+                        }
+                        setVehicleListStateFilter(state);
+                        replaceDashboardLocation({
+                          section: "vehicles",
+                          ...(state !== "all" ? { state } : {}),
+                          ...(vehicleIncompleteOnly ? { incomplete: true } : {}),
+                        });
+                      }}
                       aria-label="Filtrar veículos por estado"
                     >
                       <option value="all">Todos os estados</option>
@@ -6470,13 +7084,22 @@ export default function Dashboard() {
                       <option value="parked">Parado</option>
                       <option value="idle">Ocioso</option>
                       <option value="offline">Offline / sem dados actuais</option>
-                    </select>
+                      </select>
+                    </div>
                   )}
                   {vehicleIncompleteOnly && (
                     <button
                       type="button"
                       className="secondary-button"
-                      onClick={() => setVehicleIncompleteOnly(false)}
+                      onClick={() => {
+                        setVehicleIncompleteOnly(false);
+                        replaceDashboardLocation({
+                          section: "vehicles",
+                          ...(vehicleListStateFilter !== "all"
+                            ? { state: vehicleListStateFilter }
+                            : {}),
+                        });
+                      }}
                     >
                       Limpar filtro de cadastro
                     </button>
@@ -6538,7 +7161,7 @@ export default function Dashboard() {
                 <div className="vehicle-table">
                   {vehicleListDevices.map((device) => {
                     const position = positionsByDevice.get(device.id);
-                    const state = getVehicleDisplayState(position, device.status);
+                    const state = getVehicleDisplayState(position, device);
                     return (
                     <article className={`vehicle-row${device.deletedAt ? " deleted" : ""}`} key={device.id}>
                       <div className="vehicle-row-icon">
@@ -6695,11 +7318,19 @@ export default function Dashboard() {
                       <h2>Novo grupo</h2>
                       <label>
                         Organização
-                        <select name="groupOrganization" required defaultValue="">
+                        <select
+                          name="groupOrganization"
+                          required
+                          value={groupCreateState.organizationId}
+                          onChange={(event) => setGroupCreateState((current) => ({
+                            ...current,
+                            organizationId: event.target.value,
+                            deviceIds: [],
+                            error: "",
+                          }))}
+                        >
                           <option value="" disabled>Escolha uma organização</option>
-                          {organizations
-                            .filter((organization) => !organization.archived_at)
-                            .map((organization) => (
+                          {organizations.map((organization) => (
                             <option key={organization.id} value={organization.id}>
                               {organization.name}
                             </option>
@@ -6708,39 +7339,79 @@ export default function Dashboard() {
                       </label>
                       <label>
                         Nome
-                        <input name="groupName" required minLength={2} maxLength={100} />
+                        <input
+                          name="groupName"
+                          required
+                          minLength={2}
+                          maxLength={100}
+                          onChange={() => setGroupCreateState((current) => ({
+                            ...current,
+                            error: "",
+                          }))}
+                        />
                       </label>
                       <label className="group-description-field">
                         Descrição
-                        <input name="groupDescription" maxLength={500} />
+                        <input
+                          name="groupDescription"
+                          maxLength={500}
+                          onChange={() => setGroupCreateState((current) => ({
+                            ...current,
+                            error: "",
+                          }))}
+                        />
                       </label>
-                      <fieldset className="group-vehicle-picker">
-                        <legend>Veículos</legend>
-                        {devices.length === 0 ? (
-                          <p className="section-note">Sem veículos disponíveis.</p>
+                      <fieldset className="group-device-picker">
+                        <legend>Veículos da organização</legend>
+                        {!groupCreateState.organizationId ? (
+                          <p className="user-device-empty">Escolha uma organização primeiro.</p>
+                        ) : getDevicesForGroupOrganization(
+                          groupCreateState.organizationId,
+                        ).length === 0 ? (
+                          <p className="user-device-empty">Não há veículos nesta organização.</p>
                         ) : (
-                          devices.map((device) => (
-                            <label key={device.id}>
-                              <input
-                                type="checkbox"
-                                name="groupDeviceIds"
-                                value={device.id}
-                              />
-                              <span>{device.plate || device.name}</span>
-                            </label>
-                          ))
+                          <div className="user-device-options">
+                            {getDevicesForGroupOrganization(
+                              groupCreateState.organizationId,
+                            ).map((device) => (
+                              <label className="user-device-option" key={device.id}>
+                                <span>
+                                  <strong>{device.name}</strong>
+                                  {device.plate && <small>{device.plate}</small>}
+                                </span>
+                                <input
+                                  type="checkbox"
+                                  name="deviceIds"
+                                  value={device.id}
+                                  aria-label={`Selecionar ${device.plate || device.name}`}
+                                  checked={groupCreateState.deviceIds.includes(device.id)}
+                                  onChange={(event) => setGroupCreateState((current) => ({
+                                    ...current,
+                                    deviceIds: event.target.checked
+                                      ? [...current.deviceIds, device.id]
+                                      : current.deviceIds.filter((id) => id !== device.id),
+                                    error: "",
+                                  }))}
+                                />
+                              </label>
+                            ))}
+                          </div>
                         )}
                       </fieldset>
                       {organizationsLoadError && (
                         <p className="form-error">{organizationsLoadError}</p>
                       )}
+                      {groupCreateState.error && (
+                        <p className="form-error" role="alert">{groupCreateState.error}</p>
+                      )}
                       <div className="vehicle-form-actions">
                         <button
                           type="submit"
                           className="primary-button"
-                          disabled={!organizations.length}
+                          disabled={!organizations.length || groupCreateState.saving}
+                          aria-busy={groupCreateState.saving}
                         >
-                          Criar grupo
+                          {groupCreateState.saving ? "A criar…" : "Criar grupo"}
                         </button>
                       </div>
                     </form>
@@ -6759,61 +7430,6 @@ export default function Dashboard() {
                           Atualizar
                         </button>
                       </div>
-                      {editingVehicleGroup && (
-                        <form className="vehicle-form group-edit-form" onSubmit={saveVehicleGroup}>
-                          <h3>Editar grupo</h3>
-                          <label>
-                            Nome
-                            <input
-                              name="editGroupName"
-                              required
-                              minLength={2}
-                              maxLength={100}
-                              defaultValue={editingVehicleGroup.name}
-                            />
-                          </label>
-                          <label>
-                            Descrição
-                            <input
-                              name="editGroupDescription"
-                              maxLength={500}
-                              defaultValue={editingVehicleGroup.description || ""}
-                            />
-                          </label>
-                          <fieldset className="group-vehicle-picker">
-                            <legend>Veículos</legend>
-                            {devices.map((device) => (
-                              <label key={device.id}>
-                                <input
-                                  type="checkbox"
-                                  checked={vehicleGroupDeviceIds.includes(device.id)}
-                                  onChange={() => setVehicleGroupDeviceIds((current) =>
-                                    current.includes(device.id)
-                                      ? current.filter((id) => id !== device.id)
-                                      : [...current, device.id],
-                                  )}
-                                />
-                                <span>{device.plate || device.name}</span>
-                              </label>
-                            ))}
-                          </fieldset>
-                          <div className="vehicle-form-actions">
-                            <button
-                              type="button"
-                              className="secondary-button"
-                              onClick={() => {
-                                setEditingVehicleGroup(null);
-                                setVehicleGroupDeviceIds([]);
-                              }}
-                            >
-                              Cancelar
-                            </button>
-                            <button type="submit" className="primary-button">
-                              Guardar
-                            </button>
-                          </div>
-                        </form>
-                      )}
                       {groupsLoading ? (
                         <p className="section-note" role="status">A carregar grupos…</p>
                       ) : groupsLoadError ? (
@@ -6852,33 +7468,158 @@ export default function Dashboard() {
                             </button>
                           ) : undefined}
                         />
-                      ) : vehicleGroups.map((group) => (
-                        <article key={group.id}>
-                          <div>
-                            <strong>{group.name}</strong>
-                            <span>{group.description || "Sem descrição"}</span>
-                          </div>
-                          <span>
-                            {group.vehicle_group_members?.length || 0} veículo(s)
-                          </span>
-                          {hasAccess("groups.edit") && (
-                            <button
-                              type="button"
-                              className="secondary-button"
-                              onClick={() => {
-                                setEditingVehicleGroup(group);
-                                setVehicleGroupDeviceIds(
-                                  group.vehicle_group_members?.map((member) =>
-                                    member.traccar_device_id,
-                                  ) || [],
-                                );
-                              }}
+                      ) : vehicleGroups.map((group) => {
+                        const organizationName = organizations.find(
+                          (organization) => organization.id === group.organization_id,
+                        )?.name || "Organização não disponível";
+                        const groupDevices = getDevicesForGroupOrganization(
+                          group.organization_id,
+                        );
+                        const members = group.vehicle_group_members || [];
+
+                        return (
+                          <article key={group.id}>
+                            <div className="group-summary">
+                              <strong>{group.name}</strong>
+                              <span>{group.description || "Sem descrição"}</span>
+                              <small>Organização: {organizationName}</small>
+                            </div>
+                            {canEditVehicleGroups && (
+                              <div className="group-actions">
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  aria-label={`Editar grupo ${group.name}`}
+                                  onClick={() => editingVehicleGroup?.id === group.id
+                                    ? setEditingVehicleGroup(null)
+                                    : startEditingVehicleGroup(group)}
+                                >
+                                  {editingVehicleGroup?.id === group.id ? "Fechar edição" : "Editar"}
+                                </button>
+                              </div>
+                            )}
+                            <ul
+                              className="group-members-list"
+                              aria-label={`Veículos em ${group.name}`}
                             >
-                              Editar
-                            </button>
-                          )}
-                        </article>
-                      ))}
+                              {members.length ? members.map((member) => {
+                                const device = devices.find(
+                                  (candidate) => candidate.id === member.traccar_device_id,
+                                );
+                                return (
+                                  <li key={member.traccar_device_id}>
+                                    <strong>{device?.name || "Veículo sem detalhes disponíveis"}</strong>
+                                    {device?.plate && <small>Matrícula: {device.plate}</small>}
+                                  </li>
+                                );
+                              }) : (
+                                <li className="group-members-empty">Sem veículos atribuídos.</li>
+                              )}
+                            </ul>
+                            {editingVehicleGroup?.id === group.id && (
+                              <form
+                                className="vehicle-form group-edit-form"
+                                onSubmit={updateVehicleGroup}
+                              >
+                                <label>
+                                  Nome do grupo
+                                  <input
+                                    name="groupEditName"
+                                    required
+                                    minLength={2}
+                                    maxLength={100}
+                                    value={editingVehicleGroup.name}
+                                    onChange={(event) => setEditingVehicleGroup((current) =>
+                                      current ? {
+                                        ...current,
+                                        name: event.target.value,
+                                        error: "",
+                                      } : current,
+                                    )}
+                                  />
+                                </label>
+                                <label>
+                                  Descrição do grupo
+                                  <input
+                                    name="groupEditDescription"
+                                    maxLength={500}
+                                    value={editingVehicleGroup.description}
+                                    onChange={(event) => setEditingVehicleGroup((current) =>
+                                      current ? {
+                                        ...current,
+                                        description: event.target.value,
+                                        error: "",
+                                      } : current,
+                                    )}
+                                  />
+                                </label>
+                                <fieldset className="group-device-picker">
+                                  <legend>Veículos atribuídos</legend>
+                                  {groupDevices.length ? (
+                                    <div className="user-device-options">
+                                      {groupDevices.map((device) => (
+                                        <label className="user-device-option" key={device.id}>
+                                          <span>
+                                            <strong>{device.name}</strong>
+                                            {device.plate && <small>{device.plate}</small>}
+                                          </span>
+                                          <input
+                                            type="checkbox"
+                                            name="deviceIds"
+                                            value={device.id}
+                                            aria-label={`Selecionar ${device.plate || device.name}`}
+                                            checked={editingVehicleGroup.deviceIds.includes(device.id)}
+                                            onChange={(event) => setEditingVehicleGroup((current) =>
+                                              current ? {
+                                                ...current,
+                                                deviceIds: event.target.checked
+                                                  ? [...current.deviceIds, device.id]
+                                                  : current.deviceIds.filter(
+                                                      (id) => id !== device.id,
+                                                    ),
+                                                error: "",
+                                              } : current,
+                                            )}
+                                          />
+                                        </label>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <p className="user-device-empty">
+                                      Não há veículos nesta organização.
+                                    </p>
+                                  )}
+                                </fieldset>
+                                {editingVehicleGroup.error && (
+                                  <p className="form-error" role="alert">
+                                    {editingVehicleGroup.error}
+                                  </p>
+                                )}
+                                <div className="vehicle-form-actions">
+                                  <button
+                                    type="submit"
+                                    className="primary-button"
+                                    disabled={editingVehicleGroup.saving}
+                                    aria-busy={editingVehicleGroup.saving}
+                                  >
+                                    {editingVehicleGroup.saving
+                                      ? "A guardar…"
+                                      : "Guardar alterações"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="secondary-button"
+                                    onClick={() => setEditingVehicleGroup(null)}
+                                    disabled={editingVehicleGroup.saving}
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              </form>
+                            )}
+                          </article>
+                        );
+                      })}
                     </section>
                   )}
                 </div>
@@ -6887,174 +7628,15 @@ export default function Dashboard() {
           ) : activeSection === "trips" ? (
             <div className="trips-layout">
               <aside className="trips-filters">
-                {tripPeriod === "week" &&
-                  new URLSearchParams(window.location.search).get("periodo") === "week" && (
-                    <button
-                      type="button"
-                      className="mini-link-filter-chip"
-                      aria-label="Remover período dos últimos 7 dias"
-                      onClick={() => {
-                        selectTripPeriod("today");
-                        const url = new URL(window.location.href);
-                        url.searchParams.delete("periodo");
-                        window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
-                      }}
-                    >
-                      Período: últimos 7 dias
-                      <X size={14} aria-hidden="true" />
-                    </button>
-                  )}
-                <div className="period-tabs">
-                  <button
-                    className={tripPeriod === "today" ? "active" : ""}
-                    onClick={() => selectTripPeriod("today")}
-                  >
-                    Hoje
-                  </button>
-                  {hasAccess("playback.view") &&
-                    (unlimitedTripHistory || playbackMaxDays >= 7) && (
-                    <button
-                      className={tripPeriod === "week" ? "active" : ""}
-                      onClick={() => selectTripPeriod("week")}
-                    >
-                      7 dias
-                    </button>
-                  )}
-                  {hasAccess("playback.view") &&
-                    (unlimitedTripHistory ||
-                      playbackMaxDays >= tripMonthPlaybackDays) && (
-                    <button
-                      className={tripPeriod === "month" ? "active" : ""}
-                      onClick={() => selectTripPeriod("month")}
-                    >
-                      Mês
-                    </button>
-                  )}
-                  {hasAccess("playback.view") &&
-                    (unlimitedTripHistory || playbackMaxDays > 0) && (
-                    <button
-                      className={tripPeriod === "custom" ? "active" : ""}
-                      onClick={() => selectTripPeriod("custom")}
-                    >
-                      Personalizado
-                    </button>
-                  )}
-                </div>
-
-                {tripPeriod === "custom" && (
-                  <div className="custom-period">
-                    <label>
-                      De
-                      <input
-                        type="date"
-                        min={playbackMinDate || undefined}
-                        max={todayDate}
-                        value={customFrom}
-                        onChange={(event) => {
-                          setCustomFrom(event.target.value);
-                          setCustomRangeNeedsApply(true);
-                        }}
-                      />
-                    </label>
-                    <label>
-                      Até
-                      <input
-                        type="date"
-                        min={playbackMinDate || undefined}
-                        max={todayDate}
-                        value={customTo}
-                        onChange={(event) => {
-                          setCustomTo(event.target.value);
-                          setCustomRangeNeedsApply(true);
-                        }}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      className="apply-period"
-                      onClick={() => setCustomRangeNeedsApply(false)}
-                    >
-                      Aplicar período
-                    </button>
-                  </div>
-                )}
-
-                <div className="trip-filter-controls">
-                  <label className="trip-filter-field">
-                    Pesquisar veículo
-                    <span className="trip-filter-search">
-                      <Search size={15} aria-hidden="true" />
-                      <input
-                        type="search"
-                        aria-label="Pesquisar viagens por veículo ou matrícula"
-                        placeholder="Nome ou matrícula"
-                        value={tripSearch}
-                        onChange={(event) => setTripSearch(event.target.value)}
-                      />
-                    </span>
-                  </label>
-                  {canFilterTripsByUser && (
-                    <label className="trip-filter-field">
-                      Utilizador
-                      <select
-                        aria-label="Filtrar viagens por utilizador"
-                        value={tripUserFilter}
-                        disabled={usersLoading || Boolean(usersLoadError)}
-                        onChange={(event) => setTripUserFilter(event.target.value)}
-                      >
-                        <option value="all">Todos os utilizadores</option>
-                        {tripUserOptions.map((user) => (
-                          <option key={user.id} value={user.id}>
-                            {user.displayName || user.email || "Utilizador"}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  {canFilterTripsByUser && usersLoadError && (
-                    <p className="trip-filter-error" role="status">
-                      Não foi possível carregar o filtro por utilizador.
+                <div className="trip-list">
+                  {!tripsLoading && tripsLoadError && <p className="form-error" role="alert">{tripsLoadError}</p>}
+                  {!tripsLoading && !tripsLoadError && tripFailedIds.length > 0 && (
+                    <p className="trip-data-warning" role="status">
+                      Não foi possível obter viagens de: {tripFailedIds.map((id) => devices.find((device) => device.id === id)?.name || `Veículo ${id}`).join(", ")}. Os totais são parciais.
                     </p>
                   )}
-                  <p className="trip-filter-count" role="status">
-                    {visibleTrips.length} viagem(ns) ·{" "}
-                    {new Set(visibleTrips.map((trip) => trip.deviceId)).size} veículo(s)
-                  </p>
-                </div>
-
-                <div className="trip-list">
-                  {(hasAccess("trips.export") || hasAccess("reports.export")) && (
-                    <div className="trip-export-actions" aria-label="Exportar relatório">
-                      {hasAccess("trips.export") && (
-                        <button
-                          type="button"
-                          title="Descarregar relatório CSV"
-                          disabled={tripsLoading || visibleTrips.length === 0}
-                          onClick={downloadTripReportCsv}
-                        >
-                          <Download size={14} aria-hidden="true" />
-                          CSV
-                        </button>
-                      )}
-                      {hasAccess("reports.export") && (
-                        <button
-                          type="button"
-                          title="Imprimir ou guardar como PDF"
-                          disabled={tripsLoading || visibleTrips.length === 0}
-                          onClick={printTripReport}
-                        >
-                          <Printer size={14} aria-hidden="true" />
-                          PDF
-                        </button>
-                      )}
-                    </div>
-                  )}
                   {tripsLoading && <p className="trip-empty">Carregando viagens…</p>}
-                  {!tripsLoading && tripsLoadError && (
-                    <p className="trip-data-warning" role="alert">{tripsLoadError}</p>
-                  )}
-                  {!tripsLoading && !tripsLoadError &&
-                    trips.length === 0 && (
+                  {!tripsLoading && !tripsLoadError && trips.length === 0 && tripFailedIds.length === 0 && (
                     <EmptyState
                       className="trip-empty-state"
                       compact
@@ -7072,37 +7654,13 @@ export default function Dashboard() {
                       )}
                     />
                   )}
-                  {!tripsLoading && !tripsLoadError && trips.length > 0 &&
-                    visibleTrips.length === 0 && (
-                    <EmptyState
-                      className="trip-empty-state"
-                      compact
-                      icon={<Search size={24} />}
-                      title="Nenhuma viagem corresponde aos filtros"
-                      description="Altere a pesquisa ou o utilizador selecionado."
-                      action={(
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          onClick={() => {
-                            setTripSearch("");
-                            setTripUserFilter("all");
-                          }}
-                        >
-                          Limpar filtros
-                        </button>
-                      )}
-                    />
-                  )}
-                  {!tripsLoading && !tripsLoadError && tripSummary.invalidCount > 0 && (
+                  {!tripsLoading && tripSummary.invalidCount > 0 && (
                     <p className="trip-data-warning" role="status">
                       {tripSummary.invalidCount} viagem(ns) com dados inconsistentes foram excluídas dos totais.
                     </p>
                   )}
                   {!tripsLoading &&
-                    visibleTrips.map((trip, index) => {
-                      const vehicle = tripReportDevices.get(trip.deviceId);
-                      const vehicleLabel = vehicle?.name || `Veículo ${trip.deviceId}`;
+                    trips.map((trip, index) => {
                       const time = new Date(trip.startTime);
                       const timeLabel = Number.isFinite(time.getTime())
                         ? new Intl.DateTimeFormat("pt-MZ", {
@@ -7119,8 +7677,11 @@ export default function Dashboard() {
                             className="trip-item trip-item-invalid"
                             aria-label="Viagem com dados inconsistentes"
                           >
-                            <strong>{timeLabel} · {vehicleLabel}</strong>
-                            <span>Dados inválidos</span>
+                            <span className="trip-item-heading">
+                              <strong>{timeLabel}</strong>
+                              {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
+                              <b>Dados inválidos</b>
+                            </span>
                             <small>{trip.issue}</small>
                           </article>
                         );
@@ -7132,10 +7693,12 @@ export default function Dashboard() {
                           className={`trip-item ${selectedTrip === trip ? "selected" : ""}`}
                           onClick={() => void openTrip(trip)}
                         >
-                          <strong>{timeLabel} · {vehicleLabel}</strong>
-                          <span>{((trip.distanceMeters ?? 0) / 1000).toFixed(2)} km</span>
+                          <span className="trip-item-heading">
+                            <strong>{timeLabel}</strong>
+                            {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
+                            <b>{((trip.distanceMeters ?? 0) / 1000).toFixed(2)} km</b>
+                          </span>
                           <small>
-                            {vehicle?.plate ? `Matrícula ${vehicle.plate} · ` : ""}
                             Média {trip.averageSpeedKmh?.toFixed(1) ?? "—"} km/h · Máx.{" "}
                             {trip.maxSpeedKmh?.toFixed(1) ?? "—"} km/h
                           </small>
@@ -7148,13 +7711,6 @@ export default function Dashboard() {
               <section className="trip-map-panel">
                 {selectedTrip ? (
                   <div className="selected-trip-details">
-                    <div>
-                      <span>Veículo</span>
-                      <strong>
-                        {tripReportDevices.get(selectedTrip.deviceId)?.name ||
-                          `Veículo ${selectedTrip.deviceId}`}
-                      </strong>
-                    </div>
                     <div>
                       <span>Início</span>
                       <strong>{new Date(selectedTrip.startTime).toLocaleString("pt-MZ")}</strong>
@@ -7247,6 +7803,7 @@ export default function Dashboard() {
                       onChange={(event) => setTripPlaybackIndex(Number(event.target.value))}
                     />
                     <div className="trip-playback-time">
+                      <span>{tripVehicleLabel}</span>
                       <strong>
                         {tripPlaybackPoint
                           ? new Date(tripPlaybackPoint.fixTime).toLocaleTimeString("pt-MZ", {
@@ -7294,10 +7851,7 @@ export default function Dashboard() {
                   longitude={selectedTrip && tripPlaybackPoint
                     ? tripPlaybackPoint.longitude
                     : longitude}
-                  name={selectedTrip
-                    ? tripReportDevices.get(selectedTrip.deviceId)?.name ||
-                      `Veículo ${selectedTrip.deviceId}`
-                    : "Viagem"}
+                  name={selectedTrip ? tripVehicleLabel : "Viagem"}
                   route={tripRouteCoordinates}
                   fitRoute={Boolean(selectedTrip)}
                   followPosition={!selectedTrip}
@@ -7305,24 +7859,32 @@ export default function Dashboard() {
                   state={selectedTrip
                     ? tripPlaybackPoint?.speed !== undefined && tripPlaybackPoint.speed > 0.5
                       ? "moving"
-                      : "parked"
-                    : getVehicleDisplayState(selectedPosition, selectedDevice?.status)}
+                      : "static"
+                    : isMoving ? "moving" : "static"}
                   showVehicleMarker={Boolean(selectedTrip && tripPlaybackPoint)}
                 />
               </section>
-              {hasAccess("reports.export") && !tripsLoading && visibleTrips.length > 0 && (
+              {hasAccess("reports.export") && !tripsLoading && trips.length > 0 && (
                 <section className="trip-print-report">
+                  <table className="trip-print-page">
+                    <thead aria-hidden="true"><tr><td /></tr></thead>
+                    <tfoot aria-hidden="true"><tr><td /></tr></tfoot>
+                    <tbody><tr><td>
                   <header>
                     <div>
-                      <p>FLEET TRACKING</p>
+                      <img src="/aiconnect-logo.webp" alt="Ai Connect" className="trip-print-logo" />
                       <h1>Relatório de viagens</h1>
                     </div>
                     <small>Gerado em {new Date().toLocaleString("pt-MZ")}</small>
                   </header>
-                  <p>
-                    <strong>Âmbito:</strong> {tripReportScopeLabel}
-                  </p>
+                  {tripReportDeviceIds.length === 1 && (
+                    <p>
+                      <strong>Veículo:</strong> {devices.find((device) => device.id === tripReportDeviceIds[0])?.name || "Veículo"}
+                      {devices.find((device) => device.id === tripReportDeviceIds[0])?.plate ? ` · Matrícula ${devices.find((device) => device.id === tripReportDeviceIds[0])?.plate}` : ""}
+                    </p>
+                  )}
                   <p><strong>Período:</strong> {tripReportPeriodLabel}</p>
+                  {tripFailedIds.length > 0 && <p className="trip-print-warning">Dados incompletos; os totais são parciais.</p>}
                   <div className="trip-print-summary">
                     <div><span>Viagens válidas</span><strong>{tripSummary.validCount}</strong></div>
                     <div><span>Viagens inválidas</span><strong>{tripSummary.invalidCount}</strong></div>
@@ -7344,27 +7906,52 @@ export default function Dashboard() {
                       </strong>
                     </div>
                   </div>
+                  {tripReportDeviceIds.length > 1 && (
+                    <>
+                      <h2>Resumo por veículo</h2>
+                      <table>
+                        <thead><tr><th>Veículo / Matrícula</th><th>Viagens válidas</th><th>Viagens inválidas</th><th>Distância</th><th>Estado</th></tr></thead>
+                        <tbody>
+                          {tripReportDeviceIds.map((id) => {
+                            const device = devices.find((item) => item.id === id);
+                            const vehicleSummary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
+                            const failed = tripFailedIds.includes(id);
+                            return (
+                              <tr key={id}>
+                                <td>{device?.name || `Veículo ${id}`}{device?.plate ? ` · ${device.plate}` : ""}</td>
+                                <td>{failed ? "—" : vehicleSummary.validCount}</td>
+                                <td>{failed ? "—" : vehicleSummary.invalidCount}</td>
+                                <td>{failed ? "—" : `${vehicleSummary.distanceKm.toFixed(2)} km`}</td>
+                                <td>{failed ? "Dados indisponíveis" : "Disponível"}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </>
+                  )}
                   <h2>Viagens do período</h2>
                   <ResponsiveTable label="Relatório de viagens">
                     <table>
                       <thead>
                         <tr>
+                          <th>Veículo / Matrícula</th>
                           <th>Início</th>
                           <th>Fim</th>
                           <th>Duração</th>
                           <th>Distância</th>
                           <th>Média</th>
                           <th>Máxima</th>
-                          <th>Veículo</th>
-                          <th>Matrícula</th>
                           <th>Estado</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {visibleTrips.map((trip, index) => {
-                          const vehicle = tripReportDevices.get(trip.deviceId);
-                          return (
+                        {trips.map((trip, index) => (
                           <tr key={`${trip.deviceId}-${trip.startTime}-${index}`}>
+                            <td>
+                              {devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}
+                              {devices.find((device) => device.id === trip.deviceId)?.plate ? ` · ${devices.find((device) => device.id === trip.deviceId)?.plate}` : ""}
+                            </td>
                             <td>{formatReportDateTime(trip.startTime)}</td>
                             <td>{formatReportDateTime(trip.endTime)}</td>
                             <td>
@@ -7387,18 +7974,15 @@ export default function Dashboard() {
                                 ? `${trip.maxSpeedKmh.toFixed(1)} km/h`
                                 : "—"}
                             </td>
-                            <td>{vehicle?.name || `Veículo ${trip.deviceId}`}</td>
-                            <td>{vehicle?.plate || "—"}</td>
                             <td>{trip.valid ? "Válida" : `Inválida: ${trip.issue || "dados inconsistentes"}`}</td>
                           </tr>
-                          );
-                        })}
+                        ))}
                       </tbody>
                     </table>
                   </ResponsiveTable>
                   {selectedTrip && (
                     <>
-                      <h2>Paragens da viagem de {formatReportDateTime(selectedTrip.startTime)}</h2>
+                      <h2>Paragens da viagem de {devices.find((device) => device.id === selectedTrip.deviceId)?.name || `Veículo ${selectedTrip.deviceId}`} · {formatReportDateTime(selectedTrip.startTime)}</h2>
                       {tripStops.length > 0 ? (
                         <ResponsiveTable label="Paragens da viagem">
                           <table>
@@ -7433,12 +8017,20 @@ export default function Dashboard() {
                   <footer>
                     Dados de viagens fornecidos pelo Traccar. Os totais excluem viagens inválidas.
                   </footer>
+                    </td></tr></tbody>
+                  </table>
                 </section>
               )}
             </div>
           ) : activeSection === "alerts" ? (
-            <div className="alert-layout">
-              <div className="alert-workspace-tabs" role="tablist" aria-label="Gestão de alertas">
+            <div
+              className={`alert-layout ${
+                alertWorkspaceTab === "rules"
+                  ? "rules-active"
+                  : ""
+              }`}
+            >
+              <div className="section-tabs" role="tablist" aria-label="Área de alertas">
                 <button
                   type="button"
                   role="tab"
@@ -7448,86 +8040,257 @@ export default function Dashboard() {
                 >
                   Ocorrências
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={alertWorkspaceTab === "rules"}
-                  className={alertWorkspaceTab === "rules" ? "active" : ""}
-                  onClick={() => setAlertWorkspaceTab("rules")}
-                >
-                  Regras configuradas
-                </button>
-              </div>
-              {alertWorkspaceTab === "events" ? (
-                <>
-              {(alertTypeFilter !== "all" || alertStatusFilter !== "all") && (
-                <div className="mini-link-filter-chip" role="status">
-                  Filtro ativo:
-                  {alertStatusFilter !== "all" && (
-                    <span>
-                      {alertStatusFilter === "open"
-                        ? " Abertos"
-                        : alertStatusFilter === "acknowledged"
-                          ? " Reconhecidos"
-                          : " Resolvidos"}
-                    </span>
-                  )}
-                  {alertTypeFilter !== "all" && (
-                    <span>
-                      {alertTypeFilter === "overspeed"
-                        ? " Excesso de velocidade"
-                        : alertTypeFilter === "geofence"
-                          ? " Geocercas"
-                          : alertTypeFilter === "harsh"
-                            ? " Má condução"
-                            : " Alarmes"}
-                    </span>
-                  )}
                   <button
                     type="button"
-                    aria-label="Remover filtro de alertas"
-                    onClick={() => {
-                      setAlertTypeFilter("all");
-                      setAlertStatusFilter("all");
-                      const url = new URL(window.location.href);
-                      url.searchParams.delete("tipo");
-                      window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+                    role="tab"
+                    aria-selected={alertWorkspaceTab === "rules"}
+                    className={alertWorkspaceTab === "rules" ? "active" : ""}
+                    onClick={() => setAlertWorkspaceTab("rules")}
+                  >
+                    Limite de velocidade
+                  </button>
+              </div>
+              {alertWorkspaceTab === "rules" && (
+                <section className="speed-rule-workspace" aria-labelledby="speed-rule-heading">
+                  <header className="speed-rule-header">
+                    <div>
+                      <h2 id="speed-rule-heading">Limites de velocidade</h2>
+                      <p>Limite individual entre 1 e 300 km/h. Outros limites do Traccar podem aplicar-se.</p>
+                      {!canManageVehicleSpeedRules() && <p>Modo apenas leitura: sem permissão para alterar limites.</p>}
+                    </div>
+                    {canManageVehicleSpeedRules() && hasAccess("vehicles.view") && (
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={devices.every((device) => device.deletedAt)}
+                      onClick={() => openSpeedRuleForm()}
+                    >
+                      Configurar limite
+                    </button>
+                    )}
+                  </header>
+                  {speedRuleFeedback && (
+                    <p
+                      className={`speed-rule-feedback ${speedRuleFeedback.kind}`}
+                      role={speedRuleFeedback.kind === "error" ? "alert" : "status"}
+                      aria-live="polite"
+                    >
+                      {speedRuleFeedback.message}
+                    </p>
+                  )}
+                  {hasAccess("vehicles.view") && dataWarning && devices.length > 0 && (
+                    <p role="alert">{dataWarning} Os limites apresentados podem estar desatualizados.</p>
+                  )}
+                  {speedRuleFormOpen && canManageVehicleSpeedRules() && hasAccess("vehicles.view") && (
+                    <form
+                      className="speed-rule-form"
+                      onInvalid={(event) => {
+                        const message = formValidationMessage(event);
+                        if (message) setSpeedRuleFeedback({ kind: "error", message });
+                      }}
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void saveSpeedLimitRule();
+                      }}
+                    >
+                      <p className="required-legend">* Campo obrigatório</p>
+                      <label>
+                        Veículo *
+                        <select
+                          name="deviceId"
+                          value={speedRuleDeviceId}
+                          onChange={(event) => {
+                            const nextDeviceId = event.target.value;
+                            const nextDevice = devices.find(
+                              (device) => String(device.id) === nextDeviceId,
+                            );
+                            setSpeedRuleDeviceId(nextDeviceId);
+                            setSpeedRuleValue(
+                              nextDevice?.speedLimitKmh == null
+                                ? ""
+                                : String(nextDevice.speedLimitKmh),
+                            );
+                            setSpeedRuleFeedback(null);
+                          }}
+                          required
+                        >
+                          <option value="">Seleccione um veículo</option>
+                          {devices.filter((device) => !device.deletedAt).map((device) => (
+                            <option key={device.id} value={device.id}>
+                              {device.plate || device.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        Limite de velocidade em km/h
+                        <input
+                          name="speedLimit"
+                          type="number"
+                          min={1}
+                          max={300}
+                          step={1}
+                          value={speedRuleValue}
+                          onChange={(event) => setSpeedRuleValue(event.target.value)}
+                          placeholder="Sem limite configurado"
+                        />
+                        <small>Deixe vazio para remover o limite individual.</small>
+                      </label>
+                      <div className="speed-rule-form-actions">
+                        {devices.find((device) =>
+                          String(device.id) === speedRuleDeviceId,
+                        )?.speedLimitKmh != null && (
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            disabled={speedRuleSaving}
+                            onClick={() => void saveSpeedLimitRule(true)}
+                          >
+                            Remover limite
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={speedRuleSaving}
+                          onClick={() => setSpeedRuleFormOpen(false)}
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          className="primary-button"
+                          disabled={speedRuleSaving}
+                        >
+                          {speedRuleSaving ? "A guardar…" : "Guardar regra"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                  {!hasAccess("vehicles.view") ? (
+                    <p>Não tem permissão para consultar veículos.</p>
+                  ) : dataWarning && devices.length === 0 ? (
+                    <p role="alert">{dataWarning}</p>
+                  ) : lastDataUpdatedAt === null && devices.length === 0 ? (
+                    <p>A carregar veículos…</p>
+                  ) : devices.some((device) => !device.deletedAt) ? (
+                    <div className="alert-list">
+                      {devices.filter((device) =>
+                        !device.deletedAt,
+                      ).map((device) => (
+                        <article className="alert-card" key={device.id}>
+                          <div className="alert-main">
+                            <strong>{device.plate || device.name}</strong>
+                            <span>{device.speedLimitKmh == null ? "Sem limite configurado" : `${device.speedLimitKmh} km/h`}</span>
+                          </div>
+                          <span className="alert-status acknowledged">{device.speedLimitKmh == null ? "Sem limite" : "Configurado"}</span>
+                          {canManageVehicleSpeedRules() && (
+                          <div className="alert-actions">
+                            <button
+                              type="button"
+                              onClick={() => openSpeedRuleForm(device)}
+                            >
+                              Editar
+                            </button>
+                          </div>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="section-placeholder compact">
+                      <p>
+                        Não há veículos disponíveis.
+                      </p>
+                    </div>
+                  )}
+                </section>
+              )}
+              <div className="alert-filters" aria-label="Filtros de alertas">
+                {alertGroupFilterId !== "all" && (
+                  <div className="alert-filter-scope">
+                    <span>
+                      Grupo: {vehicleGroups.find(
+                        (group) => group.id === alertGroupFilterId,
+                      )?.name || "selecionado"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAlertGroupFilterId("all");
+                        replaceDashboardLocation({
+                          section: "alerts",
+                          ...(alertStatusFilter !== "all"
+                            ? { status: alertStatusFilter }
+                            : {}),
+                          ...(alertCategoryFilter !== "all"
+                            ? { category: alertCategoryFilter }
+                            : {}),
+                        });
+                      }}
+                    >
+                      Limpar grupo
+                    </button>
+                  </div>
+                )}
+                <label>
+                  Estado
+                  <select
+                    value={alertStatusFilter}
+                    onChange={(event) => {
+                      const status = event.target.value;
+                      if (!isAlertStatusFilter(status)) return;
+                      setAlertStatusFilter(status);
+                      replaceDashboardLocation({
+                        section: "alerts",
+                        ...(status !== "all" ? { status } : {}),
+                        ...(alertCategoryFilter !== "all"
+                          ? { category: alertCategoryFilter }
+                          : {}),
+                        ...(alertGroupFilterId !== "all"
+                          ? { groupId: alertGroupFilterId }
+                          : {}),
+                      });
                     }}
                   >
-                    <X size={14} aria-hidden="true" />
-                  </button>
-                </div>
-              )}
-              <div className="alert-filter-toolbar">
-                <select
-                  value={alertTypeFilter}
-                  onChange={(event) =>
-                    setAlertTypeFilter(
-                      event.target.value as typeof alertTypeFilter,
-                    )
-                  }
-                  aria-label="Filtrar alertas por tipo"
-                >
-                  <option value="all">Todos os tipos</option>
-                  <option value="overspeed">Excesso de velocidade</option>
-                  <option value="geofence">Geocercas</option>
-                  <option value="harsh">Má condução</option>
-                  <option value="alarm">Alarmes</option>
-                </select>
-                <select
-                  value={alertStatusFilter}
-                  onChange={(event) =>
-                    setAlertStatusFilter(
-                      event.target.value as typeof alertStatusFilter,
-                    )
-                  }
-                  aria-label="Filtrar alertas por estado"
-                >
-                  <option value="all">Todos os estados</option>
-                  <option value="open">Abertos</option>
-                  <option value="acknowledged">Reconhecidos</option>
-                  <option value="resolved">Resolvidos</option>
-                </select>
+                    <option value="all">Todos os estados</option>
+                    <option value="open">Abertos</option>
+                    <option value="acknowledged">Reconhecidos</option>
+                    <option value="resolved">Resolvidos</option>
+                  </select>
+                </label>
+                <label>
+                  Categoria
+                  <select
+                    value={alertCategoryFilter}
+                    onChange={(event) => {
+                      const category = event.target.value;
+                      if (
+                        category !== "all" &&
+                        !isOverviewAlertCategory(category)
+                      ) {
+                        return;
+                      }
+                      setAlertCategoryFilter(category);
+                      replaceDashboardLocation({
+                        section: "alerts",
+                        ...(alertStatusFilter !== "all"
+                          ? { status: alertStatusFilter }
+                          : {}),
+                        ...(category !== "all" ? { category } : {}),
+                        ...(alertGroupFilterId !== "all"
+                          ? { groupId: alertGroupFilterId }
+                          : {}),
+                      });
+                    }}
+                  >
+                    <option value="all">Todas as categorias</option>
+                    <option value="overspeed">Excesso de velocidade</option>
+                    <option value="ignition">Ignição</option>
+                    <option value="batteryOrOffline">Bateria / desconexão</option>
+                    <option value="geofence">Geocerca</option>
+                  </select>
+                </label>
               </div>
               {alertsLoading ? (
                 <div className="section-placeholder"><p>Carregando alertas…</p></div>
@@ -7546,45 +8309,59 @@ export default function Dashboard() {
                     </button>
                   )}
                 />
+              ) : alerts.length === 0 ? (
+                <EmptyState
+                  icon={<CircleGauge size={28} />}
+                  title="Sem alertas"
+                  description="Não existem eventos registados para os veículos permitidos."
+                  action={(
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => setAlertsRefreshVersion((version) => version + 1)}
+                    >
+                      Actualizar alertas
+                    </button>
+                  )}
+                />
               ) : filteredAlerts.length === 0 ? (
                 <EmptyState
                   icon={<CircleGauge size={28} />}
-                  title="Sem resultados"
-                  description={
-                    alertTypeFilter === "all" && alertStatusFilter === "all"
-                      ? "Não existem eventos registados para os veículos permitidos."
-                      : "Nenhum alerta corresponde aos filtros activos."
-                  }
+                  title="Sem alertas correspondentes"
+                  description="Não existem alertas para os filtros seleccionados."
                   action={(
                     <button
                       type="button"
                       className="secondary-button"
                       onClick={() => {
-                        if (alertTypeFilter !== "all" || alertStatusFilter !== "all") {
-                          setAlertTypeFilter("all");
-                          setAlertStatusFilter("all");
-                          const url = new URL(window.location.href);
-                          url.searchParams.delete("tipo");
-                          window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
-                        } else {
-                          setAlertsRefreshVersion((version) => version + 1);
-                        }
+                        setAlertStatusFilter("all");
+                        setAlertCategoryFilter("all");
+                        replaceDashboardLocation({
+                          section: "alerts",
+                          ...(alertGroupFilterId !== "all"
+                            ? { groupId: alertGroupFilterId }
+                            : {}),
+                        });
                       }}
                     >
-                      {alertTypeFilter !== "all" || alertStatusFilter !== "all"
-                        ? "Limpar filtros"
-                        : "Actualizar alertas"}
+                      Limpar filtros
                     </button>
                   )}
                 />
               ) : (
-                <div className="alert-list">
+                <div className="alert-list alert-event-list">
                   {filteredAlerts.map((alert) => {
                     const device = devices.find((item) => item.id === alert.device_id);
+                    const category = getOverviewAlertCategory(alert);
+                    const AlertIcon = category === "overspeed" ? CircleGauge
+                      : category === "geofence" ? Pentagon
+                        : category === "batteryOrOffline" ? BatteryWarning
+                          : category === "ignition" ? Power : Bell;
                     return (
                       <article className="alert-card" key={alert.event_id}>
+                        <span className="alert-event-icon"><AlertIcon size={18} aria-hidden="true" /></span>
                         <div className="alert-main">
-                          <strong>{alert.type}</strong>
+                          <strong>{alertTypeLabels.get(alert.type) || alert.type}</strong>
                           <span>
                             {device?.name ||
                               (accessRoleCode === "developer"
@@ -7600,7 +8377,7 @@ export default function Dashboard() {
                               ? "Reconhecido"
                               : "Resolvido"}
                         </span>
-                        {hasAccess("alerts.acknowledge") && (
+                        {["developer", "owner", "manager"].includes(accessRoleCode) && hasAccess("alerts.acknowledge") && (
                           <div className="alert-actions">
                             {alert.status === "open" && (
                               <button onClick={() => void updateAlertStatus(alert.event_id, "acknowledged")}>
@@ -7617,225 +8394,6 @@ export default function Dashboard() {
                       </article>
                     );
                   })}
-                </div>
-              )}
-                </>
-              ) : (
-                <div className="alert-rules-layout">
-                  <section className="alert-rule-config-card">
-                    <div className="alert-rule-heading">
-                      <div>
-                        <p className="eyebrow">CONFIGURAÇÃO</p>
-                        <h2>Excesso de velocidade</h2>
-                      </div>
-                      <CircleGauge size={20} aria-hidden="true" />
-                    </div>
-                    <p className="section-note">
-                      Define o limite em km/h por veículo ou grupo. O limite do veículo prevalece sobre o do grupo. Sem limite configurado, é usado o padrão global do Traccar.
-                    </p>
-                    <p className="section-note">
-                      Eventos de curvas bruscas ou má condução dependem do protocolo e dos dados enviados pelo rastreador; ainda não estão configurados aqui.
-                    </p>
-                    {alertRuleCreationTarget && !alertRuleFormOpen ? (
-                      <button
-                        type="button"
-                        className="primary-button alert-rule-create-button"
-                        onClick={() => {
-                          setAlertRuleTargetType(alertRuleCreationTarget.targetType);
-                          setAlertRuleTargetId(alertRuleCreationTarget.targetId);
-                          setAlertRuleValue("");
-                          setAlertRuleFormOpen(true);
-                        }}
-                      >
-                        Criar alerta
-                      </button>
-                    ) : alertRuleFormOpen && (
-                      alertRuleEditableVehicles.length > 0 ||
-                      alertRuleEditableGroups.length > 0
-                    ) ? (
-                      <form
-                        className="alert-rule-form"
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          void saveSpeedLimitRule();
-                        }}
-                      >
-                        <label>
-                          Tipo de alerta
-                          <select value="overspeed" disabled aria-label="Tipo de alerta">
-                            <option value="overspeed">Excesso de velocidade</option>
-                          </select>
-                        </label>
-                        {(alertRuleEditableVehicles.length > 0 &&
-                          alertRuleEditableGroups.length > 0) && (
-                          <label>
-                            Aplicar a
-                            <select
-                              value={alertRuleTargetType}
-                              onChange={(event) => {
-                                const targetType = event.target.value as "vehicle" | "group";
-                                setAlertRuleTargetType(targetType);
-                                if (targetType === "vehicle") {
-                                  const target = alertRuleEditableVehicles[0];
-                                  setAlertRuleTargetId(target ? String(target.id) : "");
-                                  setAlertRuleValue(
-                                    target?.speedLimitKmh == null
-                                      ? ""
-                                      : String(target.speedLimitKmh),
-                                  );
-                                } else {
-                                  const target = alertRuleEditableGroups[0];
-                                  setAlertRuleTargetId(target?.id || "");
-                                  setAlertRuleValue(
-                                    target?.speed_limit_kmh == null
-                                      ? ""
-                                      : String(target.speed_limit_kmh),
-                                  );
-                                }
-                              }}
-                            >
-                              <option value="vehicle">Veículo</option>
-                              <option value="group">Grupo</option>
-                            </select>
-                          </label>
-                        )}
-                        <label>
-                          {alertRuleTargetType === "vehicle" ? "Veículo" : "Grupo"}
-                          <select
-                            value={alertRuleTargetId}
-                            onChange={(event) => {
-                              const targetId = event.target.value;
-                              setAlertRuleTargetId(targetId);
-                              if (alertRuleTargetType === "vehicle") {
-                                const target = alertRuleEditableVehicles.find(
-                                  (device) => String(device.id) === targetId,
-                                );
-                                setAlertRuleValue(
-                                  target?.speedLimitKmh == null
-                                    ? ""
-                                    : String(target.speedLimitKmh),
-                                );
-                              } else {
-                                const target = alertRuleEditableGroups.find(
-                                  (group) => group.id === targetId,
-                                );
-                                setAlertRuleValue(
-                                  target?.speed_limit_kmh == null
-                                    ? ""
-                                    : String(target.speed_limit_kmh),
-                                );
-                              }
-                            }}
-                            required
-                          >
-                            {alertRuleTargetType === "vehicle"
-                              ? alertRuleEditableVehicles.map((device) => (
-                                  <option key={device.id} value={String(device.id)}>
-                                    {device.plate || device.name}
-                                  </option>
-                                ))
-                              : alertRuleEditableGroups.map((group) => (
-                                  <option key={group.id} value={group.id}>
-                                    {group.name}
-                                  </option>
-                                ))}
-                          </select>
-                        </label>
-                        <label>
-                          Limite de velocidade (km/h)
-                          <input
-                            type="number"
-                            min={1}
-                            max={300}
-                            step={1}
-                            inputMode="numeric"
-                            value={alertRuleValue}
-                            onChange={(event) => setAlertRuleValue(event.target.value)}
-                            aria-label="Limite de velocidade em km/h"
-                            required
-                          />
-                          <span className="section-note">Inteiro de 1 a 300 km/h.</span>
-                        </label>
-                        <div className="vehicle-form-actions">
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            disabled={alertRuleSaving}
-                            onClick={() => setAlertRuleFormOpen(false)}
-                          >
-                            Cancelar
-                          </button>
-                          <button
-                            type="submit"
-                            className="primary-button"
-                            disabled={alertRuleSaving || !alertRuleTargetId}
-                          >
-                            {alertRuleSaving ? "A guardar…" : "Guardar regra"}
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            disabled={
-                              alertRuleSaving ||
-                              !alertRuleTargetId ||
-                              alertRuleValue.trim() === ""
-                            }
-                            onClick={() => void saveSpeedLimitRule(true)}
-                          >
-                            Remover limite
-                          </button>
-                        </div>
-                      </form>
-                    ) : alertRuleEditableVehicles.length === 0 &&
-                      alertRuleEditableGroups.length === 0 ? (
-                      <p className="alert-rule-permission-note">
-                        Sem permissões para criar ou editar limites de velocidade.
-                      </p>
-                    ) : null}
-                  </section>
-                  <section className="alert-rule-list-section">
-                    <div className="alert-rule-heading">
-                      <div>
-                        <p className="eyebrow">REGRAS ACTIVAS</p>
-                        <h2>Limites configurados</h2>
-                      </div>
-                    </div>
-                    {groupsLoading ? (
-                      <p className="section-note" role="status">A carregar grupos…</p>
-                    ) : configuredSpeedLimitRules.length === 0 ? (
-                      <EmptyState
-                        compact
-                        icon={<CircleGauge size={24} />}
-                        title="Nenhuma regra configurada"
-                        description="Os limites explícitos por veículo ou grupo aparecerão aqui."
-                      />
-                    ) : (
-                      <div className="alert-rule-list">
-                        {configuredSpeedLimitRules.map((rule) => (
-                          <article className="alert-rule-item" key={rule.id}>
-                            <div>
-                              <strong>{rule.label}</strong>
-                              <span>{rule.targetType === "vehicle" ? "Veículo" : "Grupo"}</span>
-                            </div>
-                            <b>{rule.limitKmh} km/h</b>
-                            {rule.canEdit && (
-                              <button
-                                type="button"
-                                className="secondary-button"
-                                onClick={() => openAlertRuleEditor(
-                                  rule.targetType,
-                                  rule.targetId,
-                                  rule.limitKmh,
-                                )}
-                              >
-                                Editar
-                              </button>
-                            )}
-                          </article>
-                        ))}
-                      </div>
-                    )}
-                  </section>
                 </div>
               )}
             </div>
@@ -7862,7 +8420,7 @@ export default function Dashboard() {
                     )}
                   </div>
                 )}
-              {canManageUsers() && (
+              {hasAccess("users.manage") && (
                 <div className="section-tabs users-subtabs" role="tablist" aria-label="Gestão de utilizadores">
                   <button
                     type="button"
@@ -7873,7 +8431,7 @@ export default function Dashboard() {
                   >
                     Utilizadores
                   </button>
-                  <button
+                  {(accessRoleCode === "developer" || accessRoleCode === "owner") && <button
                     type="button"
                     role="tab"
                     aria-selected={usersActiveTab === "organizations"}
@@ -7881,10 +8439,10 @@ export default function Dashboard() {
                     onClick={() => setUsersActiveTab("organizations")}
                   >
                     Organizações
-                  </button>
+                  </button>}
                 </div>
               )}
-              {canManageUsers() && (
+              {hasAccess("users.manage") && (
                 <div className="users-toolbar">
                   <div>
                     <strong>
@@ -7898,41 +8456,19 @@ export default function Dashboard() {
                   </div>
                 </div>
               )}
-              {canManageUsers() && usersActiveTab === "users" && (
-                <div className="section-tabs user-status-tabs" role="tablist" aria-label="Estado das contas">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={userStatusTab === "active"}
-                    className={userStatusTab === "active" ? "active" : ""}
-                    onClick={() => setUserStatusTab("active")}
-                  >
-                    Ativos ({activeFleetUserCount})
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={userStatusTab === "blocked"}
-                    className={userStatusTab === "blocked" ? "active" : ""}
-                    onClick={() => setUserStatusTab("blocked")}
-                  >
-                    Bloqueados ({blockedFleetUserCount})
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={userStatusTab === "deleted"}
-                    className={userStatusTab === "deleted" ? "active" : ""}
-                    onClick={() => setUserStatusTab("deleted")}
-                  >
-                    Eliminados ({deletedFleetUserCount})
-                  </button>
-                </div>
-              )}
-              {canManageUsers() && usersActiveTab === "organizations" && (
+              {hasAccess("users.manage") && usersActiveTab === "organizations" && (
                 <div className="organization-group-layout">
                   <div className="organizations-list">
                     <strong>Organizações</strong>
+                    <div className="section-tabs user-status-tabs" role="tablist" aria-label="Estado das organizações">
+                      {([["active", "Ativas"], ["suspended", "Suspensas"]] as const).map(([status, label]) => (
+                        <button key={status} type="button" role="tab" aria-selected={organizationStatusTab === status}
+                          className={organizationStatusTab === status ? "active" : ""}
+                          onClick={() => setOrganizationStatusTab(status)}>
+                          {label} ({organizations.filter((organization) => organization.status === status).length})
+                        </button>
+                      ))}
+                    </div>
                     {organizationsLoadError ? (
                       <EmptyState
                         compact
@@ -7949,13 +8485,15 @@ export default function Dashboard() {
                           </button>
                         )}
                       />
-                    ) : organizations.length === 0 ? (
+                    ) : organizations.filter((organization) => organization.status === organizationStatusTab).length === 0 ? (
                       <EmptyState
                         compact
                         icon={<Users size={24} />}
-                        title="Sem organizações"
-                        description="Ainda não existem organizações para apresentar."
-                        action={canManageUsers() ? (
+                        title={organizationStatusTab === "active" ? "Sem organizações ativas" : "Sem organizações suspensas"}
+                        description={organizationStatusTab === "active"
+                          ? "Não existem organizações ativas para apresentar."
+                          : "Não existem organizações suspensas para apresentar."}
+                        action={organizationStatusTab === "active" && accessRoleCode === "developer" && hasAccess("users.manage") ? (
                           <button
                             type="button"
                             className="secondary-button"
@@ -7965,7 +8503,7 @@ export default function Dashboard() {
                           </button>
                         ) : undefined}
                       />
-                    ) : organizations.map((organization) => (
+                    ) : organizations.filter((organization) => organization.status === organizationStatusTab).map((organization) => (
                       <article key={organization.id}>
                         <strong>{organization.name}</strong>
                         <span>
@@ -7977,24 +8515,17 @@ export default function Dashboard() {
                                 ? "Cliente individual"
                                 : "Cliente empresa"}
                           {" · "}
-                          {organization.archived_at
-                            ? "Arquivada"
-                            : organization.status === "active"
-                              ? "Activa"
-                              : "Suspensa"}
+                          {organization.status === "active" ? "Activa" : "Suspensa"}
                           {" · Plano "}
                           {organization.planCode || "não atribuído"}
                         </span>
                         {accessRoleCode === "developer" && (
+                          <>
                           <label>
                             Plano
                             <select
                               value={organization.planId || ""}
-                              disabled={
-                                Boolean(organization.archived_at) ||
-                                planOptionsLoading ||
-                                Boolean(planOptionsError)
-                              }
+                              disabled={planOptionsLoading || Boolean(planOptionsError)}
                               onChange={(event) =>
                                 void changeOrganizationPlan(organization, event.target.value)
                               }
@@ -8011,65 +8542,47 @@ export default function Dashboard() {
                               ))}
                             </select>
                           </label>
-                        )}
-                        {(accessRoleCode === "developer" ||
-                          (accessRoleCode === "owner" &&
-                            organization.id !== accessOrganizationId)) && (
-                          <button
-                            type="button"
-                            className="account-action-button"
-                            disabled={organizationActionId === organization.id}
-                            onClick={() => void changeOrganizationArchiveState(organization)}
-                          >
-                            {organizationActionId === organization.id
-                              ? organization.archived_at
-                                ? "A restaurar…"
-                                : "A arquivar…"
-                              : organization.archived_at
-                                ? "Restaurar"
-                                : "Arquivar"}
-                          </button>
+                          <div className="organization-actions">
+                            <button type="button" className="secondary-button"
+                              disabled={organizationStatusSavingId !== null}
+                              onClick={() => void changeOrganizationStatus(organization)}>
+                              {organization.status === "active" ? "Suspender" : "Restaurar"}
+                            </button>
+                          </div>
+                          </>
                         )}
                       </article>
                     ))}
                   </div>
                 </div>
               )}
+              {usersActiveTab === "users" && (
+                <div className="section-tabs user-status-tabs" role="tablist" aria-label="Estado dos utilizadores">
+                  {([
+                    ["active", "Ativos"],
+                    ["disabled", "Desativados"],
+                    ["deleted", "Removidos"],
+                  ] as const).map(([status, label]) => (
+                    <button key={status} type="button" role="tab" aria-selected={userStatusTab === status}
+                      className={userStatusTab === status ? "active" : ""}
+                      onClick={() => setUserStatusTab(status)}>
+                      {label} ({fleetUsers.filter((user) => userLifecycleStatus(user) === status).length})
+                    </button>
+                  ))}
+                </div>
+              )}
               {usersActiveTab === "users" && (usersLoading ? (
                 <div className="section-placeholder"><p>Carregando utilizadores…</p></div>
               ) : usersLoadError ? (
-                <EmptyState
-                  icon={<Users size={28} />}
-                  title="Não foi possível carregar utilizadores"
+                <EmptyState icon={<Users size={28} />} title="Não foi possível carregar utilizadores"
                   description={usersLoadError}
-                  action={(
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => setOrganizationRefreshVersion((version) => version + 1)}
-                    >
-                      Tentar novamente
-                    </button>
-                  )}
-                />
-              ) : usersForStatus.length === 0 ? (
+                  action={<button type="button" className="secondary-button" onClick={() => setUsersRefreshVersion((version) => version + 1)}>Tentar novamente</button>} />
+              ) : fleetUsers.filter((user) => userLifecycleStatus(user) === userStatusTab).length === 0 ? (
                 <EmptyState
                   icon={<Users size={28} />}
-                  title={
-                    userStatusTab === "deleted"
-                      ? "Sem contas eliminadas"
-                      : userStatusTab === "blocked"
-                        ? "Sem contas bloqueadas"
-                        : "Sem utilizadores ativos"
-                  }
-                  description={
-                    userStatusTab === "deleted"
-                      ? "As contas eliminadas logicamente aparecerão aqui."
-                      : userStatusTab === "blocked"
-                        ? "As contas bloqueadas aparecerão aqui até serem desbloqueadas."
-                        : "Ainda não existem contas ativas para apresentar."
-                  }
-                  action={canManageUsers() && userStatusTab === "active" ? (
+                  title="Sem utilizadores"
+                  description="Não existem contas neste estado."
+                  action={hasAccess("users.manage") && (accessRoleCode === "developer" || accessRoleCode === "owner") ? (
                     <button
                       type="button"
                       className="primary-button"
@@ -8081,131 +8594,87 @@ export default function Dashboard() {
                 />
               ) : (
                 <div className="user-list">
-                  {usersForStatus.map((user) => (
+                  {fleetUsers.filter((user) => userLifecycleStatus(user) === userStatusTab).map((user) => (
                     <article className="user-card" key={user.id}>
-                      <button
-                        type="button"
-                        className="user-avatar user-overview-avatar"
-                        aria-label={`Abrir overview de ${user.displayName || user.email || "utilizador"}`}
-                        onClick={() => openUserOverview(user)}
-                      >
+                      <div className="user-avatar">
                         {(user.displayName || user.email || "U").charAt(0).toUpperCase()}
-                      </button>
+                      </div>
                       <div className="user-main">
-                        <button
-                          type="button"
-                          className="user-overview-name"
-                          onClick={() => openUserOverview(user)}
-                        >
-                          {user.displayName || user.email || "Utilizador"}
-                        </button>
+                        <strong>{user.displayName || user.email || "Utilizador"}</strong>
                         <span>{user.email || "Email indisponível"}</span>
+                        {userStatusTab === "disabled" && (
+                          <span>{user.blockedUntil ? `Até ${formatReportDateTime(user.blockedUntil)}` : "Tempo indeterminado"}</span>
+                        )}
+                        {userStatusTab === "deleted" && (
+                          <span>Eliminado: {user.deletedAt ? formatReportDateTime(user.deletedAt) : "—"} · Motivo: {user.deletionReason || "—"}</span>
+                        )}
+                        {user.deletionRequestPending && <span className="user-pending-request">Pedido de eliminação pendente</span>}
                       </div>
                       <span className="user-role">{getRoleLabel(user.role)}</span>
                       <span className="user-device-count">
-                        {user.role === "developer"
-                          ? "Global"
-                          : user.role === "owner"
-                            ? "Organização + descendentes"
-                            : `${user.deviceIds.length} veículo${user.deviceIds.length === 1 ? "" : "s"}`}
+                        {user.role === "developer" || user.role === "owner"
+                          ? "Frota completa"
+                          : `${user.deviceIds.length} veículo${user.deviceIds.length === 1 ? "" : "s"}`}
                       </span>
-                      <span className={`user-state${user.deletedAt ? " deleted" : user.disabled ? " disabled" : ""}`}>
-                        <span>{user.deletedAt ? "Eliminado" : user.disabled ? "Bloqueado" : "Ativo"}</span>
-                        {user.disabled && !user.deletedAt && (
-                          <small>
-                            {user.blockedUntil
-                              ? `Até ${new Date(user.blockedUntil).toLocaleString("pt-PT")}`
-                              : "Indeterminado"}
-                          </small>
-                        )}
+                      <span className={userStatusTab === "active" ? "user-state" : "user-state disabled"}>
+                        {userStatusTab === "active" ? "Ativo" : userStatusTab === "disabled" ? "Desativado" : "Removido"}
                       </span>
-                      {canManageUsers() && (
-                        <div className="user-actions">
-                          <button type="button" onClick={() => openUserOverview(user)}>
-                            Overview
-                          </button>
-                          {userStatusTab !== "deleted" && (
-                            <>
-                              <button
-                                type="button"
-                                className="edit-user-button"
-                                onClick={() => {
-                                  setUserEditError("");
-                                  setUserPermissionsError("");
-                                  setUserEditTab("user");
-                                  setEditingUser(user);
-                                }}
-                              >
-                                Editar
-                              </button>
-                              {user.role !== "developer" && (
-                                userStatusTab === "blocked" ? (
-                                  <button
-                                    type="button"
-                                    className="account-action-button"
-                                    disabled={accountActionUserId === user.id}
-                                    onClick={() => void unblockUser(user)}
-                                  >
-                                    {accountActionUserId === user.id ? "A desbloquear…" : "Desbloquear"}
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="account-action-button"
-                                    onClick={() => {
-                                      setBlockDurationDays("7");
-                                      setBlockIndefinite(false);
-                                      setAccountLifecycleError("");
-                                      setAccountLifecycleDialog({ action: "block", user });
-                                    }}
-                                  >
-                                    Bloquear
-                                  </button>
-                                )
-                              )}
-                              {user.role !== "developer" && (
-                                <button
-                                  type="button"
-                                  className="account-action-button danger"
-                                  onClick={() => {
-                                    if (accessRoleCode !== "developer") {
-                                      showFeedback(
-                                        "error",
-                                        "A eliminação de contas é reservada ao Programador. Contacte o Programador.",
-                                      );
-                                      return;
-                                    }
-                                    setDeletionReason("");
-                                    setAccountLifecycleError("");
-                                    setAccountLifecycleDialog({ action: "delete", user });
-                                  }}
-                                >
-                                  Eliminar
-                                </button>
-                              )}
-                            </>
-                          )}
-                          {userStatusTab === "deleted" && user.role !== "developer" && (
+                      {hasAccess("users.manage") && (
+                        <div className="user-card-actions">
+                          {(accessRoleCode === "developer" || accessRoleCode === "owner") &&
+                            effectivePermissions.includes("users.manage") && !accessBlockedReason && (
                             <button
                               type="button"
-                              className="account-action-button"
-                              disabled={accountActionUserId === user.id}
-                              onClick={() => void restoreUser(user)}
+                              className="edit-user-button"
+                              onClick={(event) => {
+                                overviewUserTriggerRef.current = event.currentTarget;
+                                setOverviewUserId(user.id);
+                              }}
                             >
-                              {accessRoleCode !== "developer"
-                                ? "Contactar Programador"
-                                : accountActionUserId === user.id
-                                  ? "A restaurar…"
-                                  : "Restaurar"}
+                              Ver ficha
                             </button>
                           )}
+                          {(accessRoleCode === "developer" || accessRoleCode === "owner") && userStatusTab !== "deleted" && <button
+                            type="button"
+                            className="edit-user-button"
+                            onClick={() => {
+                              setUserEditError("");
+                              setUserPermissionsError("");
+                              setUserEditTab("user");
+                              setEditingUser(user);
+                            }}
+                          >
+                            Editar
+                          </button>}
+                          {canManageUserLifecycle(user) && userStatusTab === "active" && (
+                            <button type="button" className="edit-user-button" disabled={lifecycleSaving} onClick={() => {
+                              setLifecycleError("");
+                              setLifecycleDuration("indefinite");
+                              setLifecycleAction({ action: "block", user });
+                            }}>Desativar</button>
+                          )}
+                          {canManageUserLifecycle(user) && userStatusTab === "disabled" && (
+                            <button type="button" className="edit-user-button" disabled={lifecycleSaving}
+                              onClick={() => void changeUserLifecycle(user, "unblock", {})}>Reativar</button>
+                          )}
+                          {canManageUserLifecycle(user) && userStatusTab !== "deleted" && (
+                            <button type="button" className="edit-user-button"
+                              disabled={lifecycleSaving || (accessRoleCode !== "developer" && user.deletionRequestPending === true)}
+                              onClick={() => {
+                                setLifecycleError("");
+                                setLifecycleAction({ action: "delete", user });
+                              }}>
+                              {accessRoleCode === "developer" ? "Eliminar" : "Solicitar eliminação"}
+                            </button>
+                          )}
+                          {canManageUserLifecycle(user) && userStatusTab === "deleted" && accessRoleCode === "developer" && (
+                            <button type="button" className="edit-user-button" disabled={lifecycleSaving}
+                              onClick={() => {
+                                setLifecycleError("");
+                                setLifecycleAction({ action: "restore", user });
+                              }}>Restaurar</button>
+                          )}
                         </div>
-                      )}
-                      {user.deletedAt && (
-                        <details className="user-deletion-history">
-                          <summary>Ver motivo da eliminação</summary>
-                          <p>{user.deletionReason || "Motivo não registado."}</p>
-                        </details>
                       )}
                     </article>
                   ))}
@@ -8215,9 +8684,16 @@ export default function Dashboard() {
           ) : activeSection === "geofences" ? (
             <div className="geofence-layout">
               {hasAccess("geofences.create") && (
-                <form className="geofence-form" onSubmit={saveGeofence}>
+                <form className="geofence-form" onSubmit={saveGeofence}
+                  onInvalid={(event) => {
+                    const message = formValidationMessage(event);
+                    if (message) setGeofenceFormError(message);
+                  }}
+                  aria-describedby="geofence-form-error"
+                >
+                  <p className="required-legend">* Campos obrigatórios</p>
                   <label>
-                    Nome
+                    Nome *
                     <input name="name" required minLength={2} placeholder="Ex.: Depósito central" />
                   </label>
                   <div className="geofence-mode-switch" role="group" aria-label="Tipo de área">
@@ -8246,7 +8722,7 @@ export default function Dashboard() {
                   </div>
                   <label className="geofence-area-field">
                     <span>
-                      Área
+                      Área *
                       <InfoTip label="Como definir a área">
                         No modo círculo, clique no mapa para marcar o centro e defina o raio. No modo polígono, clique em pelo menos três pontos para desenhar o perímetro; use Desfazer para remover o último ponto.
                       </InfoTip>
@@ -8259,7 +8735,7 @@ export default function Dashboard() {
                   </label>
                   <div className="geofence-vehicle-field">
                     <span>
-                      Veículos
+                      Veículos *
                       <InfoTip label="Atribuição de veículos">
                         A geocerca só gera eventos para os veículos seleccionados.
                       </InfoTip>
@@ -8379,7 +8855,8 @@ export default function Dashboard() {
                     Descrição
                     <input name="description" placeholder="Descrição opcional" />
                   </label>
-                  <button type="submit" className="primary-button" disabled={!geofenceDraftArea}>
+                  <p id="geofence-form-error" className="form-error" role="alert">{geofenceFormError}</p>
+                  <button type="submit" className="primary-button">
                     Criar geocerca
                   </button>
                 </form>
@@ -8393,7 +8870,7 @@ export default function Dashboard() {
                     ? geofenceDraftCenter[1]
                     : geofenceMapCenter?.[1] ?? longitude}
                   name="Mapa de geocercas"
-                  state="parked"
+                  state="static"
                   showVehicleMarker={false}
                   route={geofenceDraftMode === "polygon" ? geofenceDraftPoints : []}
                   draftPoints={geofenceDraftMode === "polygon" ? geofenceDraftPoints : []}
@@ -8660,6 +9137,20 @@ export default function Dashboard() {
             </div>
           ) : activeSection === "settings" && accessRoleCode === "developer" ? (
             <div className="platform-settings-layout">
+              <section className="settings-profile" aria-labelledby="settings-profile-title">
+                <h2 id="settings-profile-title">Meu perfil</h2>
+                {settingsProfileLoading ? <p role="status">A carregar perfil…</p> : settingsProfile ? (
+                  <>
+                    <dl>
+                      <div><dt>Nome</dt><dd>{settingsProfile.displayName?.trim() || "Não informado"}</dd></div>
+                      <div><dt>Email</dt><dd>{settingsProfile.email?.trim() || "Não informado"}</dd></div>
+                      <div><dt>Contacto</dt><dd>{settingsProfile.contact?.trim() || "Não informado"}</dd></div>
+                      <div><dt>WhatsApp</dt><dd>{settingsProfile.whatsapp?.trim() || "Não informado"}</dd></div>
+                    </dl>
+                    {settingsProfile.emailVerificationRequired && <p>Alteração de email a aguardar confirmação.</p>}
+                  </>
+                ) : settingsProfileError ? <p role="alert">{settingsProfileError}</p> : <p role="status">A carregar perfil…</p>}
+              </section>
               <div className="platform-settings-toolbar">
                 <p>
                   Consulta apenas o estado das configurações existentes. Segredos e URLs dos webhooks não são apresentados nem alterados.
@@ -8713,7 +9204,7 @@ export default function Dashboard() {
                 <article className="platform-setting-card">
                   <span className="platform-setting-icon"><Bell size={18} aria-hidden="true" /></span>
                   <div className="platform-setting-copy">
-                    <h2>Email</h2>
+                    <h2>Notificações por email</h2>
                     <p>{platformChannelsMessage || "Apenas verifica se existe configuração no backend; não testa entregas."}</p>
                   </div>
                   <span className={`platform-status-pill ${
@@ -8729,7 +9220,7 @@ export default function Dashboard() {
                 <article className="platform-setting-card">
                   <span className="platform-setting-icon"><Bell size={18} aria-hidden="true" /></span>
                   <div className="platform-setting-copy">
-                    <h2>WhatsApp</h2>
+                    <h2>Notificações por WhatsApp</h2>
                     <p>{platformChannelsMessage || "Apenas verifica se existe configuração no backend; não testa entregas."}</p>
                   </div>
                   <span className={`platform-status-pill ${
@@ -8787,15 +9278,22 @@ export default function Dashboard() {
                         ? "Sem posições GPS válidas"
                         : "Sem veículos disponíveis"}
                   </p>
-                  <h2>{selectedDevice?.plate || selectedDevice?.name || "Mapa da frota"}</h2>
+                  <h2>Mapa da frota</h2>
                 </div>
                 <span
                   className={`status ${selectedDevice
-                    ? selectedVehicleDisplayState
+                    ? getVehicleDisplayState(selectedPosition, selectedDevice)
                     : "unknown"}`}
                 >
+                  {getVehicleStateIcon(
+                    selectedDevice
+                      ? getVehicleDisplayState(selectedPosition, selectedDevice)
+                      : "unknown",
+                  )}
                   {selectedDevice
-                    ? getVehicleDisplayStateLabel(selectedVehicleDisplayState)
+                    ? getVehicleDisplayStateLabel(
+                        getVehicleDisplayState(selectedPosition, selectedDevice),
+                      )
                     : "Sem veículos"}
                 </span>
               </div>
@@ -8813,7 +9311,13 @@ export default function Dashboard() {
                   }
                   name={selectedDevice?.name || "Veículo"}
                   course={selectedPosition?.course}
-                  state={selectedVehicleDisplayState}
+                  state={
+                    selectedPositionStatus === "moving"
+                      ? "moving"
+                      : selectedPositionStatus === "stationary"
+                        ? "static"
+                        : "offline"
+                  }
                   followPosition={false}
                   vehicles={mapMarkerVehicles}
                   focusDeviceId={selectedDevice?.id}
@@ -8857,13 +9361,25 @@ export default function Dashboard() {
                     aria-label="Pesquisar veículos no mapa"
                   />
                 </label>
-                <select
+                <div className={`state-filter-control ${vehicleStateFilter !== "all" ? vehicleStateFilter : ""}`}>
+                  {getVehicleStateIcon(vehicleStateFilter)}
+                  <select
                   value={vehicleStateFilter}
-                  onChange={(event) =>
-                    setVehicleStateFilter(
-                      event.target.value as typeof vehicleStateFilter,
-                    )
-                  }
+                  onChange={(event) => {
+                    const state = event.target.value;
+                    if (state !== "all" && !isDashboardVehicleState(state)) {
+                      return;
+                    }
+                    setVehicleStateFilter(state);
+                    replaceDashboardLocation({
+                      section: "map",
+                      ...(state !== "all" ? { state } : {}),
+                      ...(mapGroupFilter !== "all" &&
+                        hasAccess("groups.view")
+                        ? { groupId: mapGroupFilter }
+                        : {}),
+                    });
+                  }}
                   aria-label="Filtrar veículos por estado"
                 >
                   <option value="all">Todos os estados</option>
@@ -8871,11 +9387,22 @@ export default function Dashboard() {
                   <option value="parked">Parado</option>
                   <option value="idle">Ocioso</option>
                   <option value="offline">Offline / sem dados actuais</option>
-                </select>
+                  </select>
+                </div>
                 {hasAccess("groups.view") && vehicleGroups.length > 0 && (
                   <select
                     value={mapGroupFilter}
-                    onChange={(event) => setMapGroupFilter(event.target.value)}
+                    onChange={(event) => {
+                      const groupId = event.target.value;
+                      setMapGroupFilter(groupId);
+                      replaceDashboardLocation({
+                        section: "map",
+                        ...(vehicleStateFilter !== "all"
+                          ? { state: vehicleStateFilter }
+                          : {}),
+                        ...(groupId !== "all" ? { groupId } : {}),
+                      });
+                    }}
                     aria-label="Filtrar veículos por grupo"
                   >
                     <option value="all">Todos os grupos</option>
@@ -8916,8 +9443,8 @@ export default function Dashboard() {
                     )}
                     {section.devices.map((device) => {
                     const position = positionsByDevice.get(device.id);
-                    const state = getVehicleDisplayState(position, device.status);
-                    const positionTime = position?.fixTime || device.lastUpdate;
+                    const state = getVehicleDisplayState(position, device);
+                    const positionTime = position?.fixTime || position?.deviceTime || undefined;
                     const deviceSpeedKmh = state !== "stale" &&
                         state !== "offline" && state !== "unknown" &&
                         position &&
@@ -8944,12 +9471,15 @@ export default function Dashboard() {
                           </span>
                           <span className="device-card-copy">
                             <strong>{device.name}</strong>
+                            {selectedDevice?.id === device.id && <span className="device-selected-label">Selecionado</span>}
                             <span className={!device.plate ? "no-plate" : ""}>
                               {device.plate || "Sem matrícula"}
                             </span>
                             <span className={`device-state-label ${state}`}>
-                              <i aria-hidden="true" />
-                              {getVehicleDisplayStateLabel(state)}
+                              {getVehicleStateIcon(state)}
+                              {state === "stale"
+                                ? "Sem estado actual"
+                                : getVehicleDisplayStateLabel(state)}
                             </span>
                           </span>
                           <span className="device-speed">
@@ -9020,16 +9550,6 @@ export default function Dashboard() {
                     option.value === (viewingVehicle.vehicleType || viewingVehicle.category),
                   )?.label || "—",
                 }}
-                speedLimitKmh={profileSpeedLimitKmh}
-                speedLimitSource={profileSpeedLimitSource}
-                onManageSpeedLimit={
-                  profileShowAlerts &&
-                  (hasAccess("vehicles.edit") || (
-                    Boolean(profileGroup) && hasAccess("groups.edit")
-                  ))
-                    ? () => openAlertRuleForDevice(viewingVehicle)
-                    : undefined
-                }
                 sensitiveFields={[
                   ...(accessRoleCode === "developer" && hasAccess("sensitive.imei")
                     ? [{
@@ -9059,6 +9579,8 @@ export default function Dashboard() {
                   warning: profilePositionWarning,
                 }}
                 stateLabel={getVehicleDisplayStateLabel(profileVehicleState)}
+                state={profileVehicleState}
+                stateIcon={getVehicleStateIcon(profileVehicleState)}
                 trips={profileTrips}
                 tripsLoading={tripsLoading}
                 tripsError={tripsLoadError}
@@ -9138,6 +9660,22 @@ export default function Dashboard() {
           </div>
         </Drawer>
       )}
+      {overviewUserId && activeSection === "users" &&
+        (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+        effectivePermissions.includes("users.manage") && !accessBlockedReason && (
+          <UserOverview
+            key={overviewUserId}
+            userId={overviewUserId}
+            onClose={() => {
+              setOverviewUserId(null);
+              overviewUserTriggerRef.current?.focus();
+            }}
+            roleLabel={getRoleLabel}
+            actionLabel={getAuditActionLabel}
+            entityLabel={getAuditEntityLabel}
+            formatDate={formatReportDateTime}
+          />
+        )}
       {vehicleFormOpen && (
         <Drawer
           open={vehicleFormOpen}
@@ -9146,7 +9684,13 @@ export default function Dashboard() {
           closeLabel="Fechar formulário"
           onClose={() => setVehicleFormOpen(false)}
         >
-            <form className="vehicle-form" onSubmit={saveVehicle}>
+            <form className="vehicle-form" onSubmit={saveVehicle} aria-describedby="vehicle-create-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setVehicleFormError(message);
+              }}
+            >
+              <p className="required-legend">* Campos obrigatórios</p>
               <label>Nome*<input name="name" required minLength={2} placeholder="Ex.: Veículo executivo" /></label>
               <label>Matrícula*<input name="plate" required maxLength={30} placeholder="Ex.: BAA-123-MC" /></label>
               <label>Marca<input name="brand" placeholder="Ex.: Toyota" /></label>
@@ -9160,20 +9704,15 @@ export default function Dashboard() {
                 Organização responsável
                 <select name="organizationId" defaultValue="">
                   <option value="">Não atribuída</option>
-                  {organizations
-                    .filter((organization) => !organization.archived_at)
-                    .map((organization) => (
+                  {organizations.map((organization) => (
                     <option key={organization.id} value={organization.id}>{organization.name}</option>
                   ))}
                 </select>
               </label>
               <label>Chassis<input name="chassis" maxLength={100} /></label>
               <label>SIM / telefone<input name="simPhone" maxLength={50} /></label>
-              <p className="section-note vehicle-alert-settings-note">
-                Os limites e regras de velocidade são geridos na aba Alertas após o cadastro.
-              </p>
               <label className="vehicle-photo-field">Foto (URL opcional)<input name="photoUrl" type="url" placeholder="https://..." /></label>
-              {vehicleFormError && <p className="form-error">{vehicleFormError}</p>}
+              <p id="vehicle-create-error" className="form-error" role="alert">{vehicleFormError}</p>
               <div className="vehicle-form-actions">
                 <button type="button" className="secondary-button" onClick={() => setVehicleFormOpen(false)}>Cancelar</button>
                 <button type="submit" className="primary-button" disabled={vehicleFormSaving}>
@@ -9191,8 +9730,14 @@ export default function Dashboard() {
           closeLabel="Fechar edição"
           onClose={() => setEditingVehicle(null)}
         >
-            <form className="vehicle-form" onSubmit={updateVehicle}>
-              <label>Nome*<input name="name" required defaultValue={editingVehicle.name} /></label>
+            <form className="vehicle-form" onSubmit={updateVehicle} aria-describedby="vehicle-edit-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setVehicleEditError(message);
+              }}
+            >
+              <p className="required-legend">* Campos obrigatórios</p>
+              <label>Nome*<input name="name" required minLength={2} defaultValue={editingVehicle.name} /></label>
               <label>Matrícula*<input name="plate" required maxLength={30} defaultValue={editingVehicle.plate || ""} /></label>
               <label>Marca<input name="brand" defaultValue={editingVehicle.brand || ""} /></label>
               <label>Modelo<input name="model" defaultValue={editingVehicle.model || ""} /></label>
@@ -9214,27 +9759,8 @@ export default function Dashboard() {
               )}
               <label>Cliente / proprietário<input name="ownerName" defaultValue={editingVehicle.ownerName || ""} /></label>
               <label>Cor<input name="color" defaultValue={editingVehicle.color || ""} /></label>
-              {hasAccess("alerts.view") && (
-                <section className="vehicle-alert-settings-note" aria-label="Alertas do veículo">
-                  <div>
-                    <strong>Alertas</strong>
-                    <span>
-                      {editingVehicleSpeedRule || "Sem alertas configurados"}
-                    </span>
-                  </div>
-                  {(hasAccess("vehicles.edit") || hasAccess("groups.edit")) && (
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => openAlertRuleForDevice(editingVehicle)}
-                    >
-                      Gerir alertas deste veículo
-                    </button>
-                  )}
-                </section>
-              )}
               <label className="vehicle-photo-field">Foto (URL opcional)<input name="photoUrl" type="url" defaultValue={editingVehicle.photoUrl || ""} /></label>
-              {vehicleEditError && <p className="form-error">{vehicleEditError}</p>}
+              <p id="vehicle-edit-error" className="form-error" role="alert">{vehicleEditError}</p>
               <div className="vehicle-form-actions">
                 <button type="button" className="secondary-button" onClick={() => setEditingVehicle(null)}>
                   Cancelar
@@ -9246,92 +9772,51 @@ export default function Dashboard() {
             </form>
         </Drawer>
       )}
-      {userOverviewTarget && (
-        <Drawer
-          open
-          eyebrow="GESTÃO DE ACESSOS"
-          title={`Overview de ${userOverviewTarget.displayName || userOverviewTarget.email || "utilizador"}`}
-          closeLabel="Fechar overview do utilizador"
-          className="user-overview-drawer"
-          onClose={() => setUserOverviewTarget(null)}
-        >
-          <div className="user-overview-content">
-            <section>
-              <h3>Perfil</h3>
-              <dl className="user-overview-fields">
-                <div>
-                  <dt>Nome</dt>
-                  <dd>{userOverviewTarget.displayName || "Não configurado"}</dd>
-                </div>
-                <div>
-                  <dt>Email</dt>
-                  <dd>{userOverviewTarget.email || "Email indisponível"}</dd>
-                </div>
-                <div>
-                  <dt>Contacto</dt>
-                  <dd>{userOverviewTarget.contact || "Não configurado"}</dd>
-                </div>
-                <div>
-                  <dt>Papel</dt>
-                  <dd>{getRoleLabel(userOverviewTarget.role)}</dd>
-                </div>
-              </dl>
-            </section>
-            <section>
-              <h3>Veículos atribuídos</h3>
-              {devices.filter((device) =>
-                userOverviewTarget.deviceIds.includes(device.id),
-              ).length > 0 ? (
-                <ul className="user-overview-list">
-                  {devices
-                    .filter((device) => userOverviewTarget.deviceIds.includes(device.id))
-                    .map((device) => (
-                      <li key={device.id}>
-                        {hasAccess("vehicles.view") ? (
-                          <button
-                            type="button"
-                            onClick={() => openVehicleFromUserOverview(device)}
-                          >
-                            {device.plate || device.name}
-                          </button>
-                        ) : (
-                          <span>{device.plate || device.name}</span>
-                        )}
-                      </li>
-                    ))}
-                </ul>
-              ) : (
-                <p className="user-overview-empty">Sem veículos atribuídos visíveis.</p>
-              )}
-            </section>
-            <section>
-              <h3>Ações recentes</h3>
-              {!userOverviewCanViewAudit ? (
-                <p className="user-overview-empty">
-                  Sem permissão para consultar ações recentes.
-                </p>
-              ) : userOverviewAuditLoading ? (
-                <p className="user-overview-empty" role="status">A carregar ações…</p>
-              ) : userOverviewAuditError ? (
-                <p className="user-overview-empty error" role="alert">
-                  {userOverviewAuditError}
-                </p>
-              ) : userOverviewAuditEntries.length === 0 ? (
-                <p className="user-overview-empty">Ainda não há ações registadas.</p>
-              ) : (
-                <ul className="user-overview-list">
-                  {userOverviewAuditEntries.map((entry) => (
-                    <li key={entry.id}>
-                      <strong>{getAuditActionLabel(entry.action)}</strong>
-                      <span>
-                        {getAuditEntityLabel(entry.entity_type)} · {formatRelativeTime(entry.created_at)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          </div>
+      {lifecycleAction && (
+        <Drawer open eyebrow="GESTÃO DE ACESSOS"
+          title={lifecycleAction.action === "block" ? "Desativar utilizador"
+            : lifecycleAction.action === "restore" ? "Restaurar utilizador"
+              : accessRoleCode === "developer" ? "Eliminar utilizador" : "Solicitar eliminação"}
+          closeLabel="Fechar ação" closeDisabled={lifecycleSaving}
+          className="user-lifecycle-modal" onClose={() => setLifecycleAction(null)}>
+          <form className="vehicle-form" onSubmit={(event) => void submitUserLifecycle(event)}
+            aria-describedby="user-lifecycle-error"
+            onInvalid={(event) => {
+              const message = formValidationMessage(event);
+              if (message) setLifecycleError(message);
+            }}>
+            <p className="required-legend">* Campos obrigatórios</p>
+            <p>Utilizador: {lifecycleAction.user.displayName || lifecycleAction.user.email || lifecycleAction.user.id}</p>
+            {lifecycleAction.action === "block" ? (
+              <>
+                <fieldset className="lifecycle-duration">
+                  <legend>Duração da desativação</legend>
+                  <label><input type="radio" name="duration" checked={lifecycleDuration === "temporary"}
+                    onChange={() => setLifecycleDuration("temporary")} /> Tempo determinado</label>
+                  <label><input type="radio" name="duration" checked={lifecycleDuration === "indefinite"}
+                    onChange={() => setLifecycleDuration("indefinite")} /> Tempo indeterminado</label>
+                </fieldset>
+                {lifecycleDuration === "temporary" && (
+                  <label>Data e hora de expiração *
+                    <input type="datetime-local" name="blockedUntil" required />
+                  </label>
+                )}
+              </>
+            ) : (
+              <label>Motivo *
+                <textarea name="reason" required minLength={3} maxLength={500} />
+              </label>
+            )}
+            <p id="user-lifecycle-error" className="form-error" role="alert">{lifecycleError}</p>
+            <div className="vehicle-form-actions">
+              <button type="button" className="secondary-button" disabled={lifecycleSaving} onClick={() => setLifecycleAction(null)}>Cancelar</button>
+              <button type="submit" className="primary-button" disabled={lifecycleSaving}>
+                {lifecycleSaving ? "A guardar…" : lifecycleAction.action === "block" ? "Desativar"
+                  : lifecycleAction.action === "restore" ? "Restaurar"
+                    : accessRoleCode === "developer" ? "Eliminar" : "Solicitar eliminação"}
+              </button>
+            </div>
+          </form>
         </Drawer>
       )}
       {editingUser && (
@@ -9374,15 +9859,21 @@ export default function Dashboard() {
             aria-labelledby="user-edit-tab-user"
             hidden={userEditTab !== "user"}
           >
-            <form className="vehicle-form" onSubmit={updateUser}>
+            <form className="vehicle-form" onSubmit={updateUser} aria-describedby="user-edit-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setUserEditError(message);
+              }}
+            >
+              <p className="required-legend">* Campos obrigatórios</p>
               <label>
-                Nome
-                <input name="displayName" required defaultValue={editingUser.displayName || ""} />
+                Nome *
+                <input name="displayName" required minLength={2} defaultValue={editingUser.displayName || ""} />
               </label>
               <label>
-                Papel
-                <select name="role" defaultValue={editingUser.role}>
-                  <option value="owner">Dono</option>
+                Papel *
+                <select name="role" required defaultValue={editingUser.role}>
+                  <option value="owner">Admin</option>
                   <option value="manager">Gestor</option>
                   <option value="dispatcher">Operador</option>
                   <option value="viewer">Visualizador</option>
@@ -9426,7 +9917,7 @@ export default function Dashboard() {
                 <legend>
                   Veículos atribuídos
                   <InfoTip label="Sobre veículos atribuídos">
-                    Sem veículos selecionados, o utilizador não terá acesso a veículos atribuídos. Dono vê a frota activa da própria organização e das descendentes.
+                    Sem veículos selecionados, o utilizador não terá acesso a veículos. O papel Dono tem acesso à frota completa, independentemente desta seleção.
                   </InfoTip>
                 </legend>
                 {devices.length === 0 ? (
@@ -9450,7 +9941,7 @@ export default function Dashboard() {
                   </div>
                 )}
               </fieldset>
-              {userEditError && <p className="form-error">{userEditError}</p>}
+              <p id="user-edit-error" className="form-error" role="alert">{userEditError}</p>
               <div className="vehicle-form-actions">
                 <button type="button" className="secondary-button" onClick={() => setEditingUser(null)}>
                   Cancelar
@@ -9484,13 +9975,16 @@ export default function Dashboard() {
                     Preset
                     <select name="preset" defaultValue={editingUser.preset || ""}>
                       <option value="">Personalizado</option>
-                      <option value="consulta">Consulta</option>
-                      <option value="operacional">Operacional</option>
-                      <option value="completo">Completo</option>
+                      {permissionPresetOptions.map((preset) => (
+                        <option key={preset.value} value={preset.value}>
+                          {preset.label}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <p className="section-note">
                     Um preset substitui as permissões selecionadas ao guardar. Os limites do plano da organização continuam a prevalecer.
+                    Ao guardar permissões individuais, estas substituem o preset herdado do papel. A API não identifica a origem atual das permissões deste utilizador.
                   </p>
                   <div className="user-device-options">
                     {userPermissionOptions.map(([permission, label]) => (
@@ -9544,7 +10038,7 @@ export default function Dashboard() {
           </section>
         </Drawer>
       )}
-        {organizationCreateOpen && (
+        {organizationCreateOpen && accessRoleCode === "developer" && (
         <Drawer
           open={organizationCreateOpen}
           eyebrow="GESTÃO DE ORGANIZAÇÕES"
@@ -9620,11 +10114,7 @@ export default function Dashboard() {
                       </button>
                     )}
                   </label>
-                ) : (
-                  <p className="user-password-notice organization-plan-notice">
-                    A organização-filha herdará automaticamente o plano da organização-mãe.
-                  </p>
-                )}
+                ) : null}
                 {organizationCreateError && (
                   <p className="form-error">{organizationCreateError}</p>
                 )}
@@ -9657,106 +10147,72 @@ export default function Dashboard() {
           title="Novo utilizador"
           closeLabel="Fechar criação de utilizador"
           className="user-create-modal"
+          closeDisabled={userCreateSaving}
           onClose={() => {
             setUserCreateOpen(false);
             setUserCreateError("");
             setUserCreateDeviceIds([]);
           }}
         >
-          <div className="user-edit-tabs user-create-tabs" role="tablist" aria-label="Secções do novo utilizador">
-            <button
-              type="button"
-              role="tab"
-              id="user-create-tab-user"
-              aria-selected={userCreateTab === "user"}
-              aria-controls="user-create-panel-user"
-              className={userCreateTab === "user" ? "active" : ""}
-              onClick={() => setUserCreateTab("user")}
+            <form className="vehicle-form" onSubmit={createUser} aria-describedby="user-create-error"
+              onInvalid={(event) => {
+                const message = formValidationMessage(event);
+                if (message) setUserCreateError(message);
+              }}
             >
-              Utilizador
-            </button>
-            <button
-              type="button"
-              role="tab"
-              id="user-create-tab-permissions"
-              aria-selected={userCreateTab === "permissions"}
-              aria-controls="user-create-panel-permissions"
-              className={userCreateTab === "permissions" ? "active" : ""}
-              onClick={() => setUserCreateTab("permissions")}
-            >
-              Permissões
-            </button>
-          </div>
-          <form className="vehicle-form user-create-form" onSubmit={createUser}>
-            <section
-              id="user-create-panel-user"
-              className="user-create-panel"
-              role="tabpanel"
-              aria-labelledby="user-create-tab-user"
-              hidden={userCreateTab !== "user"}
-            >
+              <p className="required-legend">* Campos obrigatórios</p>
+              <h3 className="user-create-section-title">Dados da conta</h3>
               <label>
-                Nome
+                Nome *
                 <input name="displayName" required minLength={2} maxLength={100} autoComplete="name" />
               </label>
               <label>
-                Email
+                Email *
                 <input name="email" type="email" required autoComplete="email" />
               </label>
               <label>
-                Papel
+                Papel *
                 <span className="user-role-control">
-                  <select
-                    name="role"
-                    value={userCreateRole}
-                    onChange={(event) => {
-                      const role = event.target.value === "owner" ? "owner" : "manager";
-                      const preset = role === "owner" ? "completo" : "operacional";
-                      setUserCreateRole(role);
-                      setUserCreatePreset(preset);
-                      setUserCreatePlaybackMaxDays(role === "owner" ? 30 : 7);
-                    }}
-                  >
-                    <option value="owner">Dono</option>
+                  <select name="role" required value={userCreateRole} onChange={(event) => {
+                    setUserCreateRole(event.target.value);
+                    setUserCreateDeviceIds([]);
+                  }}>
+                    <option value="owner">Admin</option>
                     <option value="manager">Gestor</option>
+                    <option value="dispatcher">Operador</option>
+                    <option value="viewer">Visualizador</option>
                   </select>
                   <InfoTip label="Sobre os papéis">
-                    O Dono pode criar utilizadores dentro do âmbito da sua organização. O Gestor não cria contas; recebe acesso operacional aos veículos atribuídos.
+                    Admin pode gerir toda a frota. Gestor, operador e visualizador só veem os veículos atribuídos; as permissões são verificadas também no servidor.
                   </InfoTip>
                 </span>
               </label>
-              {(accessRoleCode === "developer" ||
-                (accessRoleCode === "owner" && organizations.length > 1)) && (
+              {accessRoleCode === "developer" && (
                 <label>
-                  Organização
-                  <select name="organizationId" required defaultValue="">
-                    <option value="" disabled>Escolha uma organização</option>
-                    {organizations
-                      .filter((organization) => !organization.archived_at)
-                      .map((organization) => (
-                        <option key={organization.id} value={organization.id}>
-                          {organization.name}
-                        </option>
-                      ))}
+                  Organização {userCreateRole !== "owner" && "*"}
+                  <select name="organizationId" required={userCreateRole !== "owner"} value={userCreateOrganizationId}
+                    onChange={(event) => { setUserCreateOrganizationId(event.target.value); setUserCreateDeviceIds([]); }}>
+                    <option value="">{userCreateRole === "owner" ? "Criar organização automaticamente" : "Escolha uma organização"}</option>
+                    {organizations.map((organization) => (
+                      <option key={organization.id} value={organization.id}>
+                        {organization.name}
+                      </option>
+                    ))}
                   </select>
                 </label>
               )}
-              {accessRoleCode === "developer" &&
-                !organizations.some((organization) => !organization.archived_at) && (
-                  <p className="form-error" role="alert">
-                    Não há organizações activas disponíveis. Crie ou restaure uma antes de criar utilizadores.
-                  </p>
-                )}
-              {accessRoleCode === "owner" &&
-                !organizations.some((organization) =>
-                  organization.id === accessOrganizationId && !organization.archived_at
-                ) && (
-                  <p className="form-error" role="alert">
-                    A sua conta não está associada a uma organização activa. Contacte o Programador.
-                  </p>
-                )}
+              {accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId && (
+                <label>Plano ativo *
+                  <select name="planId" required defaultValue="" disabled={planOptionsLoading || Boolean(planOptionsError) || !activePlanOptions.length}>
+                    <option value="" disabled>{planOptionsLoading ? "A carregar planos…" : planOptionsError ? "Planos indisponíveis" : "Escolha um plano ativo"}</option>
+                    {activePlanOptions.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}</option>)}
+                  </select>
+                  <span>A organização será criada automaticamente com o nome do Admin. Atribua veículos depois da criação.</span>
+                  {planOptionsError && <button type="button" className="inline-retry-button" onClick={() => setPlanOptionsRefreshVersion((version) => version + 1)}>Tentar novamente</button>}
+                </label>
+              )}
               <label>
-                Senha inicial
+                Senha inicial *
                 <input
                   name="password"
                   type="password"
@@ -9767,7 +10223,7 @@ export default function Dashboard() {
                 />
               </label>
               <label>
-                Confirmar senha
+                Confirmar senha *
                 <input
                   name="passwordConfirmation"
                   type="password"
@@ -9777,84 +10233,12 @@ export default function Dashboard() {
                   autoComplete="new-password"
                 />
               </label>
-            </section>
-            <section
-              id="user-create-panel-permissions"
-              className="user-create-panel"
-              role="tabpanel"
-              aria-labelledby="user-create-tab-permissions"
-              hidden={userCreateTab !== "permissions"}
-            >
-              <fieldset className="user-device-picker">
-                <legend>Preset e permissões</legend>
-                <label>
-                  Preset
-                  <select
-                    name="preset"
-                    value={userCreatePreset}
-                    onChange={(event) => {
-                      const preset = event.target.value;
-                      setUserCreatePreset(preset);
-                      setUserCreatePlaybackMaxDays(
-                        preset === "completo" ? 30 : preset === "operacional" ? 7 : 0,
-                      );
-                    }}
-                  >
-                    <option value="">Personalizado</option>
-                    <option value="consulta">Consulta</option>
-                    <option value="operacional">Operacional</option>
-                    {userCreateRole === "owner" && <option value="completo">Completo</option>}
-                  </select>
-                </label>
-                <p className="section-note">
-                  O preset define as permissões gerais; em Personalizado, escolha-as manualmente. O plano da organização continua a prevalecer.
-                </p>
-                <div className="user-device-options">
-                  {userPermissionOptions.map(([permission, label]) => (
-                    <label className="user-device-option" key={permission}>
-                      <input
-                        type="checkbox"
-                        name="permissions"
-                        value={permission}
-                        disabled={Boolean(userCreatePreset)}
-                      />
-                      <span><strong>{label}</strong></span>
-                    </label>
-                  ))}
-                </div>
-              </fieldset>
-              <fieldset className="user-device-picker">
-                <legend>Dados sensíveis</legend>
-                <div className="user-device-options">
-                  {sensitivePermissionOptions.map(([permission, label]) => (
-                    <label className="user-device-option" key={permission}>
-                      <input
-                        type="checkbox"
-                        name="sensitivePermissions"
-                        value={permission}
-                      />
-                      <span><strong>{label}</strong></span>
-                    </label>
-                  ))}
-                </div>
-              </fieldset>
-              <label>
-                Dias de reprodução histórica (0 = apenas hoje)
-                <input
-                  name="playbackMaxDays"
-                  type="number"
-                  min={0}
-                  max={365}
-                  step={1}
-                  value={userCreatePlaybackMaxDays}
-                  onChange={(event) => setUserCreatePlaybackMaxDays(Number(event.target.value))}
-                />
-              </label>
+              {!(accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId) && (
               <fieldset className="user-device-picker">
                 <legend>
                   Veículos atribuídos
                   <InfoTip label="Sobre veículos atribuídos">
-                    Sem veículos selecionados, o utilizador não terá acesso a veículos atribuídos. Dono vê a frota activa da própria organização e das descendentes.
+                    Sem veículos selecionados, o utilizador não terá acesso a veículos. O papel Dono tem acesso à frota completa, independentemente desta seleção.
                   </InfoTip>
                 </legend>
                 {devices.length === 0 ? (
@@ -9885,11 +10269,50 @@ export default function Dashboard() {
                   </div>
                 )}
               </fieldset>
-            </section>
+              )}
+              {userCreateRole !== "owner" && (
+                <fieldset className="user-device-picker" disabled={userCreateSaving || Boolean(userCreatePartial)}>
+                  <legend>Permissões</legend>
+                  {accessRoleCode === "developer" && !userCreateOrganizationId ? (
+                    <p className="section-note">Escolha uma organização para carregar o preset do papel.</p>
+                  ) : userCreatePresetLoading ? (
+                    <p className="section-note">A carregar permissões do papel…</p>
+                  ) : userCreatePresetError ? (
+                    <>
+                      <p className="form-error" role="alert">{userCreatePresetError} A conta será criada com o preset herdado, sem personalização.</p>
+                      <button type="button" className="secondary-button" onClick={() => setUserCreatePresetRefresh((version) => version + 1)}>Tentar novamente</button>
+                    </>
+                  ) : userCreatePreset?.scope === `${accessRoleCode}:${userCreateOrganizationId}:${userCreateRole}` && (
+                    <>
+                      <p className="section-note">O preset é herdado se não alterar as permissões. Se personalizar, a conta é ativada primeiro com o preset e as alterações são aplicadas depois; uma falha pode deixar o acesso herdado ativo.</p>
+                      <div className="user-device-options">
+                        {[...userPermissionOptions.filter(([permission]) => permission !== "engine.remote_command"),
+                          ...userCreatePreset.preset.permissions
+                            .filter((permission) => !userPermissionOptions.some(([key]) => key === permission))
+                            .map((permission) => [permission, permission] as const)].map(([permission, label]) => (
+                          <label className="user-device-option" key={permission}>
+                            <input type="checkbox" checked={userCreatePreset.permissions.includes(permission)}
+                              onChange={(event) => {
+                                const checked = event.target.checked;
+                                setUserCreatePreset((current) => current && ({
+                                  ...current,
+                                  permissions: checked ? [...current.permissions, permission] :
+                                    current.permissions.filter((value) => value !== permission),
+                                }));
+                              }} />
+                            <span><strong>{label}</strong></span>
+                          </label>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </fieldset>
+              )}
               <p className="user-password-notice">
                 A conta será ativada imediatamente e não será enviado convite por email. Entregue a senha inicial por um canal seguro.
               </p>
-              {userCreateError && <p className="form-error">{userCreateError}</p>}
+              <p id="user-create-error" className="form-error" role="alert">{userCreateError}</p>
+              {userCreatePartial && <p className="form-error" role="alert">{userCreatePartial}</p>}
               <div className="vehicle-form-actions">
                 <button
                   type="button"
@@ -9901,198 +10324,22 @@ export default function Dashboard() {
                   }}
                   disabled={userCreateSaving}
                 >
-                  Cancelar
+                  {userCreatePartial ? "Fechar" : "Cancelar"}
                 </button>
-                <button
-                  type="submit"
-                  className="primary-button"
-                  disabled={
-                    userCreateSaving ||
-                    (accessRoleCode === "developer" &&
-                      !organizations.some((organization) => !organization.archived_at)) ||
-                    (accessRoleCode === "owner" &&
-                      !organizations.some((organization) =>
-                        organization.id === accessOrganizationId &&
-                        !organization.archived_at
-                      ))
-                  }
-                >
+                {!userCreatePartial && <button type="submit" className="primary-button" disabled={userCreateSaving || userCreatePresetLoading ||
+                  (accessRoleCode === "developer" && userCreateRole === "owner" && !userCreateOrganizationId &&
+                    (planOptionsLoading || Boolean(planOptionsError) || !activePlanOptions.length))}>
                   {userCreateSaving ? "Criando…" : "Criar utilizador"}
-                </button>
+                </button>}
               </div>
             </form>
         </Drawer>
       )}
-      {profileDrawerOpen && (
-        <Drawer
-          open
-          eyebrow="CONTA"
-          title="Editar perfil"
-          closeLabel="Fechar edição de perfil"
-          onClose={() => setProfileDrawerOpen(false)}
-        >
-          <form className="vehicle-form" onSubmit={saveOwnProfile}>
-            <label>
-              Nome
-              <input
-                required
-                minLength={2}
-                maxLength={100}
-                value={profileNameInput}
-                onChange={(event) => setProfileNameInput(event.target.value)}
-              />
-            </label>
-            <label>
-              Email
-              <input
-                type="email"
-                value={profileEmailInput}
-                onChange={(event) => setProfileEmailInput(event.target.value)}
-              />
-            </label>
-            <label>
-              Contacto
-              <input
-                value={profileContactInput}
-                maxLength={40}
-                onChange={(event) => setProfileContactInput(event.target.value)}
-              />
-            </label>
-            <label>
-              WhatsApp
-              <input
-                value={profileWhatsAppInput}
-                maxLength={40}
-                onChange={(event) => setProfileWhatsAppInput(event.target.value)}
-              />
-            </label>
-            <div className="vehicle-form-actions">
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => setProfileDrawerOpen(false)}
-              >
-                Cancelar
-              </button>
-              <button type="submit" className="primary-button" disabled={profileSaving}>
-                {profileSaving ? "A guardar…" : "Guardar perfil"}
-              </button>
-            </div>
-          </form>
-        </Drawer>
+      {rolePresetsOpen && activeSection === "users" && effectivePermissions.includes("users.manage") &&
+        (accessRoleCode === "owner" || accessRoleCode === "developer") && (
+        <RolePresets role={accessRoleCode} organizations={organizations} options={userPermissionOptions.filter(([permission]) => permission !== "engine.remote_command")}
+          onClose={() => setRolePresetsOpen(false)} />
       )}
-      {accountDrawerOpen && (
-        <Drawer
-          open
-          eyebrow="CONTA"
-          title="Gerir conta"
-          closeLabel="Fechar gestão de conta"
-          onClose={() => setAccountDrawerOpen(false)}
-        >
-          <div className="vehicle-form">
-            <label>
-              Nova password
-              <input
-                type="password"
-                minLength={12}
-                value={accountPassword}
-                autoComplete="new-password"
-                onChange={(event) => setAccountPassword(event.target.value)}
-              />
-            </label>
-            <label>
-              Confirmar password
-              <input
-                type="password"
-                minLength={12}
-                value={accountPasswordConfirmation}
-                autoComplete="new-password"
-                onChange={(event) => setAccountPasswordConfirmation(event.target.value)}
-              />
-            </label>
-            <div className="vehicle-form-actions">
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={accountSaving}
-                onClick={() => void revokeOwnSessions()}
-              >
-                Terminar todas as sessões
-              </button>
-              <button
-                type="button"
-                className="primary-button"
-                disabled={accountSaving}
-                onClick={() => void changeOwnPassword()}
-              >
-                {accountSaving ? "A guardar…" : "Alterar password"}
-              </button>
-            </div>
-          </div>
-        </Drawer>
-      )}
-      <ConfirmDialog
-        open={Boolean(accountLifecycleDialog)}
-        title={accountLifecycleDialog?.action === "delete"
-          ? "Eliminar conta"
-          : "Bloquear conta"}
-        description={accountLifecycleDialog?.action === "delete"
-          ? "A eliminação é lógica: o perfil e o histórico ficam preservados, e o email continua reservado. Só o Programador pode restaurar a conta."
-          : "O utilizador perde acesso e as sessões atuais são invalidadas. O bloqueio expira automaticamente após o período escolhido."}
-        confirmLabel={accountLifecycleDialog?.action === "delete" ? "Eliminar conta" : "Bloquear conta"}
-        destructive={accountLifecycleDialog?.action === "delete"}
-        confirmDisabled={accountLifecycleSaving}
-        onConfirm={() => void submitAccountLifecycleAction()}
-        onCancel={() => {
-          if (!accountLifecycleSaving) {
-            setAccountLifecycleDialog(null);
-            setAccountLifecycleError("");
-          }
-        }}
-      >
-        {accountLifecycleDialog?.action === "block" ? (
-          <>
-            <label className="account-lifecycle-field">
-              Duração do bloqueio (dias)
-              <input
-                type="number"
-                min={1}
-                max={365}
-                required={!blockIndefinite}
-                value={blockDurationDays}
-                disabled={blockIndefinite || accountLifecycleSaving}
-                onChange={(event) => setBlockDurationDays(event.target.value)}
-              />
-            </label>
-            <label className="account-lifecycle-checkbox">
-              <input
-                type="checkbox"
-                checked={blockIndefinite}
-                disabled={accountLifecycleSaving}
-                onChange={(event) => setBlockIndefinite(event.target.checked)}
-              />
-              Bloqueio por tempo indeterminado.
-            </label>
-            <p className="section-note">A duração máxima é 365 dias.</p>
-          </>
-        ) : accountLifecycleDialog?.action === "delete" ? (
-          <label className="account-lifecycle-field">
-            Motivo da eliminação
-            <textarea
-              value={deletionReason}
-              minLength={3}
-              maxLength={500}
-              rows={3}
-              required
-              disabled={accountLifecycleSaving}
-              onChange={(event) => setDeletionReason(event.target.value)}
-            />
-          </label>
-        ) : null}
-        {accountLifecycleError && (
-          <p className="form-error" role="alert">{accountLifecycleError}</p>
-        )}
-      </ConfirmDialog>
       <ConfirmDialog
         open={Boolean(remoteCommandRequest)}
         title={remoteCommandRequest?.type === "engineStop"

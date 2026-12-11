@@ -1,17 +1,18 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const appUrl = "http://127.0.0.1:3101";
+const baseURL = "http://127.0.0.1:4173";
 
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
-  workers: process.env.CI ? 1 : undefined,
-  reporter: "list",
+  reporter: [["list"], ["html", { outputFolder: "playwright-report", open: "never" }]],
+  outputDir: "test-results",
   use: {
-    baseURL: appUrl,
+    baseURL,
     trace: "retain-on-failure",
+    screenshot: "only-on-failure",
   },
   projects: [
     {
@@ -20,14 +21,14 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: "npm run dev -- --hostname 127.0.0.1 --port 3101",
-    url: appUrl,
+    command: "npm run dev -- --hostname 127.0.0.1 --port 4173",
+    url: `${baseURL}/`,
+    reuseExistingServer: false,
     timeout: 120_000,
     env: {
-      NEXT_DIST_DIR: ".next-e2e",
-      NEXT_PUBLIC_FLEET_API_URL: "http://127.0.0.1:4010",
-      NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1:54321",
-      NEXT_PUBLIC_SUPABASE_ANON_KEY: "e2e-public-anon-key",
+      NEXT_PUBLIC_SUPABASE_URL: `${baseURL}/mock-supabase`,
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: "playwright-test-anon-key",
+      NEXT_PUBLIC_FLEET_API_URL: `${baseURL}/mock-api`,
     },
   },
 });
