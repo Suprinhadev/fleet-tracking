@@ -15,5 +15,6 @@
 - Preserve autenticação bearer, roles e filtros por dispositivo.
 - Nunca exponha `TRACCAR_PASSWORD` ou `SUPABASE_SERVICE_ROLE_KEY` no frontend ou em documentação.
 - Faça alterações incrementais e limitada à tarefa.
+- Nunca inclua trailers `Co-Authored-By:` em mensagens de commit, descrições de PR ou outros textos de PR.
 - Valide com `npm test`, `npm run build` e, para o frontend, `cd web && npm run build`.
 - Atualize documentação quando mudar arquitectura ou comportamento.

@@ -42,7 +42,10 @@ Criar `web/.env.local`:
 NEXT_PUBLIC_SUPABASE_URL=<url>
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<public-anon-key>
 NEXT_PUBLIC_FLEET_API_URL=http://localhost:3000
+NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=<optional-google-maps-javascript-api-key>
 ```
+
+A chave Google Maps é opcional, pública no browser e incluída no build. Restringi-la por HTTP referrer e às APIs necessárias. Sem chave ou se o carregamento/autenticação falhar, o mapa usa Leaflet.
 
 ## Docker Traccar
 

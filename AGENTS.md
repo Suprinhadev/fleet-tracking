@@ -14,6 +14,7 @@ Este documento define instruções permanentes para agentes de IA que alterem es
 ## Regras obrigatórias
 
 - Preservar o código funcional não relacionado com a tarefa.
+- Nunca incluir trailers `Co-Authored-By:` em mensagens de commit nem descrições de PR.
 - Não recriar funcionalidades que já existem.
 - Não substituir tecnologias sem autorização explícita.
 - Não inventar APIs, tabelas, campos, roles ou funcionalidades.

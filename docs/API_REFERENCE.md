@@ -360,7 +360,7 @@ Body:
 {"type": "engineStop", "confirmation": "CONFIRMAR", "reason": "Motivo obrigatório"}
 ```
 
-Tipos: `engineStop`, `engineResume`. `engineStop` exige posição dos últimos 10 minutos, velocidade válida e não movimento.
+Tipos: `engineStop`, `engineResume`. Ambos exigem `confirmation="CONFIRMAR"` e motivo obrigatório. Para `owner`, `engineStop` exige posição dos últimos 10 minutos, velocidade válida e ausência de movimento; `developer` pode ignorar estas verificações de telemetria. O pedido continua a ser auditado.
 
 ## Auditoria
 

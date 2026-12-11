@@ -7,6 +7,15 @@ type PositionForEngineStop = {
 const ENGINE_STOP_MAX_POSITION_AGE_MS = 10 * 60 * 1000;
 const ENGINE_STOP_MAX_SPEED_KNOTS = 0.5;
 
+export async function getEngineStopSafetyErrorForRole(
+  role: string,
+  loadPosition: () => Promise<PositionForEngineStop | null>,
+  now = Date.now(),
+): Promise<string | null> {
+  if (role === "developer") return null;
+  return getEngineStopSafetyError(await loadPosition(), now);
+}
+
 export function getEngineStopSafetyError(
   position: PositionForEngineStop | null,
   now = Date.now(),

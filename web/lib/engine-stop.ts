@@ -9,6 +9,15 @@ type PositionForEngineStop = {
   attributes?: Record<string, unknown>;
 };
 
+export function getEngineStopBlockReasonForRole(
+  role: string,
+  position: PositionForEngineStop | null | undefined,
+  now = Date.now(),
+) {
+  if (role === "developer") return null;
+  return getEngineStopBlockReason(position, now);
+}
+
 export function getEngineStopBlockReason(
   position: PositionForEngineStop | null | undefined,
   now = Date.now(),

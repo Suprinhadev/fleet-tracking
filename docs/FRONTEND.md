@@ -5,7 +5,7 @@
 - Next.js 16.4.6
 - React 19
 - TypeScript
-- Leaflet/React-Leaflet
+- Google Maps via `@vis.gl/react-google-maps`, with Leaflet/React-Leaflet fallback
 - Lucide React
 - Supabase JS
 - CSS global em `web/app/globals.css`
@@ -17,7 +17,7 @@
 - `web/app/dashboard/page.tsx`: alias directo da mesma visão geral em `/dashboard`.
 - `web/app/reset-password/page.tsx`: conclusão pública do fluxo de recuperação de senha.
 - `web/components/Dashboard.tsx`: aplicação principal.
-- `web/components/TrackerMap.tsx`: mapa Leaflet.
+- `web/components/TrackerMap.tsx`: mapa Google Maps, com fallback Leaflet.
 - `web/lib/supabase.ts`: cliente Supabase browser.
 - `web/lib/position-state.ts`: estado de posição e merge.
 - `web/lib/engine-stop.ts`: regra de bloqueio de interface.
@@ -94,9 +94,9 @@ No dashboard, a sidebar usa fundo vinho/carvão, com o logótipo sobre uma placa
 
 Mostra o estado do veículo seleccionado, marcador de curso/estado e geocercas no mapa. O cabeçalho identifica o mapa da frota e a lista assinala o veículo seleccionado, mesmo quando não há GPS disponível para o focar. A ficha rápida do marcador é compacta; avisos de posição antiga e de telemetria em falta ficam na expansão do veículo, sem duplicação no popup.
 
-Os mapas da frota e de viagens permitem alternar entre ruas e imagens Esri World Imagery. Com `NEXT_PUBLIC_CARTO_API_KEY` definida, usam CartoDB Voyager para ruas e rótulos CARTO/OpenStreetMap sobre o satélite; sem chave, usam OpenStreetMap para ruas e satélite sem rótulos CARTO. A chave é pública no browser e incluída no bundle durante o build: use uma chave adequada para exposição pública e configure as restrições disponíveis no fornecedor. A disponibilidade e o detalhe dependem dos fornecedores de tiles; o mapa de geocercas mantém a camada anterior.
+No fallback Leaflet, os mapas com seletor permitem alternar entre ruas e imagens Esri World Imagery. Com `NEXT_PUBLIC_CARTO_API_KEY` definida, usam CartoDB Voyager para ruas e rótulos CARTO/OpenStreetMap sobre o satélite; sem chave, usam OpenStreetMap para ruas e satélite sem rótulos CARTO. A chave é pública no browser e incluída no bundle durante o build: use uma chave adequada para exposição pública e configure as restrições disponíveis no fornecedor.
 
-Quando `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY` está configurada, os mapas da frota e das viagens usam Google Maps em português (região MZ), com opções Ruas, Satélite e Híbrido. Na ausência da chave, falha de carregamento ou `gm_authFailure`, regressam ao Leaflet descrito acima. A chave Google também é pública no browser e fixada no build; deve ser restringida por domínio e às APIs necessárias, com faturação e quotas adequadas. A utilização comunica dados de navegação ao fornecedor. O mapa de edição de geocercas continua em Leaflet.
+Quando `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY` está configurada, os mapas da frota, viagens e edição de geocercas usam Google Maps em português (região MZ). Os mapas com seletor de camada permitem Ruas, Satélite e Híbrido. Na ausência da chave, falha de carregamento ou `gm_authFailure`, regressam ao Leaflet. A chave Google é pública no browser e fixada no build; deve ser restringida por domínio e às APIs necessárias, com faturação e quotas adequadas. A utilização comunica dados de navegação ao fornecedor.
 
 Com rato, a roda aplica zoom directamente sobre os mapas da frota e das viagens.
 

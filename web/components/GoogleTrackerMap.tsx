@@ -148,11 +148,13 @@ function GoogleMapContent(props: TrackerMapProps) {
             onClose={() => setSelectedId(null)} />
         ))}
       </Map>
-      <div className="map-layer-selector google-map-layer-selector" role="group" aria-label="Camada do mapa">
-        {([["roadmap", "Ruas"], ["satellite", "Satélite"], ["hybrid", "Híbrido"]] as const).map(([value, label]) => (
-          <button key={value} type="button" aria-pressed={layer === value} onClick={() => setLayer(value)}>{label}</button>
-        ))}
-      </div>
+      {props.layerSelector && (
+        <div className="map-layer-selector google-map-layer-selector" role="group" aria-label="Camada do mapa">
+          {([["roadmap", "Ruas"], ["satellite", "Satélite"], ["hybrid", "Híbrido"]] as const).map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={layer === value} onClick={() => setLayer(value)}>{label}</button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

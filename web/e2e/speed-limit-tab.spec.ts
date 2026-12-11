@@ -85,6 +85,15 @@ async function mockDashboard(page: Page, options: {
       vehicles = vehicles.map((vehicle) => vehicle.id === id ? { ...vehicle, speedLimitKmh } : vehicle);
       return route.fulfill({ status: 200, json: { id, speedLimitKmh } });
     }
+    const command = path.match(/^\/api\/devices\/(\d+)\/commands$/);
+    if (command) {
+      expect(request.method()).toBe("POST");
+      expect(request.headers().authorization).toBe("Bearer playwright-access-token");
+      return route.fulfill({
+        status: 201,
+        json: { id: 501, deviceId: Number(command[1]), type: "engineStop" },
+      });
+    }
     expect(request.method()).toBe("GET");
     const response = path === "/api/access/me"
       ? {
@@ -176,6 +185,62 @@ test("shows last telemetry in the engine command confirmation", async ({ page })
   const confirm = await dialog.getByRole("button", { name: "Confirmar bloqueio" }).boundingBox();
   expect(cancel && confirm && Math.abs(cancel.y - confirm.y) < 2).toBeTruthy();
   await dialog.getByRole("button", { name: "Cancelar" }).click();
+});
+
+test("developer can request engine stop with stale GPS and required confirmation", async ({ page }) => {
+  await mockDashboard(page, {
+    role: "developer",
+    permissions: ["map.view", "vehicles.view", "engine.remote_command"],
+  });
+  await page.route("**/mock-api/api/positions", (route) => route.fulfill({ json: [{
+    id: 1, deviceId: 101, latitude: -25.96, longitude: 32.58,
+    fixTime: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+    speed: 0,
+  }] }));
+  await page.goto("/?section=vehicles");
+  await page.getByRole("button", { name: "Mais acções para Viatura Norte" }).click();
+  await page.getByRole("menuitem", { name: "Bloquear motor" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "Confirmar bloqueio remoto" });
+  await dialog.locator("textarea").fill("Teste autorizado");
+  const commandRequestPromise = page.waitForRequest((request) =>
+    request.method() === "POST" &&
+    new URL(request.url()).pathname.endsWith("/api/devices/101/commands"),
+  );
+  await dialog.getByRole("button", { name: "Confirmar bloqueio" }).click();
+  const commandRequest = await commandRequestPromise;
+
+  expect(commandRequest.postDataJSON()).toEqual({
+    type: "engineStop",
+    confirmation: "CONFIRMAR",
+    reason: "Teste autorizado",
+  });
+});
+
+test("owner still cannot request engine stop with stale GPS", async ({ page }) => {
+  let commandRequests = 0;
+  await mockDashboard(page, {
+    role: "owner",
+    permissions: ["map.view", "vehicles.view", "engine.remote_command"],
+  });
+  await page.route("**/mock-api/api/positions", (route) => route.fulfill({ json: [{
+    id: 1, deviceId: 101, latitude: -25.96, longitude: 32.58,
+    fixTime: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+    speed: 0,
+  }] }));
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/api/devices/101/commands")) {
+      commandRequests += 1;
+    }
+  });
+  await page.goto("/?section=vehicles");
+  await page.getByRole("button", { name: "Mais acções para Viatura Norte" }).click();
+  await page.getByRole("menuitem", { name: "Bloquear motor" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "Confirmar bloqueio remoto" });
+  await dialog.locator("textarea").fill("Teste de posição antiga");
+  await dialog.getByRole("button", { name: "Confirmar bloqueio" }).click();
+
+  await expect(page.getByText(/Bloqueio cancelado:.*últimos 10 minutos/)).toBeVisible();
+  expect(commandRequests).toBe(0);
 });
 
 test("falls back to Leaflet when Google authentication fails", async ({ page }) => {

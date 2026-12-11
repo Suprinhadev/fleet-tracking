@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getEngineStopBlockReason } from "../web/lib/engine-stop.js";
+import {
+  getEngineStopBlockReason,
+  getEngineStopBlockReasonForRole,
+} from "../web/lib/engine-stop.js";
 
 const NOW = Date.parse("2026-03-01T12:00:00.000Z");
 
@@ -30,4 +33,20 @@ test("engine stop UI allows only a fresh stationary GPS reading", () => {
     }, NOW),
     null,
   );
+});
+
+test("developer engine stop UI bypasses stale GPS while other roles remain blocked", () => {
+  const stalePosition = {
+    fixTime: "2026-03-01T11:40:00.000Z",
+    speed: 0,
+  };
+
+  assert.equal(getEngineStopBlockReasonForRole("developer", stalePosition, NOW), null);
+  for (const role of ["owner", "manager", "dispatcher", "viewer"]) {
+    assert.match(
+      getEngineStopBlockReasonForRole(role, stalePosition, NOW) || "",
+      /últimos 10 minutos/,
+      role,
+    );
+  }
 });

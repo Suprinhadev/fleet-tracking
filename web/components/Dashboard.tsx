@@ -54,7 +54,7 @@ import {
   RefreshStatus,
   ResponsiveTable,
 } from "./DashboardUI";
-import { getEngineStopBlockReason } from "../lib/engine-stop";
+import { getEngineStopBlockReasonForRole } from "../lib/engine-stop";
 import { polygonAreaWkt } from "../lib/geofences";
 import {
   getVehicleState,
@@ -4029,9 +4029,9 @@ export default function Dashboard() {
       showFeedback("error", "Indique um motivo com pelo menos 3 caracteres.");
       return;
     }
-    if (type === "engineStop" && accessRoleCode !== "developer") {
+    if (type === "engineStop") {
       const position = positionsByDevice.get(deviceId);
-      const blockReason = getEngineStopBlockReason(position);
+      const blockReason = getEngineStopBlockReasonForRole(accessRoleCode, position);
       if (blockReason) {
         showFeedback("error", `Bloqueio cancelado: ${blockReason}`);
         return;

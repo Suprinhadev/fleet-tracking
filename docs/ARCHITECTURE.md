@@ -61,7 +61,7 @@ Os eventos de Traccar também são convertidos em registros `alerts` e `notifica
 
 - Supabase Auth e Postgres.
 - Traccar REST/WebSocket.
-- OpenStreetMap tiles.
+- Google Maps JavaScript API (opcional no frontend) e Leaflet/OpenStreetMap como fallback.
 - Webhooks HTTP opcionais para email/WhatsApp.
 
 ## Containers

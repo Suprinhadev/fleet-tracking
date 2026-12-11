@@ -29,7 +29,7 @@ import {
   type OrganizationTreeRow,
 } from "./organization-plans.js";
 import { getOrganizationQuotaErrorMessage } from "./organization-quota-errors.js";
-import { getEngineStopSafetyError } from "./commands.js";
+import { getEngineStopSafetyErrorForRole } from "./commands.js";
 import { AlertStoreError } from "./alert-status.js";
 import { buildOwnerAuditScope, redactAuditDetails } from "./audit.js";
 import { getAccountStatus, getBlockedUntil } from "./account-status.js";
@@ -2297,21 +2297,26 @@ app.post(
     }
     const plate = vehicle?.plate || "Sem matrícula";
 
-    if (body.data.type === "engineStop" && res.locals.appUser.role !== "developer") {
+    if (body.data.type === "engineStop") {
       const now = new Date();
-      const positions = await traccar.get<Array<{
-        fixTime?: string;
-        speed?: number;
-        attributes?: Record<string, unknown>;
-      }>>("/api/positions", {
-        deviceId: deviceId.data,
-        from: new Date(now.getTime() - 10 * 60 * 1000).toISOString(),
-        to: now.toISOString(),
-      });
-      const latestPosition = positions
-        .filter((position) => Number.isFinite(Date.parse(position.fixTime || "")))
-        .sort((a, b) => Date.parse(b.fixTime || "") - Date.parse(a.fixTime || ""))[0] || null;
-      const safetyError = getEngineStopSafetyError(latestPosition, now.getTime());
+      const safetyError = await getEngineStopSafetyErrorForRole(
+        res.locals.appUser.role,
+        async () => {
+          const positions = await traccar.get<Array<{
+            fixTime?: string;
+            speed?: number;
+            attributes?: Record<string, unknown>;
+          }>>("/api/positions", {
+            deviceId: deviceId.data,
+            from: new Date(now.getTime() - 10 * 60 * 1000).toISOString(),
+            to: now.toISOString(),
+          });
+          return positions
+            .filter((position) => Number.isFinite(Date.parse(position.fixTime || "")))
+            .sort((a, b) => Date.parse(b.fixTime || "") - Date.parse(a.fixTime || ""))[0] || null;
+        },
+        now.getTime(),
+      );
       if (safetyError) {
         await auditAction(
           "remote_engine_stop",

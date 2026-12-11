@@ -37,7 +37,7 @@ Sem posição, um dispositivo online fica `unknown`; sem ligação online fica `
 
 ## Bloqueio de motor
 
-`engineStop` é permitido apenas se:
+`engineStop` exige confirmação `CONFIRMAR` e motivo para todos os papéis autorizados. Para `developer`, a API e a interface não aplicam as verificações de posição/velocidade abaixo. Para `owner`, o comando só é permitido se:
 
 - existir uma posição recente;
 - a posição tiver no máximo 10 minutos;
@@ -142,6 +142,6 @@ A escrita de auditoria não é transacional com a operação principal; falhas s
 - Não expor service-role key no frontend.
 - Não remover filtros por dispositivo em endpoints live/REST.
 - Não reinterpretar como movimento uma posição sem velocidade confiável.
-- Não enviar engineStop sem a validação server-side.
+- Não remover a validação server-side de `engineStop` para `owner`; apenas `developer` pode ignorar as verificações de telemetria, mantendo confirmação, motivo e auditoria.
 - Não reaplicar alertas resolved.
 - Não considerar notificação web entregue apenas porque foi criado o job.
