@@ -1,0 +1,117 @@
+name: aiconnect-production
+
+services:
+  database:
+    image: postgres:17
+    profiles:
+      - self-hosted-traccar
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: traccar
+      POSTGRES_USER: traccar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set a strong password}
+    volumes:
+      - traccar-database-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - backend
+
+  traccar:
+    image: traccar/traccar:6.17.0
+    profiles:
+      - self-hosted-traccar
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      CONFIG_USE_ENVIRONMENT_VARIABLES: "true"
+      DATABASE_DRIVER: org.postgresql.Driver
+      DATABASE_URL: jdbc:postgresql://database:5432/traccar
+      DATABASE_USER: traccar
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set a strong password}
+    ports:
+      - "127.0.0.1:8082:8082"
+    volumes:
+      - traccar-logs:/opt/traccar/logs
+    networks:
+      - backend
+
+  fleet-api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./api.env
+    environment:
+      TRUST_PROXY: "1"
+    expose:
+      - "3000"
+    networks:
+      - backend
+      - proxy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      fleet-api:
+        condition: service_healthy
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?Set API_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - proxy
+
+  traccar-backup:
+    image: postgres:17
+    profiles:
+      - self-hosted-traccar
+    restart: unless-stopped
+    user: "0:0"
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      PGHOST: database
+      PGPORT: "5432"
+      PGDATABASE: traccar
+      PGUSER: traccar
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set a strong password}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./backups:/backups
+      - ./backup-traccar.sh:/usr/local/bin/backup-traccar.sh:ro
+    networks:
+      - backend
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        mkdir -p /backups &&
+        chown postgres:postgres /backups &&
+        chmod 700 /backups &&
+        exec gosu postgres /bin/sh -c
+        'while true; do if /bin/sh /usr/local/bin/backup-traccar.sh; then sleep 86400; else echo "Backup failed; retrying in one hour." >&2; sleep 3600; fi; done'
+
+volumes:
+  traccar-database-data:
+  traccar-logs:
+  caddy-data:
+  caddy-config:
+
+networks:
+  backend:
+  proxy:

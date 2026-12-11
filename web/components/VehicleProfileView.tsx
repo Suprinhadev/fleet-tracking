@@ -44,6 +44,9 @@ type Props = {
     status?: string | null;
     registrationStatus?: string | null;
   };
+  speedLimitKmh?: number | null;
+  speedLimitSource?: string;
+  onManageSpeedLimit?: () => void;
   sensitiveFields?: Array<{ label: string; value: string }>;
   tab: VehicleProfileTab;
   onTabChange: (tab: VehicleProfileTab) => void;
@@ -89,6 +92,9 @@ function labelFromCode(value: string): string {
 
 export default function VehicleProfileView({
   vehicle,
+  speedLimitKmh = null,
+  speedLimitSource = "Padrão global Traccar",
+  onManageSpeedLimit,
   sensitiveFields = [],
   tab,
   onTabChange,
@@ -250,6 +256,27 @@ export default function VehicleProfileView({
 
       {tab === "alerts" && (
         <section className="vehicle-profile-content" role="tabpanel">
+          <article className="vehicle-profile-card">
+            <header className="vehicle-profile-card-heading">
+              <div><p className="eyebrow">REGRA CONFIGURADA</p><h2>Excesso de velocidade</h2></div>
+              {onManageSpeedLimit && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={onManageSpeedLimit}
+                >
+                  Gerir regra
+                </button>
+              )}
+            </header>
+            <dl className="vehicle-profile-fields">
+              <div>
+                <dt>Limite efectivo</dt>
+                <dd>{speedLimitKmh === null ? "Padrão do Traccar" : `${speedLimitKmh} km/h`}</dd>
+              </div>
+              <div><dt>Origem</dt><dd>{speedLimitSource}</dd></div>
+            </dl>
+          </article>
           <article className="vehicle-profile-card">
             <header className="vehicle-profile-card-heading">
               <div><p className="eyebrow">EVENTOS</p><h2>Alertas do veículo</h2></div>

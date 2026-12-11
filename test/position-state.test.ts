@@ -142,3 +142,55 @@ test("position status matches the engine safety threshold and rejects stale data
   );
   assert.equal(getLivePositionStatus(null, NOW), "no-data");
 });
+
+test("vehicle state distinguishes parked, idle, missing ignition, stale, offline and invalid GPS", () => {
+  assert.equal(getVehicleState({
+    ...position(1, 1, "2026-03-01T11:59:00.000Z"),
+    attributes: { ignition: false },
+  }, NOW), "parked");
+  assert.equal(getVehicleState({
+    ...position(1, 1, "2026-03-01T11:59:00.000Z"),
+    attributes: { ignition: true },
+  }, NOW), "idle");
+  assert.equal(getVehicleState({
+    ...position(1, 1, "2026-03-01T11:59:00.000Z"),
+    latitude: 91,
+  }, NOW), "gps-invalid");
+  assert.equal(getVehicleState(
+    position(1, 1, "2026-03-01T11:59:00.000Z"),
+    NOW,
+  ), "parked");
+  assert.equal(getVehicleState(
+    position(1, 1, "2026-03-01T11:31:00.000Z"),
+    NOW,
+  ), "parked");
+  assert.equal(getVehicleState(
+    position(1, 1, "2026-03-01T11:20:00.000Z"),
+    NOW,
+  ), "offline");
+});
+
+test("an online device with an old stationary fix stays parked while GPS freshness remains visible separately", () => {
+  const oldStationaryFix = position(1, 1, "2026-03-01T11:40:00.000Z");
+
+  assert.equal(getVehicleState(oldStationaryFix, NOW, undefined, {
+    status: "online",
+    lastUpdate: "2026-03-01T11:59:00.000Z",
+  }), "parked");
+  assert.equal(getVehicleState(oldStationaryFix, NOW), "parked");
+});
+
+test("missing positions remain offline even when Traccar reports the device online", () => {
+  assert.equal(getVehicleState(null, NOW, undefined, {
+    status: "online",
+    lastUpdate: "2026-03-01T11:59:00.000Z",
+  }), "offline");
+  assert.equal(getVehicleState(null, NOW, undefined, { status: "offline" }), "offline");
+});
+
+test("a fresh stationary GPS fix determines movement state independently of connection status", () => {
+  const freshStationaryFix = position(1, 1, "2026-03-01T11:59:00.000Z");
+
+  assert.equal(getVehicleState(freshStationaryFix, NOW, undefined, { status: "offline" }), "parked");
+  assert.equal(getVehicleState(freshStationaryFix, NOW, undefined, { status: "online" }), "parked");
+});

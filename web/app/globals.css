@@ -840,6 +840,11 @@ button { cursor: pointer; }
   line-height: 1.5;
 }
 
+.info-tip-content--right {
+  right: -8px;
+  left: auto;
+}
+
 .metric-label {
   display: flex;
   align-items: center;
