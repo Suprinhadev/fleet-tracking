@@ -14,6 +14,20 @@ export const positionQuerySchema = z.object({
 
 export const reportRangeQuerySchema = z.object(deviceTimeRangeFields);
 
+export const tripsBatchQuerySchema = z.object({
+  deviceIds: z.array(z.coerce.number().int().positive()).min(2).max(50),
+  from: z.string().datetime({ offset: true }),
+  to: z.string().datetime({ offset: true }),
+}).superRefine((query, context) => {
+  if (new Set(query.deviceIds).size !== query.deviceIds.length) {
+    context.addIssue({
+      code: "custom",
+      path: ["deviceIds"],
+      message: "Os veículos não podem estar duplicados.",
+    });
+  }
+});
+
 export const summaryQuerySchema = z.object({
   ...deviceTimeRangeFields,
   daily: z.enum(["true", "false"]).transform((value) => value === "true").optional(),

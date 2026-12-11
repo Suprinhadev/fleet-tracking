@@ -92,7 +92,9 @@ Cada canal cria uma linha em `notification_deliveries`. Um worker recupera lease
 
 ## Cache
 
-`GET /api/reports/trips` e `GET /api/reports/stops` usam cache em memória por 15 segundos. Chave inclui caminho e parâmetros Zod.
+`GET /api/reports/trips`, `/api/reports/trips/batch` e `GET /api/reports/stops` usam cache em memória por 15 segundos. Chave inclui caminho e parâmetros validados.
+
+A rota de viagens em lote valida o âmbito de todos os dispositivos e consulta o Traccar `/api/reports/trips` individualmente, até quatro veículos em simultâneo. Falhas isoladas são devolvidas em `failedDeviceIds`; respostas vazias do Traccar são preservadas como listas vazias.
 
 ## Auditoria
 

@@ -68,6 +68,7 @@ import {
   reportRangeQuerySchema,
   summaryQuerySchema,
 } from "./report-queries.js";
+import { createTripReportsRouter } from "./trip-reports.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -2450,33 +2451,30 @@ app.get("/api/events", requireUser, requirePermission("alerts.view"), async (req
   }
 });
 
-app.get("/api/reports/trips", requireUser, requirePermission("trips.view"), async (req, res) => {
-  const parsed = reportRangeQuerySchema.safeParse(req.query);
-  if (!parsed.success) return res.status(400).json(parsed.error.flatten());
-  const playbackError = getPlaybackRangeError(
-    res.locals.appUser,
-    parsed.data.from,
-    parsed.data.to,
-  );
-  if (playbackError) return res.status(403).json({ error: playbackError });
-  try {
-    if (!await canViewActiveDevice(res.locals.appUser, parsed.data.deviceId)) {
-      return res.status(403).json({ error: "Acesso negado ao veículo" });
-    }
-    const key = reportCacheKey("/api/reports/trips", parsed.data);
+app.use("/api/reports/trips", createTripReportsRouter({
+  authenticate: requireUser,
+  requireTripsPermission: requirePermission("trips.view"),
+  getUser: (response) => response.locals.appUser,
+  canViewDevices: async (appUser, deviceIds) => {
+    const visibleDeviceIds = await filterVisibleDeviceIds(appUser, deviceIds);
+    return visibleDeviceIds.length === deviceIds.length;
+  },
+  getPlaybackRangeError,
+  getTrips: async (params) => {
+    const key = reportCacheKey("/api/reports/trips", params);
     const cached = getCachedReport(key);
     if (cached !== undefined) {
-      res.setHeader("Cache-Control", "private, max-age=15");
-      return res.json(cached);
+      if (!Array.isArray(cached)) throw new TypeError("Invalid cached trips report.");
+      return cached;
     }
-    const value = await traccar.get("/api/reports/trips", parsed.data);
+    const value = await traccar.get<unknown[]>("/api/reports/trips", params);
     setCachedReport(key, value);
-    res.setHeader("Cache-Control", "private, max-age=15");
-    res.json(value);
-  } catch (error) {
-    res.status(502).json({ error: (error as Error).message });
-  }
-});
+    return value;
+  },
+  onFetchError: (deviceId, error) => {
+    console.error(`Traccar trip report failed for device ${deviceId}:`, error);
+  },
+}));
 
 app.get("/api/reports/stops", requireUser, requirePermission("trips.view"), async (req, res) => {
   const parsed = reportRangeQuerySchema.safeParse(req.query);

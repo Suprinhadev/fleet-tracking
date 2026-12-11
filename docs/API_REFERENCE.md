@@ -282,6 +282,10 @@ Retorna eventos do Traccar.
 
 Autenticação. Query: `deviceId`, `from`, `to`. Cache privado de 15 segundos.
 
+### `GET /api/reports/trips/batch`
+
+Autenticação. Query: `deviceIds` repetido para cada veículo (2–50 IDs únicos), `from`, `to`. Cada ID é verificado contra o âmbito de acesso do utilizador. A resposta contém `tripsByDevice` indexado por ID e `failedDeviceIds` para relatórios que falharem individualmente. Respostas vazias do Traccar são preservadas como listas vazias. Cache privado de 15 segundos.
+
 ### `GET /api/reports/stops`
 
 Autenticação. Query: `deviceId`, `from`, `to`. Cache privado de 15 segundos.
