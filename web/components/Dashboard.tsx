@@ -4028,7 +4028,7 @@ export default function Dashboard() {
       showFeedback("error", "Indique um motivo com pelo menos 3 caracteres.");
       return;
     }
-    if (type === "engineStop") {
+    if (type === "engineStop" && accessRoleCode !== "developer") {
       const position = positionsByDevice.get(deviceId);
       const blockReason = getEngineStopBlockReason(position);
       if (blockReason) {
@@ -5329,6 +5329,13 @@ export default function Dashboard() {
   const selectedPosition = selectedDevice
     ? positionsByDevice.get(selectedDevice.id)
     : undefined;
+  const commandDevice = remoteCommandRequest
+    ? devices.find((device) => device.id === remoteCommandRequest.deviceId)
+    : undefined;
+  const commandPosition = remoteCommandRequest
+    ? positionsByDevice.get(remoteCommandRequest.deviceId)
+    : undefined;
+  const commandIgnition = commandPosition?.attributes?.ignition;
   const canEditVehicleGroups =
     (accessRoleCode === "developer" || accessRoleCode === "owner") &&
     hasAccess("groups.edit");
@@ -7845,6 +7852,7 @@ export default function Dashboard() {
                   </div>
                 )}
                 <TrackerMap
+                  layerSelector
                   latitude={selectedTrip && tripPlaybackPoint
                     ? tripPlaybackPoint.latitude
                     : latitude}
@@ -9299,6 +9307,7 @@ export default function Dashboard() {
               </div>
               {mapMarkerVehicles.length > 0 ? (
                 <TrackerMap
+                  layerSelector
                   latitude={
                     hasValidCoordinates
                       ? latitude
@@ -10348,7 +10357,7 @@ export default function Dashboard() {
         description={remoteCommandRequest?.type === "engineStop"
           ? "O bloqueio remoto só pode ser pedido com o veículo parado num local seguro. A aceitação do pedido não confirma a execução do relé."
           : "Confirme a retoma do motor e registe o motivo da operação."}
-        confirmLabel={remoteCommandSaving ? "A enviar…" : "Enviar comando"}
+        confirmLabel={remoteCommandSaving ? "A enviar…" : remoteCommandRequest?.type === "engineStop" ? "Confirmar bloqueio" : "Confirmar desbloqueio"}
         destructive={remoteCommandRequest?.type === "engineStop"}
         confirmDisabled={remoteCommandSaving || remoteCommandReason.trim().length < 3}
         onConfirm={() => void confirmRemoteCommand()}
@@ -10358,6 +10367,12 @@ export default function Dashboard() {
           setRemoteCommandReason("");
         }}
       >
+        <dl className="remote-command-telemetry">
+          <div><dt>Veículo</dt><dd>{commandDevice?.name || "Indisponível"}{commandDevice?.plate ? ` · ${commandDevice.plate}` : ""}</dd></div>
+          <div><dt>Ignição na última posição</dt><dd>{commandIgnition === true || commandIgnition === "true" ? "Ligada" : commandIgnition === false || commandIgnition === "false" ? "Desligada" : "Sem dados"}</dd></div>
+          <div><dt>Velocidade na última posição</dt><dd>{typeof commandPosition?.speed === "number" && Number.isFinite(commandPosition.speed) && commandPosition.speed >= 0 ? `${knotsToKilometersPerHour(commandPosition.speed).toFixed(1)} km/h` : "Sem dados"}</dd></div>
+          <div><dt>Última posição GPS</dt><dd>{formatRelativeTime(commandPosition?.fixTime)}</dd></div>
+        </dl>
         <label className="remote-command-reason">
           Motivo obrigatório
           <textarea

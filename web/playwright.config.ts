@@ -29,6 +29,10 @@ export default defineConfig({
       NEXT_PUBLIC_SUPABASE_URL: `${baseURL}/mock-supabase`,
       NEXT_PUBLIC_SUPABASE_ANON_KEY: "playwright-test-anon-key",
       NEXT_PUBLIC_FLEET_API_URL: `${baseURL}/mock-api`,
+      NEXT_PUBLIC_CARTO_API_KEY: process.env.CARTO_TEST_MODE === "enabled" ? "test-map-key" : "",
+      ...(process.env.GOOGLE_TEST_MODE === "live" ? {} : {
+        NEXT_PUBLIC_GOOGLE_MAPS_API_KEY: process.env.GOOGLE_TEST_MODE === "enabled" ? "test-google-key" : "",
+      }),
     },
   },
 });

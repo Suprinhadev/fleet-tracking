@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Circle, CircleMarker, MapContainer, Marker, Polygon, Polyline, Popup, TileLayer, useMap, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { parseGeofenceArea } from "../lib/geofences";
 import { interpolateMarker, type MarkerPosition } from "../lib/marker-interpolation";
+import GoogleTrackerMap from "./GoogleTrackerMap";
 
-type MapVehicle = {
+export type MapVehicle = {
   id: number;
   latitude: number;
   longitude: number;
@@ -17,7 +18,7 @@ type MapVehicle = {
   popup: ReactNode;
 };
 
-type Props = {
+export type TrackerMapProps = {
   latitude: number;
   longitude: number;
   name: string;
@@ -34,7 +35,47 @@ type Props = {
   focusDeviceId?: number;
   focusRequest?: number;
   onVehicleMarkerClick?: (deviceId: number) => void;
+  layerSelector?: boolean;
 };
+
+type Props = TrackerMapProps;
+
+type BaseLayer = "streets" | "satellite";
+
+const cartoApiKey = process.env.NEXT_PUBLIC_CARTO_API_KEY?.trim();
+const cartoKeyQuery = cartoApiKey ? `?key=${encodeURIComponent(cartoApiKey)}` : "";
+const cartoAttribution = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, &copy; <a href="https://carto.com/attributions">CARTO</a>';
+const osmAttribution = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>';
+
+function BaseLayerSelector({ layer, onChange }: { layer: BaseLayer; onChange: (layer: BaseLayer) => void }) {
+  const controlRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const control = controlRef.current;
+    if (!control) return;
+    L.DomEvent.disableClickPropagation(control);
+    L.DomEvent.disableScrollPropagation(control);
+    const handleClick = (event: MouseEvent) => {
+      if (!(event.target instanceof HTMLButtonElement)) return;
+      const selected = event.target.dataset.layer;
+      if (selected === "streets" || selected === "satellite") onChange(selected);
+    };
+    control.addEventListener("click", handleClick);
+    return () => {
+      control.removeEventListener("click", handleClick);
+      L.DomEvent.off(control);
+    };
+  }, [onChange]);
+
+  return (
+    <div className="leaflet-top leaflet-right">
+      <div ref={controlRef} className="leaflet-control map-layer-selector" role="group" aria-label="Camada do mapa">
+        <button type="button" data-layer="streets" aria-pressed={layer === "streets"}>Ruas</button>
+        <button type="button" data-layer="satellite" aria-pressed={layer === "satellite"}>Satélite</button>
+      </div>
+    </div>
+  );
+}
 
 function FocusPosition({ latitude, longitude }: Pick<Props, "latitude" | "longitude">) {
   const map = useMap();
@@ -198,7 +239,7 @@ function AnimatedVehicleMarker({
   );
 }
 
-export default function TrackerMap({
+function LeafletTrackerMap({
   latitude,
   longitude,
   name,
@@ -215,8 +256,10 @@ export default function TrackerMap({
   focusDeviceId,
   focusRequest,
   onVehicleMarkerClick,
+  layerSelector = false,
 }: Props) {
   const markerRefs = useRef(new Map<number, L.Marker>());
+  const [baseLayer, setBaseLayer] = useState<BaseLayer>("streets");
   const icon = getVehicleIcon(
     state === "static" ? "parked" : state,
     name,
@@ -230,11 +273,41 @@ export default function TrackerMap({
       scrollWheelZoom
       className="tracker-map"
     >
-      <TileLayer
-        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-        url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-        maxZoom={19}
-      />
+      {!layerSelector ? (
+        <TileLayer
+          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+          maxZoom={19}
+        />
+      ) : baseLayer === "streets" && cartoApiKey ? (
+        <TileLayer
+          attribution={cartoAttribution}
+          url={`https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png${cartoKeyQuery}`}
+          maxZoom={20}
+        />
+      ) : baseLayer === "streets" ? (
+        <TileLayer
+          attribution={osmAttribution}
+          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+          maxZoom={19}
+        />
+      ) : (
+        <>
+          <TileLayer
+            attribution='Tiles &copy; Esri'
+            url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+            maxZoom={19}
+          />
+          {cartoApiKey && (
+            <TileLayer
+              attribution={cartoAttribution}
+              url={`https://basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png${cartoKeyQuery}`}
+              maxZoom={19}
+            />
+          )}
+        </>
+      )}
+      {layerSelector && <BaseLayerSelector layer={baseLayer} onChange={setBaseLayer} />}
       {route.length > 1 && (
         <Polyline
           positions={route}
@@ -268,6 +341,7 @@ export default function TrackerMap({
             />
           );
         }
+
         return (
           <Polygon
             key={`${area}-${index}`}
@@ -303,4 +377,10 @@ export default function TrackerMap({
       )}
     </MapContainer>
   );
+}
+
+export default function TrackerMap(props: Props) {
+  const apiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY?.trim();
+  if (!props.layerSelector || !apiKey) return <LeafletTrackerMap {...props} />;
+  return <GoogleTrackerMap {...props} apiKey={apiKey} fallback={<LeafletTrackerMap {...props} />} />;
 }
