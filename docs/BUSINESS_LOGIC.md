@@ -18,7 +18,7 @@
 - Permissões efectivas são limitadas pelo role, ajustes individuais e planos activos de todos os antepassados. Sem plano activo, módulos são bloqueados; Developer ignora os limites do plano.
 - O plano da organização-mãe limita módulos e quotas de toda a árvore. Suspender uma organização suspende o acesso das filhas.
 - Owner cria organizações-filhas com o plano da organização-mãe; só Developer escolhe ou altera planos.
-- O código local inclui quota transaccional de Owner para veículos, utilizadores e organizações-filhas, mas depende do rascunho `docs/drafts/020_atomic_organization_quotas.sql`. Este rascunho foi adiado; não aplicar nem publicar essa parte enquanto o desenho de substituição às organizações não for aprovado.
+- O código inclui quota transaccional de Owner para veículos, utilizadores e organizações-filhas e depende das RPCs em `docs/drafts/020_atomic_organization_quotas.sql`. O utilizador reportou a execução deste SQL no Supabase em 2026-12-11, mas não sabe se já tinha sido aplicado. A presença e as permissões das RPCs não foram verificadas independentemente; não voltar a executar sem primeiro confirmar o estado remoto por leitura.
 - Planos comerciais são limites por organização; presets são atalhos de permissões de utilizador, nunca substituem o plano.
 - Arquivar uma organização é reversível e não apaga registos. Apenas a organização seleccionada é marcada como arquivada; o seu estado passa a suspenso, bloqueando o acesso de toda a árvore. As filhas e os dados permanecem inalterados. Restaurar repõe o estado anterior e volta a permitir acesso se esse estado era activo. Owner pode arquivar descendentes, mas não a própria organização principal, para evitar auto-bloqueio.
 

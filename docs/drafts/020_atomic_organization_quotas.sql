@@ -1,4 +1,6 @@
--- Review-only migration. Do not apply until explicitly approved.
+-- The user reported applying this SQL to Supabase on 2026-12-11, but is unsure
+-- whether it had already been applied. Verify remote functions and privileges
+-- with read-only queries before any further execution.
 -- Serializes quota-consuming writes on the organization-tree root row.
 
 create or replace function public.assert_organization_quota(

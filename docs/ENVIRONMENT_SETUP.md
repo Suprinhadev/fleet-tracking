@@ -59,7 +59,7 @@ docker compose logs --tail=100 traccar database
 
 Numa base nova, aplicar migrations 001-016 pela ordem numérica. Numa base existente, nunca reaplicar às cegas: comparar o schema e o ledger primeiro. Neste projecto, o ledger contém apenas 001–007; os efeitos de 014 foram confirmados no catálogo e as colunas de 015/016 existem. Reconciliar antes de executar qualquer migration ou deployment; não inserir versões manualmente.
 
-A migration 008 deixa os campos de organização nulos até ao mapeamento dos dados legados. Foi encontrado um Owner activo sem organização e duas atribuições sem organização. Confirmar e associar perfis e atribuições aos dispositivos/organizações correctos antes de activar o novo isolamento; não fazer backfill automático sem política aprovada.
+A migration 008 deixa os campos de organização nulos até ao mapeamento dos dados legados. Uma consulta de leitura em 2026-12-02 encontrou um Owner activo sem organização e duas atribuições sem organização. Em 2026-12-11, o utilizador reportou que a conta Owner era de teste e que a eliminou, juntamente com `teste 2`; as eliminações e o estado das atribuições não foram verificados independentemente. Confirmar que não restam atribuições órfãs; não fazer backfill automático sem política aprovada.
 
 Adicionar às Redirect URLs permitidas do Supabase Auth o endereço da aplicação terminado em `/reset-password`. Em desenvolvimento, usar a origem/porta efectivamente escolhida pelo Next.js (por exemplo `http://localhost:3001/reset-password`); em produção, adicionar o domínio HTTPS publicado. O pedido público de recuperação usa a origem actual do frontend. `SUPABASE_PASSWORD_RESET_REDIRECT_URL` continua a configurar o redirect dos emails enviados pela API administrativa.
 

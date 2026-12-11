@@ -50,7 +50,7 @@ O módulo `src/config.ts` usa `dotenv/config` e falha no arranque quando falta q
 
 O Programador é o único papel global. O Dono só acede à própria organização e às descendentes; os outros papéis mantêm filtros de veículos atribuídos.
 
-O backend local contém RPCs para quotas atómicas de Owner, mas depende do rascunho `docs/drafts/020_atomic_organization_quotas.sql`, que não foi aplicado e foi adiado enquanto se redesenha o isolamento sem organizações. Não publicar essas alterações juntamente com correções independentes da API.
+O backend usa RPCs para quotas atómicas de Owner definidas em `docs/drafts/020_atomic_organization_quotas.sql`. O utilizador reportou que executou o SQL no Supabase em 2026-12-11, mas não sabe se já tinha sido aplicado; a presença e as permissões das funções não foram verificadas independentemente. Confirmar o estado remoto por leitura antes de voltar a executar o SQL.
 
 ## Autenticação
 

@@ -4,11 +4,11 @@
 
 ### Fase 1: associação de dados pendente
 
-A aplicação das migrations 008–019 foi confirmada pelo utilizador; atribuir organizações aos dados legados continua pendente. Uma consulta de leitura em 2026-12-02 encontrou um Owner activo sem `organization_id` e duas atribuições `user_devices` sem organização; os veículos activos tinham organização. O novo backend falha fechado sem organização, pelo que esse Owner perderá acesso após deployment. Confirmar a organização correcta antes de deployment; não fazer backfill sem aprovação da política e do alvo.
+A aplicação das migrations 008–019 foi confirmada pelo utilizador; atribuir organizações aos dados legados continua pendente. Uma consulta de leitura em 2026-12-02 encontrou um Owner activo sem `organization_id` e duas atribuições `user_devices` sem organização; os veículos activos tinham organização. Em 2026-12-11, o utilizador identificou o Owner como uma conta de teste e reportou que a eliminou, juntamente com a conta `teste 2`. Esta eliminação e o estado das duas atribuições não foram verificados independentemente; confirmar que não restam atribuições órfãs antes de considerar o problema resolvido.
 
 ### Fase 3: validação/configuração pendente
 
-O utilizador confirmou a aplicação das migrations 010, 011 e 012. Ainda dependem de configuração os planos/permissões reais e de validação a hierarquia e revogação de sessões. O rascunho `docs/drafts/020_atomic_organization_quotas.sql` não foi aplicado e está adiado enquanto se prepara a remoção do modelo de organizações.
+O utilizador confirmou a aplicação das migrations 010, 011 e 012. Ainda dependem de configuração os planos/permissões reais e de validação a hierarquia e revogação de sessões. Em 2026-12-11, o utilizador reportou que executou `docs/drafts/020_atomic_organization_quotas.sql` no Supabase, sem saber se já tinha sido aplicada anteriormente. A presença e as permissões das RPCs não foram verificadas independentemente; não voltar a executar o SQL sem primeiro confirmar o estado remoto por leitura.
 
 ### Revogação global de sessões
 

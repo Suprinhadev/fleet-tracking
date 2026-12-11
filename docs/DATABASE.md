@@ -32,7 +32,7 @@ Aplicar por ordem:
 O utilizador confirmou que as migrations 008–019 estão aplicadas no remoto e que não há migrations pendentes. Não as reaplicar. Uma consulta anterior ao ledger encontrou apenas 001–007; esta divergência de histórico deve ser tratada separadamente, sem inserir registos manualmente no ledger. Consultas de leitura também confirmaram efeitos de segurança de 014 e campos de 015/016.
 O fluxo de eliminação lógica depende de `deleted_at` e `deleted_by`; a migration 013 está incluída na confirmação remota de 008–019.
 
-`docs/drafts/020_atomic_organization_quotas.sql` é um rascunho, não uma migration da sequência acima. Foi adiado porque está planeada a remoção do modelo de organizações; não aplicar nem publicar o backend local que depende dessas funções antes do desenho substituto ser aprovado.
+`docs/drafts/020_atomic_organization_quotas.sql` não faz parte da sequência numerada acima. Em 2026-12-11, o utilizador reportou que a executou no Supabase, mas não sabe se já tinha sido aplicada antes. A presença e as permissões das funções não foram verificadas independentemente. Como o backend deste branch depende dessas RPCs, confirmar a sua definição e permissões com consultas somente de leitura antes de executar qualquer SQL novamente. Não inserir manualmente uma versão no ledger; reconciliar o histórico separadamente.
 
 ### Estado de reconciliação pendente
 

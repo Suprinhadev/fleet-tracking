@@ -51,7 +51,7 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 - Migrations 010–012 incluídas na confirmação de aplicação remota 008–019.
 - Pendente: validar atribuições de plano/permissões e a hierarquia com dados reais.
 - Implementado localmente: verificações de quota de Owner serializadas pela raiz da árvore e gravação do recurso na mesma transacção SQL; Developer mantém bypass.
-- Adiado: quotas atómicas ligadas a organizações (`docs/drafts/020_atomic_organization_quotas.sql`). Não aplicar; definir primeiro o substituto de isolamento, planos e quotas para a Fase 3.
+- Implementado no código: quotas atómicas ligadas a organizações (`docs/drafts/020_atomic_organization_quotas.sql`). O utilizador reportou ter executado o SQL no Supabase em 2026-12-11, mas não sabe se já tinha sido aplicado. Verificar por leitura as RPCs e permissões remotas antes de qualquer nova execução; a migration ainda não faz parte da sequência numerada nem do ledger reconciliado.
 
 ## Estado da Fase 4
 
