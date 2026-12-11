@@ -491,6 +491,13 @@ button { cursor: pointer; }
   background: transparent;
 }
 
+.search-empty-message {
+  margin: 8px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
 .notification-button { margin-left: auto; position: relative; }
 .notification-button span {
   position: absolute;

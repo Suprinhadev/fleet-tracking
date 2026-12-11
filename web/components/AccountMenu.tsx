@@ -8,11 +8,15 @@ import { ConfirmDialog, Drawer } from "./DashboardUI";
 
 export type Profile = {
   id: string;
+  userId?: string;
   displayName: string | null;
   email: string | null;
   contact: string | null;
   whatsapp: string | null;
   emailVerificationRequired: boolean;
+  role?: string | null;
+  organizationId?: string | null;
+  organizationName?: string | null;
 };
 
 type ProfileUpdate = {

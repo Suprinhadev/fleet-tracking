@@ -75,7 +75,7 @@ async function mockDashboard(page: Page, options: {
     }
     expect(request.method()).toBe("GET");
     const response = path === "/api/access/me"
-      ? { role: "owner", displayName: "Dono de teste", deviceIds: [], effectivePermissions: ["alerts.view"], planCode: "complete", playbackMaxDays: 0, accessBlockedReason: null }
+      ? { role: "owner", displayName: "Dono de teste", deviceIds: [], effectivePermissions: ["alerts.view", "vehicles.view"], planCode: "complete", playbackMaxDays: 0, accessBlockedReason: null }
       : [];
     return route.fulfill({ status: 200, json: response });
   });
@@ -162,6 +162,8 @@ for (const width of [375, 320]) {
     await page.keyboard.press("Escape");
     await expect(panel).toHaveCount(0);
     await expect(bell).toBeFocused();
+    await page.getByRole("button", { name: "Abrir menu" }).click();
+    await page.locator(".nav-item").filter({ hasText: "Veículos" }).click();
     await bell.click();
     await page.getByRole("textbox", { name: "Pesquisar veículos" }).click();
     await expect(panel).toHaveCount(0);

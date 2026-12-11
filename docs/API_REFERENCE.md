@@ -382,6 +382,10 @@ Filtros opcionais: `from` e `to` (data/hora ISO com fuso), `entity` (`alert`, `g
 
 Autenticação. Retorna o utilizador da aplicação com role, nome e IDs atribuídos.
 
+### `GET /api/access/me/profile`
+
+Autenticação. Retorna os dados do perfil da sessão autenticada (`id`, `userId`, `email`, `displayName`, `role`, `organizationId`, `organizationName`, `contact`, `whatsapp` e `emailVerificationRequired`). A resposta limita-se aos dados do próprio utilizador e não inclui segredos.
+
 ### `GET /api/access/users`
 
 Developer ou owner. Lista utilizadores Auth/Supabase enriquecidos com perfil, atribuições e permissões, incluindo `blockedUntil`, `deletedAt` e `deletionReason`. Owner recebe apenas utilizadores da própria árvore organizacional; Developer recebe todos.

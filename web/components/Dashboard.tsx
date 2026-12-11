@@ -801,7 +801,22 @@ function isOwnProfile(value: unknown): value is Profile {
     typeof profile.emailVerificationRequired === "boolean" &&
     ["displayName", "email", "contact", "whatsapp"].every(
       (key) => profile[key] === null || typeof profile[key] === "string",
+    ) &&
+    ["userId", "role", "organizationId", "organizationName"].every(
+      (key) => profile[key] === undefined || profile[key] === null || typeof profile[key] === "string",
     );
+}
+
+function matchesSearchTerm(term: string, values: Array<string | null | undefined>) {
+  return !term || values.some((value) => value?.toLowerCase().includes(term));
+}
+
+function SearchEmptyMessage({ term }: { term: string }) {
+  return (
+    <p className="search-empty-message" role="status">
+      Nenhum resultado encontrado para “{term}”.
+    </p>
+  );
 }
 
 function getPlatformStatusLabel(status: PlatformCheckStatus) {
@@ -1005,6 +1020,7 @@ export default function Dashboard() {
   const [tripSummaryOpen, setTripSummaryOpen] = useState(false);
   const tripSummaryTriggerRef = useRef<HTMLButtonElement>(null);
   const tripSummaryContentRef = useRef<HTMLDivElement>(null);
+  const [tripStopDurations, setTripStopDurations] = useState<Record<number, number | null>>({});
   const selectedTripDeviceIds = useMemo(() => {
     const visibleIds = new Set(devices.map((device) => device.id));
     return tripDeviceIds === null ? [...visibleIds] : tripDeviceIds.filter((id) => visibleIds.has(id));
@@ -1012,7 +1028,6 @@ export default function Dashboard() {
   const selectedTripDeviceSet = useMemo(() => new Set(selectedTripDeviceIds), [selectedTripDeviceIds]);
   const tripVisibleDeviceIdsSignature = devices.map((device) => device.id).join(",");
   const [tripFailedIds, setTripFailedIds] = useState<number[]>([]);
-  const [tripStopDuration, setTripStopDuration] = useState<number | null>(null);
   const [tripReportDeviceIds, setTripReportDeviceIds] = useState<number[]>([]);
   const tripReportRequestRef = useRef(0);
   const [overviewTrips, setOverviewTrips] = useState<TripReport[]>([]);
@@ -1182,7 +1197,87 @@ export default function Dashboard() {
     useState<VehicleActionMenuState | null>(null);
   const vehicleActionMenuRef = useRef<HTMLDivElement>(null);
   const vehicleActionTriggerRefs = useRef(new Map<number, HTMLButtonElement>());
-  const tripSummary = useMemo(() => summarizeTripReports(trips), [trips]);
+  const searchTerm = search.trim().toLowerCase();
+  const tripReportSearchDeviceIds = useMemo(() => tripReportDeviceIds.filter((id) => {
+    const device = devices.find((candidate) => candidate.id === id);
+    return matchesSearchTerm(searchTerm, [device?.name, device?.plate]);
+  }), [devices, searchTerm, tripReportDeviceIds]);
+  const tripReportSearchDeviceIdSet = useMemo(
+    () => new Set(tripReportSearchDeviceIds),
+    [tripReportSearchDeviceIds],
+  );
+  const searchedTrips = useMemo(
+    () => trips.filter((trip) => tripReportSearchDeviceIdSet.has(trip.deviceId)),
+    [tripReportSearchDeviceIdSet, trips],
+  );
+  const searchedTripFailedIds = useMemo(
+    () => tripFailedIds.filter((id) => tripReportSearchDeviceIdSet.has(id)),
+    [tripFailedIds, tripReportSearchDeviceIdSet],
+  );
+  const tripSummary = useMemo(() => summarizeTripReports(searchedTrips), [searchedTrips]);
+  const tripStopDuration = tripReportSearchDeviceIds.length > 0 &&
+      tripReportSearchDeviceIds.every((id) =>
+        !searchedTripFailedIds.includes(id) && typeof tripStopDurations[id] === "number",
+      )
+    ? tripReportSearchDeviceIds.reduce((total, id) => total + (tripStopDurations[id] || 0), 0)
+    : null;
+  useEffect(() => {
+    if (
+      activeSection !== "trips" ||
+      !selectedTrip ||
+      tripReportSearchDeviceIdSet.has(selectedTrip.deviceId)
+    ) return;
+    tripLoadRequestRef.current += 1;
+    setSelectedTrip(null);
+    setTripRoute([]);
+    setTripStops([]);
+    setTripPlaybackIndex(0);
+    setTripPlaybackPlaying(false);
+  }, [activeSection, selectedTrip, tripReportSearchDeviceIdSet]);
+  const searchedOrganizations = useMemo(
+    () => organizations.filter((organization) =>
+      organization.status === organizationStatusTab &&
+      matchesSearchTerm(searchTerm, [
+        organization.name,
+        organization.kind,
+        organization.contact_name,
+        organization.email,
+        organization.phone,
+        organization.nuit,
+        organization.planCode,
+      ]),
+    ),
+    [organizationStatusTab, organizations, searchTerm],
+  );
+  const searchedFleetUsers = useMemo(
+    () => fleetUsers.filter((user) =>
+      userLifecycleStatus(user) === userStatusTab &&
+      matchesSearchTerm(searchTerm, [
+        user.displayName,
+        user.email,
+        getRoleLabel(user.role),
+        organizations.find((organization) => organization.id === user.organizationId)?.name,
+      ]),
+    ),
+    [fleetUsers, organizations, searchTerm, userStatusTab],
+  );
+  const searchedVehicleGroups = useMemo(
+    () => vehicleGroups.filter((group) => {
+      const organizationName = organizations.find(
+        (organization) => organization.id === group.organization_id,
+      )?.name;
+      const memberDevices = (group.vehicle_group_members || []).map((member) =>
+        devices.find((device) => device.id === member.traccar_device_id),
+      );
+      return matchesSearchTerm(searchTerm, [
+        group.name,
+        group.description,
+        organizationName,
+        ...memberDevices.flatMap((device) => [device?.name, device?.plate]),
+      ]);
+    }),
+    [devices, organizations, searchTerm, vehicleGroups],
+  );
 
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -1732,7 +1827,7 @@ export default function Dashboard() {
     setTripPickerOpen(false);
     setTripReportDeviceIds([]);
     setTripFailedIds([]);
-    setTripStopDuration(null);
+    setTripStopDurations({});
     setTripsLoading(false);
     setTripsLoadError("");
     setRolePresetsOpen(false);
@@ -2890,7 +2985,7 @@ export default function Dashboard() {
     setTrips([]);
     setTripsLoading(false);
     setTripsLoadError("");
-    setTripStopDuration(null);
+    setTripStopDurations({});
     setTripReportDeviceIds([]);
     setTripFailedIds([]);
     setSelectedTrip(null);
@@ -2932,7 +3027,7 @@ export default function Dashboard() {
     setTripsLoading(true);
     setTripsLoadError("");
     setTripFailedIds([]);
-    setTripStopDuration(null);
+    setTripStopDurations({});
     setSelectedTrip(null);
     setTripRoute([]);
     setTripPlaybackIndex(0);
@@ -2986,37 +3081,39 @@ export default function Dashboard() {
       setTrips(normalizeTripReports(reports));
       setTripReportDeviceIds(ids);
       setTripFailedIds(failedIds);
-      let stopDuration = 0;
       let stopsFailed = failedIds.length > 0;
+      const stopDurations: Record<number, number | null> = {};
+      successfulIds.forEach((id) => { stopDurations[id] = null; });
       for (let offset = 0; offset < successfulIds.length; offset += 4) {
-        const results = await Promise.all(successfulIds.slice(offset, offset + 4).map(async (deviceId) => {
+        const batchDeviceIds = successfulIds.slice(offset, offset + 4);
+        const results = await Promise.all(batchDeviceIds.map(async (deviceId) => {
           try {
             const stopResponse = await fetch(`${baseUrl}/api/reports/stops?${reportRangeParams({ deviceId, ...range })}`, {
               headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
             });
-            if (!stopResponse.ok) return null;
+            if (!stopResponse.ok) return { deviceId, duration: null };
             const stops: unknown = await stopResponse.json();
-            if (!Array.isArray(stops)) return null;
+            if (!Array.isArray(stops)) return { deviceId, duration: null };
             let total = 0;
             for (const stop of stops) {
-              if (!stop || typeof stop !== "object") return null;
+              if (!stop || typeof stop !== "object") return { deviceId, duration: null };
               const duration = typeof stop.duration === "number" ? stop.duration :
                 Date.parse(stop.endTime) - Date.parse(stop.startTime);
-              if (!Number.isFinite(duration) || duration < 0) return null;
+              if (!Number.isFinite(duration) || duration < 0) return { deviceId, duration: null };
               total += duration;
             }
-            return total;
+            return { deviceId, duration: total };
           } catch {
-            return null;
+            return { deviceId, duration: null };
           }
         }));
         if (reportRequest !== tripReportRequestRef.current) return;
         for (const result of results) {
-          if (result === null) stopsFailed = true;
-          else stopDuration += result;
+          stopDurations[result.deviceId] = result.duration;
+          if (result.duration === null) stopsFailed = true;
         }
       }
-      setTripStopDuration(stopsFailed ? null : stopDuration);
+      setTripStopDurations(stopDurations);
       if (stopsFailed && !failedIds.length) showFeedback("error", "Não foi possível calcular o tempo parado para todos os veículos.");
     } catch {
       if (reportRequest !== tripReportRequestRef.current) return;
@@ -5132,10 +5229,15 @@ export default function Dashboard() {
     ? deletedVehicles
     : devices;
   const searchedDevices = vehicleListSource.filter((device) => {
-    const matchesSearch =
-      `${device.name} ${accessRoleCode === "developer" ? device.uniqueId || "" : ""} ${device.category || ""} ${device.plate || ""} ${device.brand || ""} ${device.model || ""} ${device.ownerName || ""}`
-        .toLowerCase()
-        .includes(search.toLowerCase());
+    const matchesSearch = matchesSearchTerm(searchTerm, [
+      device.name,
+      accessRoleCode === "developer" ? device.uniqueId : null,
+      device.category,
+      device.plate,
+      device.brand,
+      device.model,
+      device.ownerName,
+    ]);
     return matchesSearch;
   });
 
@@ -5165,13 +5267,11 @@ export default function Dashboard() {
           ),
         ),
       );
-  const mapSearchTerm = `${search} ${mapSearch}`.trim().toLowerCase();
+  const mapSearchTerm = mapSearch.trim().toLowerCase();
   const mapFilteredDevices = mapScopeDevices
     .filter((device) => {
       if (!mapSearchTerm) return true;
-      return `${device.name} ${device.plate || ""}`
-        .toLowerCase()
-        .includes(mapSearchTerm);
+      return matchesSearchTerm(mapSearchTerm, [device.name, device.plate]);
     })
     .filter((device) => {
       const state = getVehicleDisplayState(positionsByDevice.get(device.id), device);
@@ -5289,26 +5389,28 @@ export default function Dashboard() {
   }, [activeSection, selectedDevice?.id, sessionReady]);
 
   function downloadTripReportCsv() {
-    if (!hasAccess("trips.export") || tripsLoading || trips.length === 0) return;
+    if (!hasAccess("trips.export") || tripsLoading || searchedTrips.length === 0) return;
 
-    const reportDevice = devices.find((device) => device.id === tripReportDeviceIds[0]);
+    const reportDevice = devices.find((device) => device.id === tripReportSearchDeviceIds[0]);
     const csv = buildTripReportCsv({
       deviceName: reportDevice?.name || "Veículo",
       plate: reportDevice?.plate,
-      vehicles: tripReportDeviceIds.map((id) => {
+      vehicles: tripReportSearchDeviceIds.map((id) => {
         const device = devices.find((item) => item.id === id);
-        return { id, name: device?.name || `Veículo ${id}`, plate: device?.plate, failed: tripFailedIds.includes(id) };
+        return { id, name: device?.name || `Veículo ${id}`, plate: device?.plate, failed: searchedTripFailedIds.includes(id) };
       }),
       period: tripReportPeriodLabel,
-      trips,
-      selectedTrip,
+      trips: searchedTrips,
+      selectedTrip: selectedTrip && tripReportSearchDeviceIdSet.has(selectedTrip.deviceId)
+        ? selectedTrip
+        : null,
       stops: tripStops,
     });
     const blob = new Blob([`\uFEFF${csv}`], {
       type: "text/csv;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
-    const vehicleFileName = (tripReportDeviceIds.length > 1 ? "frota" : reportDevice?.name || "veiculo")
+    const vehicleFileName = (tripReportSearchDeviceIds.length > 1 ? "frota" : reportDevice?.name || "veiculo")
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
@@ -5323,7 +5425,7 @@ export default function Dashboard() {
   }
 
   function printTripReport() {
-    if (!hasAccess("reports.export") || tripsLoading || trips.length === 0) return;
+    if (!hasAccess("reports.export") || tripsLoading || searchedTrips.length === 0) return;
     window.print();
   }
 
@@ -5884,22 +5986,29 @@ export default function Dashboard() {
           >
             <Menu size={20} />
           </button>
-          <label className="search-box">
-            <Search size={17} aria-hidden="true" />
-            <input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" || activeSection === "map" || activeSection === "vehicles") {
-                  return;
-                }
-                if (hasAccess("vehicles.view")) navigateToSection("vehicles");
-                else if (hasAccess("map.view")) navigateToSection("map");
-              }}
-              aria-label="Pesquisar veículos"
-              placeholder="Pesquisar veículos por nome ou matrícula"
-            />
-          </label>
+          {!["overview", "audit", "geofences", "alerts", "map", "settings"].includes(activeSection) && (
+            <label className="search-box">
+              <Search size={17} aria-hidden="true" />
+              <input
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                aria-label={activeSection === "trips"
+                  ? "Pesquisar viagens"
+                  : activeSection === "users"
+                    ? usersActiveTab === "organizations"
+                      ? "Pesquisar organizações"
+                      : "Pesquisar utilizadores"
+                    : "Pesquisar veículos"}
+                placeholder={activeSection === "trips"
+                  ? "Pesquisar viagens por veículo ou matrícula"
+                  : activeSection === "users"
+                    ? usersActiveTab === "organizations"
+                      ? "Pesquisar organizações por nome, email ou contacto"
+                      : "Pesquisar utilizadores por nome ou email"
+                    : "Pesquisar veículos por nome ou matrícula"}
+              />
+            </label>
+          )}
           <div className="notification-wrap" ref={notificationWrapRef}>
             <button
               type="button"
@@ -6074,10 +6183,10 @@ export default function Dashboard() {
                 <div className="trip-export-menu" aria-label="Exportar relatório">
                 {tripsLoading ? <p>A carregar viagens…</p> : tripsLoadError ? (
                   <p>Relatório indisponível.</p>
-                ) : trips.length === 0 ? <p>Sem viagens para exportar.</p> : null}
+                ) : searchedTrips.length === 0 ? <p>Sem viagens para exportar.</p> : null}
                 {hasAccess("trips.export") && (
                   <button type="button" title="Descarregar relatório CSV"
-                    disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
+                    disabled={tripsLoading || Boolean(tripsLoadError) || searchedTrips.length === 0}
                     onClick={() => {
                       if (tripExportRef.current) tripExportRef.current.open = false;
                       tripExportRef.current?.querySelector("summary")?.focus();
@@ -6088,7 +6197,7 @@ export default function Dashboard() {
                 )}
                 {hasAccess("reports.export") && (
                   <button type="button" title="Imprimir ou guardar como PDF"
-                    disabled={tripsLoading || Boolean(tripsLoadError) || trips.length === 0}
+                    disabled={tripsLoading || Boolean(tripsLoadError) || searchedTrips.length === 0}
                     onClick={() => {
                       if (tripExportRef.current) tripExportRef.current.open = false;
                       tripExportRef.current?.querySelector("summary")?.focus();
@@ -6315,17 +6424,17 @@ export default function Dashboard() {
                   <p className="trip-summary-period">{tripReportPeriodLabel}</p>
                   {tripsLoading ? <p>A carregar resumo…</p> : tripsLoadError ? (
                     <p className="form-error" role="alert">{tripsLoadError}</p>
-                  ) : tripReportDeviceIds.length === 0 ? (
+                  ) : tripReportSearchDeviceIds.length === 0 ? (
                     <p>Não há relatório carregado.</p>
                   ) : (
                     <ul className="trip-summary-list">
-                      {tripReportDeviceIds.map((id) => {
+                      {tripReportSearchDeviceIds.map((id) => {
                         const device = devices.find((item) => item.id === id);
-                        const summary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
+                        const summary = summarizeTripReports(searchedTrips.filter((trip) => trip.deviceId === id));
                         return (
                           <li key={id}>
                             <strong>{device?.name || `Veículo ${id}`}</strong>
-                            {tripFailedIds.includes(id) ? <span>Dados indisponíveis</span> : (
+                            {searchedTripFailedIds.includes(id) ? <span>Dados indisponíveis</span> : (
                               <span>{summary.validCount} viagens · {summary.distanceKm.toFixed(2)} km</span>
                             )}
                           </li>
@@ -6351,7 +6460,7 @@ export default function Dashboard() {
               <KpiCard
                 icon={<Clock3 size={18} />}
                 label="Tempo em movimento"
-                value={tripsLoading ? "Carregando" : tripsLoadError || !tripReportDeviceIds.length
+                value={tripsLoading ? "Carregando" : tripsLoadError || !tripReportSearchDeviceIds.length
                   ? "—" : formatDuration(Math.round(tripSummary.durationMs / 60000) * 60000)}
               />
               <KpiCard
@@ -6359,7 +6468,7 @@ export default function Dashboard() {
                 label="Tempo parado"
                 value={tripsLoading ? "Carregando" : tripStopDuration === null
                   ? "—" : formatDuration(Math.round(tripStopDuration / 60000) * 60000)}
-                note={!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 0 && tripStopDuration === null
+                note={!tripsLoading && !tripsLoadError && tripReportSearchDeviceIds.length > 0 && tripStopDuration === null
                   ? "Dados incompletos" : undefined}
               />
               <KpiCard
@@ -7134,11 +7243,15 @@ export default function Dashboard() {
               {vehicleListDevices.length === 0 ? (
                 <EmptyState
                   icon={<Navigation size={28} />}
-                  title={vehicleListSource.length ? "Sem resultados" : "Sem veículos"}
+                  title={vehicleListSource.length > 0 && searchTerm
+                    ? "Nenhum resultado encontrado"
+                    : vehicleListSource.length > 0 ? "Sem resultados" : "Sem veículos"}
                   description={showDeletedVehicles
                     ? "Não existem veículos eliminados para apresentar."
                     : vehicleListSource.length
-                      ? "Nenhum veículo corresponde à pesquisa ou aos filtros."
+                      ? searchTerm && searchedDevices.length === 0
+                        ? `Nenhum resultado encontrado para “${search.trim()}”.`
+                        : "Nenhum veículo corresponde à pesquisa ou aos filtros."
                       : "Ainda não existem veículos disponíveis para apresentar."}
                   action={vehicleListSource.length ? (
                     <button
@@ -7483,7 +7596,9 @@ export default function Dashboard() {
                             </button>
                           ) : undefined}
                         />
-                      ) : vehicleGroups.map((group) => {
+                      ) : searchedVehicleGroups.length === 0 ? (
+                        <SearchEmptyMessage term={search.trim()} />
+                      ) : searchedVehicleGroups.map((group) => {
                         const organizationName = organizations.find(
                           (organization) => organization.id === group.organization_id,
                         )?.name || "Organização não disponível";
@@ -7645,13 +7760,19 @@ export default function Dashboard() {
               <aside className="trips-filters">
                 <div className="trip-list">
                   {!tripsLoading && tripsLoadError && <p className="form-error" role="alert">{tripsLoadError}</p>}
-                  {!tripsLoading && !tripsLoadError && tripFailedIds.length > 0 && (
+                  {!tripsLoading && !tripsLoadError && searchedTripFailedIds.length > 0 && (
                     <p className="trip-data-warning" role="status">
-                      Não foi possível obter viagens de: {tripFailedIds.map((id) => devices.find((device) => device.id === id)?.name || `Veículo ${id}`).join(", ")}. Os totais são parciais.
+                      Não foi possível obter viagens de: {searchedTripFailedIds.map((id) => devices.find((device) => device.id === id)?.name || `Veículo ${id}`).join(", ")}. Os totais são parciais.
                     </p>
                   )}
                   {tripsLoading && <p className="trip-empty">Carregando viagens…</p>}
-                  {!tripsLoading && !tripsLoadError && trips.length === 0 && tripFailedIds.length === 0 && (
+                  {!tripsLoading && !tripsLoadError && tripReportDeviceIds.length > 0 &&
+                    searchTerm && tripReportSearchDeviceIds.length === 0 && (
+                    <SearchEmptyMessage term={search.trim()} />
+                  )}
+                  {!tripsLoading && !tripsLoadError && searchedTrips.length === 0 &&
+                    searchedTripFailedIds.length === 0 &&
+                    !(tripReportDeviceIds.length > 0 && searchTerm && tripReportSearchDeviceIds.length === 0) && (
                     <EmptyState
                       className="trip-empty-state"
                       compact
@@ -7675,7 +7796,7 @@ export default function Dashboard() {
                     </p>
                   )}
                   {!tripsLoading &&
-                    trips.map((trip, index) => {
+                    searchedTrips.map((trip, index) => {
                       const time = new Date(trip.startTime);
                       const timeLabel = Number.isFinite(time.getTime())
                         ? new Intl.DateTimeFormat("pt-MZ", {
@@ -7694,7 +7815,7 @@ export default function Dashboard() {
                           >
                             <span className="trip-item-heading">
                               <strong>{timeLabel}</strong>
-                              {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
+                              {tripReportSearchDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
                               <b>Dados inválidos</b>
                             </span>
                             <small>{trip.issue}</small>
@@ -7710,7 +7831,7 @@ export default function Dashboard() {
                         >
                           <span className="trip-item-heading">
                             <strong>{timeLabel}</strong>
-                            {tripReportDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
+                            {tripReportSearchDeviceIds.length > 1 && <span>{devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}</span>}
                             <b>{((trip.distanceMeters ?? 0) / 1000).toFixed(2)} km</b>
                           </span>
                           <small>
@@ -7880,7 +8001,7 @@ export default function Dashboard() {
                   showVehicleMarker={Boolean(selectedTrip && tripPlaybackPoint)}
                 />
               </section>
-              {hasAccess("reports.export") && !tripsLoading && trips.length > 0 && (
+              {hasAccess("reports.export") && !tripsLoading && searchedTrips.length > 0 && (
                 <section className="trip-print-report">
                   <table className="trip-print-page">
                     <thead aria-hidden="true"><tr><td /></tr></thead>
@@ -7893,14 +8014,14 @@ export default function Dashboard() {
                     </div>
                     <small>Gerado em {new Date().toLocaleString("pt-MZ")}</small>
                   </header>
-                  {tripReportDeviceIds.length === 1 && (
+                  {tripReportSearchDeviceIds.length === 1 && (
                     <p>
-                      <strong>Veículo:</strong> {devices.find((device) => device.id === tripReportDeviceIds[0])?.name || "Veículo"}
-                      {devices.find((device) => device.id === tripReportDeviceIds[0])?.plate ? ` · Matrícula ${devices.find((device) => device.id === tripReportDeviceIds[0])?.plate}` : ""}
+                      <strong>Veículo:</strong> {devices.find((device) => device.id === tripReportSearchDeviceIds[0])?.name || "Veículo"}
+                      {devices.find((device) => device.id === tripReportSearchDeviceIds[0])?.plate ? ` · Matrícula ${devices.find((device) => device.id === tripReportSearchDeviceIds[0])?.plate}` : ""}
                     </p>
                   )}
                   <p><strong>Período:</strong> {tripReportPeriodLabel}</p>
-                  {tripFailedIds.length > 0 && <p className="trip-print-warning">Dados incompletos; os totais são parciais.</p>}
+                  {searchedTripFailedIds.length > 0 && <p className="trip-print-warning">Dados incompletos; os totais são parciais.</p>}
                   <div className="trip-print-summary">
                     <div><span>Viagens válidas</span><strong>{tripSummary.validCount}</strong></div>
                     <div><span>Viagens inválidas</span><strong>{tripSummary.invalidCount}</strong></div>
@@ -7922,16 +8043,16 @@ export default function Dashboard() {
                       </strong>
                     </div>
                   </div>
-                  {tripReportDeviceIds.length > 1 && (
+                  {tripReportSearchDeviceIds.length > 1 && (
                     <>
                       <h2>Resumo por veículo</h2>
                       <table>
                         <thead><tr><th>Veículo / Matrícula</th><th>Viagens válidas</th><th>Viagens inválidas</th><th>Distância</th><th>Estado</th></tr></thead>
                         <tbody>
-                          {tripReportDeviceIds.map((id) => {
+                          {tripReportSearchDeviceIds.map((id) => {
                             const device = devices.find((item) => item.id === id);
-                            const vehicleSummary = summarizeTripReports(trips.filter((trip) => trip.deviceId === id));
-                            const failed = tripFailedIds.includes(id);
+                            const vehicleSummary = summarizeTripReports(searchedTrips.filter((trip) => trip.deviceId === id));
+                            const failed = searchedTripFailedIds.includes(id);
                             return (
                               <tr key={id}>
                                 <td>{device?.name || `Veículo ${id}`}{device?.plate ? ` · ${device.plate}` : ""}</td>
@@ -7962,7 +8083,7 @@ export default function Dashboard() {
                         </tr>
                       </thead>
                       <tbody>
-                        {trips.map((trip, index) => (
+                        {searchedTrips.map((trip, index) => (
                           <tr key={`${trip.deviceId}-${trip.startTime}-${index}`}>
                             <td>
                               {devices.find((device) => device.id === trip.deviceId)?.name || `Veículo ${trip.deviceId}`}
@@ -8519,7 +8640,9 @@ export default function Dashboard() {
                           </button>
                         ) : undefined}
                       />
-                    ) : organizations.filter((organization) => organization.status === organizationStatusTab).map((organization) => (
+                    ) : searchedOrganizations.length === 0 ? (
+                      <SearchEmptyMessage term={search.trim()} />
+                    ) : searchedOrganizations.map((organization) => (
                       <article key={organization.id}>
                         <strong>{organization.name}</strong>
                         <span>
@@ -8608,9 +8731,11 @@ export default function Dashboard() {
                     </button>
                   ) : undefined}
                 />
+              ) : searchedFleetUsers.length === 0 ? (
+                <SearchEmptyMessage term={search.trim()} />
               ) : (
                 <div className="user-list">
-                  {fleetUsers.filter((user) => userLifecycleStatus(user) === userStatusTab).map((user) => (
+                  {searchedFleetUsers.map((user) => (
                     <article className="user-card" key={user.id}>
                       <div className="user-avatar">
                         {(user.displayName || user.email || "U").charAt(0).toUpperCase()}
@@ -9162,6 +9287,8 @@ export default function Dashboard() {
                       <div><dt>Email</dt><dd>{settingsProfile.email?.trim() || "Não informado"}</dd></div>
                       <div><dt>Contacto</dt><dd>{settingsProfile.contact?.trim() || "Não informado"}</dd></div>
                       <div><dt>WhatsApp</dt><dd>{settingsProfile.whatsapp?.trim() || "Não informado"}</dd></div>
+                      <div><dt>Papel</dt><dd>{settingsProfile.role ? getRoleLabel(settingsProfile.role) : "Não informado"}</dd></div>
+                      <div><dt>Organização</dt><dd>{settingsProfile.organizationName?.trim() || "Sem organização associada"}</dd></div>
                     </dl>
                     {settingsProfile.emailVerificationRequired && <p>Alteração de email a aguardar confirmação.</p>}
                   </>

@@ -44,10 +44,14 @@ test("settings distinguish notification channels from profile and refresh after 
   await mockDashboard(page);
   let profile = {
     id: "settings-test",
+    userId: "settings-test",
     displayName: "Nome inicial",
     email: "old@example.test",
     contact: "123",
     whatsapp: null as string | null,
+    role: "developer",
+    organizationId: null as string | null,
+    organizationName: null as string | null,
     emailVerificationRequired: false,
   };
   const methods: string[] = [];
@@ -66,7 +70,10 @@ test("settings distinguish notification channels from profile and refresh after 
   await page.goto("/");
   await page.getByRole("button", { name: "Definições", exact: true }).click();
   const profileSection = page.getByRole("region", { name: "Meu perfil" });
-  await expect(profileSection.locator("dd")).toHaveText(["Nome inicial", "old@example.test", "123", "Não informado"]);
+  await expect(page.locator(".topbar .search-box")).toHaveCount(0);
+  await expect(profileSection.locator("dd")).toHaveText([
+    "Nome inicial", "old@example.test", "123", "Não informado", "Programador", "Sem organização associada",
+  ]);
   const emailChannel = page.locator(".platform-setting-card").filter({ has: page.getByRole("heading", { name: "Notificações por email" }) });
   const whatsappChannel = page.locator(".platform-setting-card").filter({ has: page.getByRole("heading", { name: "Notificações por WhatsApp" }) });
   await expect(emailChannel.getByRole("status")).toHaveText("Não configurado");
@@ -81,7 +88,9 @@ test("settings distinguish notification channels from profile and refresh after 
   await dialog.getByRole("button", { name: "Guardar perfil" }).click();
   await expect(dialog.getByRole("status")).toContainText("Confirme a alteração de email");
   await dialog.getByRole("button", { name: "Fechar conta" }).click();
-  await expect(profileSection.locator("dd")).toHaveText(["Nome novo", "old@example.test", "123", "456"]);
+  await expect(profileSection.locator("dd")).toHaveText([
+    "Nome novo", "old@example.test", "123", "456", "Programador", "Sem organização associada",
+  ]);
   await expect(profileSection).toContainText("Alteração de email a aguardar confirmação.");
   await expect(emailChannel.getByRole("status")).toHaveText("Não configurado");
   expect(methods).toEqual(["GET", "GET", "PUT", "GET"]);
@@ -105,6 +114,7 @@ test("settings report profile errors and retry without inventing missing values 
   await page.goto("/");
   await page.getByRole("button", { name: "Abrir menu" }).click();
   await page.getByRole("button", { name: "Definições", exact: true }).click();
+  await expect(page.locator(".topbar .search-box")).toHaveCount(0);
   const profileSection = page.getByRole("region", { name: "Meu perfil" });
   const refresh = page.getByRole("button", { name: "Atualizar estado" });
   await expect(profileSection.getByRole("alert")).toContainText("Sessão inválida ou expirada");
@@ -116,7 +126,9 @@ test("settings report profile errors and retry without inventing missing values 
   await refresh.click();
   await expect(profileSection.getByRole("alert")).toContainText("Resposta de perfil inválida");
   await refresh.click();
-  await expect(profileSection.locator("dd")).toHaveText(["Nome inicial", "old@example.test", "Não informado", "Não informado"]);
+  await expect(profileSection.locator("dd")).toHaveText([
+    "Nome inicial", "old@example.test", "Não informado", "Não informado", "Não informado", "Sem organização associada",
+  ]);
 });
 
 test("settings reload after a profile update that may have partially failed", async ({ page }) => {
@@ -135,7 +147,9 @@ test("settings reload after a profile update that may have partially failed", as
   await page.goto("/");
   await page.getByRole("button", { name: "Definições", exact: true }).click();
   const profileSection = page.getByRole("region", { name: "Meu perfil" });
-  await expect(profileSection.locator("dd")).toHaveText(["Nome inicial", "old@example.test", "123", "Não informado"]);
+  await expect(profileSection.locator("dd")).toHaveText([
+    "Nome inicial", "old@example.test", "123", "Não informado", "Não informado", "Sem organização associada",
+  ]);
   await page.getByRole("button", { name: "Menu de conta: Nome inicial, Programador" }).click();
   await page.getByRole("button", { name: "Editar perfil" }).click();
   const dialog = page.getByRole("dialog", { name: "Editar perfil" });
@@ -143,5 +157,7 @@ test("settings reload after a profile update that may have partially failed", as
   await dialog.getByRole("button", { name: "Guardar perfil" }).click();
   await expect(dialog.getByRole("alert")).toContainText("parcialmente aplicada");
   await dialog.getByRole("button", { name: "Fechar conta" }).click();
-  await expect(profileSection.locator("dd")).toHaveText(["Nome inicial", "old@example.test", "456", "Não informado"]);
+  await expect(profileSection.locator("dd")).toHaveText([
+    "Nome inicial", "old@example.test", "456", "Não informado", "Não informado", "Sem organização associada",
+  ]);
 });

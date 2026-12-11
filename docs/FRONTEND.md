@@ -47,7 +47,9 @@ O destino de viagens mantém a seleção por veículo já existente; o indicador
 
 A ficha do veículo abre num drawer/modal a partir da lista ou do cartão rápido do mapa, sem navegar para uma página própria. Mantém os separadores de Resumo, Viagens, Alertas e Auditoria conforme as permissões efectivas e permite imprimir/guardar a ficha como PDF.
 
-As definições da plataforma são apenas de leitura e exclusivas do Programador. Mostram nome, email, contacto e WhatsApp do perfil obtidos de `/api/access/me/profile`, actualizados após alterações no menu da conta. Os canais de notificação por email/WhatsApp são estados distintos do perfil: “Não configurado” indica ausência do webhook correspondente. Mostram também os estados da API, da sessão autenticada e das verificações reais de Traccar/base de dados; não mostram valores secretos ou URLs e não afirmam que os envios de email/WhatsApp foram entregues.
+As definições da plataforma são apenas de leitura e exclusivas do Programador. Mostram nome, email, contacto, WhatsApp, papel e organização do perfil obtidos de `/api/access/me/profile`, actualizados após alterações no menu da conta. Os canais de notificação por email/WhatsApp são estados distintos do perfil: “Não configurado” indica ausência do webhook correspondente. Mostram também os estados da API, da sessão autenticada e das verificações reais de Traccar/base de dados; não mostram valores secretos ou URLs e não afirmam que os envios de email/WhatsApp foram entregues.
+
+A pesquisa superior é apresentada apenas em Veículos, Viagens e Gestão de acessos. Filtra veículos e grupos por nome/matrícula, viagens e os respetivos totais/exportações pelo veículo, utilizadores por nome/email e organizações pelos seus dados de identificação/contacto. Quando não há correspondências, a secção mostra um estado vazio com o termo pesquisado. Fica oculta em Visão geral, Mapa, Alertas, Geocercas, Auditoria e Definições; Mapa e Auditoria mantêm as suas pesquisas próprias.
 
 ## Sessão
 
@@ -106,7 +108,7 @@ Quando não há posição válida, usa coordenadas estáticas Maputo como posiç
 
 ### Veículos
 
-Pesquisa, filtro por estado, ficha detalhada em modal, edição/criação/apagamento e envio de comandos. A ficha reutiliza os dados de `/api/devices` e `/api/positions`, mostra a idade da posição GPS para não a apresentar como atual quando estiver desactualizada, apresenta “—” nos campos sem dados e condiciona IMEI, chassis e telefone do SIM às permissões sensíveis existentes. Não exige endpoints ou tabelas adicionais.
+Pesquisa superior, filtro por estado, ficha detalhada em modal, edição/criação/apagamento e envio de comandos. A pesquisa filtra a lista de veículos e grupos pelo nome, matrícula e dados identificativos disponíveis. A ficha reutiliza os dados de `/api/devices` e `/api/positions`, mostra a idade da posição GPS para não a apresentar como atual quando estiver desactualizada, apresenta “—” nos campos sem dados e condiciona IMEI, chassis e telefone do SIM às permissões sensíveis existentes. Não exige endpoints ou tabelas adicionais.
 
 A confirmação de bloqueio ou retoma apresenta o veículo, a ignição e a velocidade da última posição e a idade dessa posição; essas leituras não garantem o estado actual do veículo.
 
@@ -114,7 +116,7 @@ A confirmação de bloqueio ou retoma apresenta o veículo, a ignição e a velo
 
 Suporta hoje, últimos sete dias, mês civil actual e intervalo personalizado. Opções históricas e datas seleccionáveis seguem `playback.view` e o limite diário efectivo; para utilizadores com limite, o mês só é apresentado quando este cobre o período desde o primeiro dia do mês. Programador mantém o acesso histórico sem limite de plano, conforme a validação do backend. Obtém viagens, pontos da rota e paragens em chamadas separadas. A rota é ajustada ao mapa e pode ser reproduzida com Play/Pause, controlo de posição, velocidade e marcador temporal; a matrícula, ou o nome na sua ausência, acompanha o marcador e os controlos. Os pontos são ordenados por hora e os inválidos são descartados. Velocidade máxima zero no relatório Traccar é tratada como telemetria ausente, não como máximo real de zero.
 
-O seletor de veículos e o período ficam acima dos indicadores; a lista ao lado do mapa tem scroll próprio. O resumo por veículo abre num modal e identifica relatórios indisponíveis. O menu Exportar no cabeçalho reúne CSV e PDF para um ou vários veículos.
+O seletor de veículos e o período ficam acima dos indicadores; a lista ao lado do mapa tem scroll próprio. A pesquisa superior filtra as viagens por nome ou matrícula do veículo e recalcula indicadores, resumo por veículo e exportações para o mesmo subconjunto. O resumo por veículo abre num modal e identifica relatórios indisponíveis. O menu Exportar no cabeçalho reúne CSV e PDF para um ou vários veículos.
 
 Utilizadores com `trips.export` podem descarregar um CSV UTF-8 com o resumo e as viagens do período seleccionado, incluindo veículo, matrícula e paragens da viagem aberta. `reports.export` permite imprimir o relatório ou guardá-lo como PDF através do diálogo do navegador. Com vários veículos, ambos incluem um resumo por veículo; falhas são identificadas como dados indisponíveis e os totais como parciais. Na impressão do relatório, margens específicas evitam os cabeçalhos e rodapés automáticos no Chromium; se o navegador ou as suas definições os acrescentarem, desactive «Cabeçalhos e rodapés» no diálogo. Os ficheiros não incluem IMEI, chassis ou telefone do SIM; não foi criada uma API de exportação nem uma tabela adicional.
 

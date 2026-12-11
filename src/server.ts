@@ -68,6 +68,7 @@ import {
   reportRangeQuerySchema,
   summaryQuerySchema,
 } from "./report-queries.js";
+import { createOwnProfileRouter } from "./own-profile.js";
 import { createTripReportsRouter } from "./trip-reports.js";
 
 const app = express();
@@ -2786,6 +2787,41 @@ app.get(
   async (_req, res) => {
     res.json(res.locals.appUser);
   },
+);
+
+app.use(
+  "/api/access/me/profile",
+  createOwnProfileRouter({
+    authenticate: requireUser,
+    loadProfile: async (res) => {
+      const authUser = res.locals.authUser;
+      const appUser = res.locals.appUser;
+      let organizationName: string | null = null;
+      if (appUser.organizationId) {
+        const { data, error } = await supabaseAdmin
+          .from("organizations")
+          .select("name")
+          .eq("id", appUser.organizationId)
+          .maybeSingle();
+        if (error) throw error;
+        organizationName = typeof data?.name === "string" ? data.name : null;
+      }
+
+      const metadata = authUser.user_metadata;
+      return {
+        id: authUser.id,
+        userId: authUser.id,
+        email: authUser.email || null,
+        displayName: appUser.displayName,
+        role: appUser.role,
+        organizationId: appUser.organizationId,
+        organizationName,
+        contact: typeof metadata?.contact === "string" ? metadata.contact : null,
+        whatsapp: typeof metadata?.whatsapp === "string" ? metadata.whatsapp : null,
+        emailVerificationRequired: Boolean(authUser.new_email),
+      };
+    },
+  }),
 );
 
 app.put(
