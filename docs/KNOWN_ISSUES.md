@@ -4,11 +4,11 @@
 
 ### Fase 1: associação de dados pendente
 
-A aplicação das migrations 008/009 foi reportada pelo utilizador. Uma consulta de leitura em 2026-12-02 encontrou um Owner activo sem `organization_id` e duas atribuições `user_devices` sem organização; os veículos activos tinham organização. O novo backend falha fechado sem organização, pelo que esse Owner perderá acesso após deployment. Confirmar a organização correcta antes de deployment; não fazer backfill sem aprovação da política e do alvo.
+A aplicação das migrations 008–019 foi confirmada pelo utilizador; atribuir organizações aos dados legados continua pendente. Uma consulta de leitura em 2026-12-02 encontrou um Owner activo sem `organization_id` e duas atribuições `user_devices` sem organização; os veículos activos tinham organização. O novo backend falha fechado sem organização, pelo que esse Owner perderá acesso após deployment. Confirmar a organização correcta antes de deployment; não fazer backfill sem aprovação da política e do alvo.
 
 ### Fase 3: validação/configuração pendente
 
-O utilizador confirmou a aplicação das migrations 010, 011 e 012. Ainda dependem de configuração os planos/permissões reais e de validação a hierarquia, quotas e revogação de sessões.
+O utilizador confirmou a aplicação das migrations 010, 011 e 012. Ainda dependem de configuração os planos/permissões reais e de validação a hierarquia e revogação de sessões. O rascunho `docs/drafts/020_atomic_organization_quotas.sql` não foi aplicado e está adiado enquanto se prepara a remoção do modelo de organizações.
 
 ### Revogação global de sessões
 
@@ -20,7 +20,7 @@ O utilizador confirmou que as migrations 011 e 012 foram executadas. A migration
 
 ### Eliminação lógica de veículos
 
-A aplicação da migration 013 foi reportada pelo utilizador, mas não foi verificada independentemente. Confirmar no Supabase de teste/producção que `deleted_at`/`deleted_by` existem antes de validar o fluxo. A migration não deve ser reaplicada; o rollback correspondente só serve para reverter a alteração e não deve ser executado neste momento.
+A aplicação da migration 013 está incluída na confirmação do utilizador de que 008–019 estão aplicadas. Não reaplicar; validar o fluxo de eliminação lógica separadamente.
 
 ### Funcionalidades SaaS ainda por validar ou implementar
 
@@ -40,11 +40,17 @@ O endpoint `/health` da API actualizada respondeu `ok`, com Traccar e base de da
 
 ### Validação autenticada das rotas administrativas
 
-Após o deployment, `/api/plans`, `/api/organizations` e `/api/audit` deixaram de responder `404` e exigem bearer token (`401` sem autenticação). O utilizador confirmou no browser a criação de uma organização e a sua atribuição durante a criação de um utilizador. A listagem paginada da auditoria ainda não foi confirmada explicitamente.
+Após o deployment, `/api/plans`, `/api/organizations` e `/api/audit` deixaram de responder `404` e exigem bearer token (`401` sem autenticação). O utilizador confirmou no browser a criação de uma organização e a sua atribuição durante a criação de um utilizador. A listagem paginada e os novos escopos de auditoria estão implementados apenas localmente no branch `audit-scope`; ainda não foram validados nem publicados.
+
+### Escopo histórico da auditoria e Owner sem organização
+
+No branch local `audit-scope`, os registos históricos de `action_audit` sem `organization_id` não podem ser associados à árvore de organizações: o Developer vê a auditoria global, enquanto um Owner vê apenas as próprias ações entre esses registos; as ações sem organização dos restantes utilizadores ficam invisíveis ao Owner.
+
+Um Owner sem `organization_id` só vê as próprias ações na auditoria. As rotas de veículos e geocercas falham fechadas sem escopo organizacional, pelo que esse Owner não recebe veículos nem geocercas por esse escopo. A alteração está local e ainda não foi publicada.
 
 ### Histórico de migrations divergente
 
-Consultas somente de leitura confirmaram no schema remoto os campos de ciclo de vida da migration 015 e de arquivo da 016; o ledger consultado contém apenas 001–007. Para 014, os efeitos de segurança estão presentes: RLS activo em 16 tabelas, sem policies/grants para os papéis de browser e sem privilégios de sequência. Não reaplicar migrations nem alterar o ledger para reconciliá-lo. O código que usa os campos da 015/016 está commitado localmente, mas não foi publicado.
+O utilizador confirmou em 2026-12-05 que as migrations 008–019 estão aplicadas no remoto e que não há migrations pendentes. Uma consulta anterior ao ledger encontrou apenas 001–007, pelo que a divergência do histórico deve ser reconciliada separadamente; não reaplicar migrations nem editar o ledger manualmente. Consultas somente de leitura confirmaram os efeitos de segurança de 014 e os campos de 015/016.
 
 O arquivo reversível de organizações depende dos campos da 016, cuja presença foi confirmada, mas o registo de migration não. Antes de publicar a API, reconciliar o histórico por procedimento seguro e autorizado; não executar novamente a migration.
 
@@ -75,7 +81,7 @@ Falha ao escrever `action_audit` é apenas registada no console.
 
 ### SSE reconecta manualmente
 
-O WebSocket Traccar reconecta. O frontend SSE não implementa reconexão explícita após fechamento sem reload/erro.
+O WebSocket Traccar reconecta automaticamente. A ligação SSE da aplicação também tenta reconectar após fechamentos e mantém heartbeat a cada 15 segundos. O polling REST a cada 10 segundos continua como fallback.
 
 ### Cache em processo
 
@@ -87,7 +93,11 @@ Sem posição válida, o mapa usa uma coordenada fixa em Maputo. Isto é funcion
 
 ### Configuração de dispositivo pendente
 
-README indica que o protocolo, porta, transport, APN e dados do rastreador físico ainda não estão confirmados.
+O Compose fixa Traccar `6.17.0`. README indica que o protocolo, porta, transport, APN, firmware e dados do rastreador físico ainda não estão confirmados. O modelo informado é TK-903, mas isso por si só não confirma o protocolo nem a compatibilidade com eventos de condução.
+
+Os limites de velocidade por veículo/grupo usam `attributes.speedLimit` do Traccar, convertido de km/h para nós. A coluna da migration `019_vehicle_speed_limits.sql` foi confirmada no Supabase por consulta read-only. Uma consulta ao registo de auditoria mostrou actualizações de veículo com `changedFields` vazio, enquanto o limite do veículo consultado permanecia nulo; isto é consistente com a API remota ainda não ter a versão que persiste `speedLimitKmh`. O backend precisa de ser actualizado antes de esperar persistência; não foi feito deployment. As operações em Supabase e Traccar são distribuídas e não transacionais, podendo exigir reconciliação manual após falhas parciais.
+
+O Traccar documenta limiares globais de aceleração/travagem, mas não foi confirmada a geração de eventos de curva brusca nem o suporte do TK-903. Validar protocolo, firmware, configuração do servidor e dados reais antes de habilitar/promover esses eventos.
 
 ### Compose publica porta candidata
 
@@ -110,7 +120,11 @@ A migration 014 não consta no ledger, embora os seus efeitos de RLS/revogação
 
 ### CORS em produção
 
-O código local aceita origens exactas de `CORS_ORIGINS`; origens de preview Vercel têm de ser adicionadas explicitamente. A lista configurada no ambiente remoto não foi verificada.
+A API exige origens exactas em `CORS_ORIGINS`; o domínio de produção informado é `https://fleettrackmz.vercel.app`. Previews Vercel ficam bloqueados, excepto se uma origem exacta for explicitamente configurada. O valor informado para o VPS continua `http://localhost:5173`; não foi alterado nem verificado remotamente.
+
+### Rate limiting por processo
+
+O branch local `rate-limit` limita pedidos por identidade e rota, mas usa armazenamento em memória do processo: contadores reiniciam com a API e não são partilhados entre réplicas. `/api/reports/trips` usa 1200 pedidos/minuto por utilizador/rota porque a interface consulta cada veículo e o plano maior admite 500; os outros limites estão descritos em `docs/BACKEND.md`. A API não tem rota de login; os limites locais não substituem rate limiting do Supabase Auth. O Compose preparado para produção define `TRUST_PROXY=1` para o salto Caddy→API, mas a configuração efectiva no VPS não foi verificada.
 
 ### Comando engine resume
 
@@ -119,6 +133,15 @@ Não há validação server-side equivalente para resume. Requer revisão do mod
 ### Geocercas
 
 A API local filtra a leitura por dispositivos autorizados e valida os dispositivos em criação/atribuição. A comunicação com Traccar e a autorização em produção ainda requerem validação integrada.
+O vínculo de geocercas ao veículo usa chamadas individuais a `/api/permissions`; uma falha numa atribuição elimina a geocerca criada antes do vínculo, quando o cleanup do Traccar também for bem-sucedido. Gestores recebem apenas geocercas associadas aos veículos que lhes estão atribuídos.
+
+### Grupos de veículos
+
+A interface permite selecionar veículos na criação e editar nome, descrição e membros. A API deduplica IDs e rejeita veículos que já pertencem a outro grupo. A aplicação remota da migration `017_vehicle_group_unique_members.sql` foi confirmada pelo utilizador em 2026-12-05; não está pendente.
+
+### Preset Completo para Owners
+
+A migration `018_owner_permission_preset.sql` acrescenta `users.manage` ao preset de permissões `completo`, usado por defeito na criação de Owner. A aplicação remota foi confirmada pelo utilizador em 2026-12-05; não está pendente.
 
 ### Diretório build
 

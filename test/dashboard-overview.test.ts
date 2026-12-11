@@ -51,9 +51,9 @@ test("summarizes fleet states from device connectivity and recent positions", ()
     total: 6,
     activeAssigned: 5,
     moving: 1,
-    parked: 1,
+    parked: 2,
     idle: 1,
-    unavailable: 3,
+    unavailable: 2,
   });
 });
 

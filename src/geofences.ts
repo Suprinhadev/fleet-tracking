@@ -2,6 +2,16 @@ export type GeofenceQuery = {
   deviceId: number;
 };
 
+export async function assignGeofenceToDevices(
+  deviceIds: number[],
+  geofenceId: number,
+  assignPermission: (permission: { deviceId: number; geofenceId: number }) => Promise<void>,
+): Promise<void> {
+  for (const deviceId of [...new Set(deviceIds)]) {
+    await assignPermission({ deviceId, geofenceId });
+  }
+}
+
 export async function getGeofencesForUser<T extends { id: number }>(
   role: string,
   deviceIds: number[],

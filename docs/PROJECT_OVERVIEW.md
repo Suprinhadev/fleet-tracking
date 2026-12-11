@@ -68,7 +68,7 @@ O perfil existe em `app_profiles.role`:
 - Não há configuração automática de deployment nem deployment real validado; a documentação descreve a necessidade de reverse proxy HTTPS.
 - Não foi confirmada compatibilidade do protocolo do rastreador real.
 - Alguns estados da interface dependem de dados inexistentes ou respostas externas.
-- Organizações, planos, permissões granulares e grupos estão implementados no código; a aplicação das migrations 008–012 foi reportada pelo utilizador, mas o estado remoto não foi verificado independentemente.
+- Organizações, planos, permissões granulares e grupos estão implementados no código; o utilizador confirmou que as migrations 008–019 estão aplicadas no remoto e que não há migrations pendentes.
 - A área de viagens permite exportar CSV e imprimir/guardar o relatório como PDF no navegador.
 - A ficha do veículo abre num modal, com separadores condicionados por permissões. A validação visual da ficha foi feita no desktop; a verificação móvel autenticada continua pendente.
 - O modelo mantém cinco roles fixos, complementados por permissões granulares e limites de plano.

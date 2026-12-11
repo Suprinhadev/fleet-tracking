@@ -115,7 +115,7 @@ Developer apenas. Restaura uma conta logicamente eliminada, limpa os marcadores 
 
 Rotas de módulo exigem a permissão efectiva correspondente, além das restrições de role. Sem plano activo, ou quando um antepassado está suspenso/sem plano, a API bloqueia o módulo com mensagem de suporte. Developer não é limitado por planos.
 
-Limites de veículos, utilizadores e organizações-filhas são contados no total da árvore ao criar recursos por Owner. A organização-mãe limita módulos e quotas de todas as filhas.
+Limites de veículos, utilizadores e organizações-filhas são contados no total da árvore ao criar recursos por Owner. A organização-mãe limita módulos e quotas de todas as filhas. O backend faz uma verificação rápida antes da operação, mas a decisão final é repetida na mesma transacção SQL que cria ou associa o recurso, com bloqueio da raiz da árvore; pedidos concorrentes não podem ultrapassar o limite. Developer continua sem quotas.
 
 ## Organizações
 
@@ -125,7 +125,7 @@ Developer ou owner com `users.manage`. Developer recebe todas; owner recebe a or
 
 ### `POST /api/organizations`
 
-Developer ou owner com `users.manage`. Developer deve incluir `planId`; Owner não pode escolher plano e a filha herda automaticamente o plano activo da organização-mãe. Criação, atribuição do plano e auditoria são atómicas.
+Developer ou owner com `users.manage`. Developer deve incluir `planId`; Owner não pode escolher plano e a filha herda automaticamente o plano activo da organização-mãe. Criação, atribuição do plano, auditoria e, para Owner, verificação atómica da quota de organizações são efectuadas na mesma transacção.
 
 Body:
 
@@ -166,6 +166,7 @@ Developer ou owner. Aceita `?organizationId=<uuid>` opcional.
 ### `POST /api/groups`
 
 Developer ou owner da organização.
+Para Owner, a validação de quota e a alteração da organização/histórico da atribuição são atómicas na base de dados.
 
 ```json
 {
@@ -226,19 +227,28 @@ Body:
   "imei": "123456789012345",
   "ownerName": "Cliente",
   "color": "Branco",
-  "photoUrl": "https://example.test/vehicle.jpg"
+  "photoUrl": "https://example.test/vehicle.jpg",
+  "speedLimitKmh": 90
 }
 ```
 
-Cria no Traccar e depois em `fleet_vehicles`. Não usa transação distribuída: uma falha posterior pode deixar estado parcial.
+Cria no Traccar e depois executa uma transacção SQL que valida a quota de Owner e insere os metadados. Se essa transacção falhar, a API tenta remover o dispositivo recém-criado no Traccar; uma falha dessa compensação é devolvida explicitamente. A operação continua sem transacção distribuída.
 Para `owner`, `organizationId` e `customerOrganizationId` (quando informados) têm de pertencer à sua árvore organizacional.
+`speedLimitKmh` é opcional, inteiro entre 1 e 300; é guardado na coluna `speed_limit_kmh` da migration 019 e enviado ao Traccar como atributo `speedLimit` em nós. Limite individual tem precedência sobre o limite do grupo; sem limite explícito, aplica-se o padrão global configurado no Traccar.
 
 ### `PUT /api/devices/:deviceId`
 
-Developer ou owner. Campos opcionais do mesmo conjunto acima.
+Developer ou owner. Campos opcionais do mesmo conjunto acima. Enviar `speedLimitKmh: null` remove o limite individual e volta a herdar o do grupo.
 
 Atualiza Traccar e faz upsert em `fleet_vehicles`.
 Para `owner`, `organizationId` e `customerOrganizationId` (quando informados) têm de pertencer à sua árvore organizacional.
+Quando `speedLimitKmh` é enviado, a auditoria usa `vehicle_speed_limit_updated` e regista os valores anterior e novo; alterações de outros campos mantêm `vehicle_updated`.
+
+### Grupos e limites de velocidade
+
+`POST /api/groups` aceita `speedLimitKmh` opcional (inteiro de 1 a 300 km/h ou `null`). `PUT /api/groups/:groupId` atualiza o limite e propaga-o aos membros sem limite individual; `PUT /api/groups/:groupId/devices` recalcula os limites dos membros adicionados e removidos. Requerem as permissões de grupo já indicadas para cada rota. As alterações são auditadas.
+
+Os limites são enviados ao Traccar por dispositivo como `attributes.speedLimit` em nós. O limite do veículo prevalece sobre o do grupo. A migration 019 foi confirmada pelo utilizador como aplicada no remoto em 2026-12-05, e a existência da coluna foi confirmada por consulta read-only ao Supabase. O backend que serve a aplicação também precisa de incluir suporte a `speedLimitKmh`.
 
 ### `DELETE /api/devices/:deviceId`
 
@@ -356,11 +366,11 @@ Tipos: `engineStop`, `engineResume`. `engineStop` exige posição dos últimos 1
 
 ### `GET /api/audit`
 
-Developer ou owner. Os filtros de data e a paginação são aplicados no servidor.
+Developer, Owner, Manager ou Dispatcher com `audit.view`. Os filtros de data, paginação e visibilidade são aplicados no servidor.
 
-Developer consulta a auditoria global. Owner consulta registos da sua árvore organizacional e ações históricas próprias sem organização associada. A resposta inclui o nome público do responsável e redige valores de campos sensíveis nos detalhes.
+Developer consulta a auditoria global. Owner consulta ações próprias e registos da sua árvore organizacional. Manager e Dispatcher precisam de `audit.view`; recebem apenas ações próprias e registos associados aos veículos atribuídos. Viewer não tem acesso. A filtragem é aplicada no servidor; a resposta inclui o nome público do responsável e redige valores de campos sensíveis nos detalhes.
 
-Filtros opcionais: `from` e `to` (data/hora ISO com fuso), `entity` (`alert`, `geofence`, `group`, `organization`, `plan`, `user` ou `vehicle`), `entityId` (ID numérico, apenas para `entity=vehicle`), `page` (1-based) e `pageSize` (1–100, predefinição 50). A resposta devolve `entries`, `page`, `pageSize`, `total` e `totalPages`.
+Filtros opcionais: `from` e `to` (data/hora ISO com fuso), `entity` (`alert`, `geofence`, `group`, `organization`, `plan`, `user` ou `vehicle`), `entityId` (ID numérico, apenas para `entity=vehicle`), `userId` (UUID do responsável que executou as acções), `page` (1-based) e `pageSize` (1–100, predefinição 50). `userId` acrescenta um filtro à mesma autorização e âmbito organizacional server-side, não os substitui. A resposta devolve `entries`, `page`, `pageSize`, `total` e `totalPages`.
 
 ## Utilizadores e acesso
 
@@ -391,7 +401,7 @@ Developer ou owner.
 }
 ```
 
-Senha mínima 12 caracteres. Roles permitidas na criação: `owner`, `manager`, `dispatcher`, `viewer`; não permite criar `developer`. A API sempre associa o utilizador a uma organização: Developer deve enviar `organizationId`; Owner pode omiti-lo para usar a organização principal da sessão ou indicar uma descendente autorizada. Sem organização válida a API responde `400` antes de criar a conta. Os veículos atribuídos têm de pertencer à organização escolhida. O preset é opcional (`consulta`, `operacional`, `completo`); as listas de permissões e o limite de playback também podem ser definidos no pedido.
+Senha mínima 12 caracteres. A criação aceita apenas os roles `owner` e `manager`; contas existentes `dispatcher` e `viewer` continuam suportadas, mas já não podem ser criadas por esta rota. Developer e Owner autorizado podem criar contas; Manager não pode aceder à rota, mesmo que receba uma permissão individual `users.manage`. A API sempre associa o utilizador a uma organização: Developer deve enviar `organizationId`; Owner pode omiti-lo para usar a organização principal da sessão ou indicar uma descendente autorizada. Sem organização válida a API responde `400` antes de criar a conta. Os veículos atribuídos têm de pertencer à organização escolhida. Para Owner, quota, perfil, atribuições e permissões são gravados numa só transacção; se a quota concorrente for excedida, a API tenta remover a conta Auth recém-criada. O preset é opcional (`consulta`, `operacional`, `completo`); a interface sugere `operacional` para Manager e `completo` para Owner, e só mostra `completo` para Owner. As listas de permissões e o limite de playback também podem ser definidos no pedido. O preset `completo` recebe `users.manage` pela migration `018_owner_permission_preset.sql`, cuja aplicação remota foi confirmada pelo utilizador em 2026-12-05.
 
 ### `PUT /api/access/users/:userId`
 

@@ -21,7 +21,7 @@ type Props = {
   longitude: number;
   name: string;
   course?: number;
-  state?: "moving" | "static" | "offline";
+  state?: "moving" | "parked" | "idle" | "offline" | "stale" | "unknown";
   route?: Array<[number, number]>;
   fitRoute?: boolean;
   followPosition?: boolean;
@@ -86,9 +86,13 @@ function escapeHtml(value: string): string {
 function getVehicleIcon(state: MapVehicle["state"], label: string, course = 0) {
   const markerState = state === "moving"
     ? "moving"
-    : state === "offline" || state === "stale" || state === "unknown"
+    : state === "parked"
+      ? "parked"
+      : state === "idle"
+        ? "idle"
+        : state === "offline" || state === "stale" || state === "unknown"
       ? "offline"
-      : "static";
+      : "parked";
   const safeCourse = Number.isFinite(course) ? course : 0;
   return L.divIcon({
     className: "vehicle-marker",
@@ -125,7 +129,7 @@ export default function TrackerMap({
   longitude,
   name,
   course = 0,
-  state = "static",
+  state = "parked",
   route = [],
   fitRoute = false,
   followPosition = true,
@@ -140,7 +144,7 @@ export default function TrackerMap({
 }: Props) {
   const markerRefs = useRef(new Map<number, L.Marker>());
   const icon = getVehicleIcon(
-    state === "static" ? "parked" : state,
+    state,
     name,
     course,
   );

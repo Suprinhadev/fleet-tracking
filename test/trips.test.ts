@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildTripReportCsv,
+  filterTripReports,
   normalizeTripReports,
   summarizeTripReports,
 } from "../web/lib/trips.js";
@@ -114,6 +115,53 @@ test("deduplicates repeated Traccar trip rows", () => {
   assert.equal(normalizeTripReports([duplicate, duplicate]).length, 1);
 });
 
+test("filters fleet trips by visible vehicle, user assignment, and vehicle search", () => {
+  const trips = normalizeTripReports([
+    {
+      deviceId: 7,
+      startTime: "2026-03-01T10:00:00Z",
+      endTime: "2026-03-01T11:00:00Z",
+      distance: 10_000,
+      duration: 3_600_000,
+    },
+    {
+      deviceId: 8,
+      startTime: "2026-03-02T10:00:00Z",
+      endTime: "2026-03-02T11:00:00Z",
+      distance: 10_000,
+      duration: 3_600_000,
+    },
+    {
+      deviceId: 9,
+      startTime: "2026-03-03T10:00:00Z",
+      endTime: "2026-03-03T11:00:00Z",
+      distance: 10_000,
+      duration: 3_600_000,
+    },
+  ]);
+  const devices = [
+    { id: 7, name: "Paulo", plate: "AKT 485 MP" },
+    { id: 8, name: "Mário", plate: "ABC 123 MP" },
+  ];
+
+  assert.deepEqual(
+    filterTripReports(trips, devices, {
+      search: "akt",
+      deviceIds: [7, 8],
+    }).map((trip) => trip.deviceId),
+    [7],
+  );
+  assert.deepEqual(
+    filterTripReports(trips, devices, { deviceIds: [8] })
+      .map((trip) => trip.deviceId),
+    [8],
+  );
+  assert.deepEqual(
+    filterTripReports(trips, devices).map((trip) => trip.deviceId),
+    [8, 7],
+  );
+});
+
 test("builds a trip CSV summary, escapes fields, and neutralizes formulas", () => {
   const [trip] = normalizeTripReports([{
     deviceId: 7,
@@ -163,4 +211,24 @@ test("includes selected trip stops in the trip CSV", () => {
 
   assert.ok(csv.includes('"Paragens da viagem selecionada"'));
   assert.ok(csv.includes('"2026-03-01T10:30:00Z","2026-03-01T10:35:00Z",5'));
+});
+
+test("includes vehicle identity in each row of a fleet trip CSV", () => {
+  const [trip] = normalizeTripReports([{
+    deviceId: 7,
+    startTime: "2026-03-01T10:00:00Z",
+    endTime: "2026-03-01T11:00:00Z",
+    distance: 18_520,
+    duration: 3_600_000,
+  }]);
+
+  const csv = buildTripReportCsv({
+    deviceName: "Todos os veículos",
+    period: "Últimos 7 dias",
+    trips: [trip],
+    devicesById: new Map([[7, { id: 7, name: "Paulo", plate: "AKT 485 MP" }]]),
+  });
+
+  assert.ok(csv.includes('"Veículo","Matrícula"'));
+  assert.ok(csv.includes('"Paulo","AKT 485 MP"'));
 });

@@ -65,7 +65,7 @@ O access token do Supabase é enviado ao backend. Não há JWT assinado localmen
 - RLS não está totalmente definido em `alerts` (tabela criada com RLS, sem policy encontrada).
 - CORS permite todos os subdomínios `*.vercel.app`, além das origens explícitas.
 - O campo `organization_id` não é usado para segregar tenants.
-- Não foram confirmados throttling, lockout, MFA ou rate limits.
+- A API limita pedidos autenticados por utilizador/rota e pedidos sem bearer válido por IP/rota. O login é feito directamente pelo Supabase Auth no frontend; estes limites da API não limitam tentativas no endpoint de autenticação do Supabase. Lockout e MFA continuam por validar.
 
 ## Revogação de sessões
 

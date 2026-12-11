@@ -4,6 +4,7 @@ type OverviewDevice = {
   id: number;
   name?: string;
   plate?: string | null;
+  status?: string;
   registrationStatus?: "active" | "inactive" | "suspended";
 };
 
@@ -54,7 +55,7 @@ export function getOverviewAttentionVehicles(
   return devices
     .flatMap((device) => {
       const position = positionsById.get(device.id);
-      if (getVehicleState(position, now) !== "offline") return [];
+      if (getVehicleState(position, now, undefined, device.status) !== "offline") return [];
 
       const fixTime = position ? Date.parse(position.fixTime) : Number.NaN;
       return [{
@@ -91,6 +92,7 @@ export function summarizeOverviewFleet(
   now = Date.now(),
 ) {
   const positionsById = new Map(positions.map((position) => [position.deviceId, position]));
+  const devicesById = new Map(devices.map((device) => [device.id, device]));
   const deviceIds = new Set(
     devices.length ? devices.map((device) => device.id) : positions.map((position) => position.deviceId),
   );
@@ -102,7 +104,12 @@ export function summarizeOverviewFleet(
   };
 
   for (const deviceId of deviceIds) {
-    const state = getVehicleState(positionsById.get(deviceId), now);
+    const state = getVehicleState(
+      positionsById.get(deviceId),
+      now,
+      undefined,
+      devicesById.get(deviceId)?.status,
+    );
     if (state === "moving") counts.moving += 1;
     else if (state === "parked") counts.parked += 1;
     else if (state === "idle") counts.idle += 1;

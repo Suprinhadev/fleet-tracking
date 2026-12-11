@@ -5,6 +5,8 @@
 - `developer` é o único papel com acesso global e pode executar todas as operações administrativas implementadas.
 - `owner` pode gerir a própria organização e descendentes e vê os veículos activos associados a essa árvore.
 - `manager`, `dispatcher` e `viewer` só podem ver dispositivos presentes em `user_devices` e dentro da organização autorizada.
+- A criação administrativa de contas aceita apenas `owner` e `manager`; só Developer ou Owner autorizado podem criar. A API nega a rota a Manager independentemente das permissões individuais. Contas existentes `dispatcher` e `viewer` permanecem válidas e editáveis.
+- A interface sugere o preset `completo` para Owner e `operacional` para Manager. `completo` só é oferecido ao criar Owner; a migration `018_owner_permission_preset.sql` acrescenta `users.manage` a esse preset e foi confirmada pelo utilizador como aplicada no remoto em 2026-12-05. Os presets de permissões não substituem o plano comercial da organização.
 - Para `owner`, as organizações principal e cliente associadas a um veículo têm de pertencer à sua árvore organizacional.
 - Atribuição é usada para filtrar dispositivos, posições, alertas, notificações e mensagens live.
 - Uma conta bloqueada tem `disabled=true`; `blocked_until` nulo significa bloqueio indeterminado. Um bloqueio temporário termina automaticamente na data gravada, sem job de fundo. A duração máxima pela API é 365 dias.
@@ -16,7 +18,7 @@
 - Permissões efectivas são limitadas pelo role, ajustes individuais e planos activos de todos os antepassados. Sem plano activo, módulos são bloqueados; Developer ignora os limites do plano.
 - O plano da organização-mãe limita módulos e quotas de toda a árvore. Suspender uma organização suspende o acesso das filhas.
 - Owner cria organizações-filhas com o plano da organização-mãe; só Developer escolhe ou altera planos.
-- Limites de veículos, utilizadores e organizações-filhas são contados no total da árvore ao criar recursos por Owner.
+- O código local inclui quota transaccional de Owner para veículos, utilizadores e organizações-filhas, mas depende do rascunho `docs/drafts/020_atomic_organization_quotas.sql`. Este rascunho foi adiado; não aplicar nem publicar essa parte enquanto o desenho de substituição às organizações não for aprovado.
 - Planos comerciais são limites por organização; presets são atalhos de permissões de utilizador, nunca substituem o plano.
 - Arquivar uma organização é reversível e não apaga registos. Apenas a organização seleccionada é marcada como arquivada; o seu estado passa a suspenso, bloqueando o acesso de toda a árvore. As filhas e os dados permanecem inalterados. Restaurar repõe o estado anterior e volta a permitir acesso se esse estado era activo. Owner pode arquivar descendentes, mas não a própria organização principal, para evitar auto-bloqueio.
 
@@ -24,14 +26,14 @@
 
 O estado operacional é derivado da posição e dos atributos recebidos:
 
-- `offline`: não existe posição ou a última posição tem mais de 30 minutos.
-- `stale`: timestamp ausente, futuro ou com mais de 10 minutos (até 30 minutos).
+- `offline`: sem posição ou com a última posição há mais de 30 minutos quando o Traccar não indica ligação online.
+- `stale`: timestamp ausente, futuro ou com mais de 10 minutos (até 30 minutos), excepto quando o dispositivo está online no Traccar.
 - `unknown`: coordenadas, velocidade ou ignição sem dados fiáveis.
 - `moving`: velocidade >0.5 nós ou `motion=true`.
-- `parked`: velocidade entre 0 e 0.5 nós com ignição desligada.
+- `parked`: velocidade entre 0 e 0.5 nós, sem movimento; ignição desligada ou atributo de ignição ausente. Se o Traccar indicar ligação online, uma posição estacionária continua classificada como “Parado” mesmo quando o `fixTime` tem mais de 10 minutos; a interface indica que o estado se baseia na última leitura GPS. Sem ignição reportada, “Parado” descreve a posição GPS, não confirma que o motor esteja desligado.
 - `idle`: velocidade entre 0 e 0.5 nós com ignição ligada.
 
-O frontend usa a mesma semântica em `position-state.ts`.
+Sem posição, um dispositivo online fica `unknown`; sem ligação online fica `offline`. Uma leitura GPS recente continua a determinar o movimento mesmo que o estado de ligação seja offline. Estado de movimento e frescura GPS são apresentados separadamente. A ligação online, por si só, não prova que o rastreador esteja a enviar novas posições.
 
 ## Bloqueio de motor
 
@@ -56,6 +58,7 @@ Recomendação: não alterar estas limitações sem validação física do proto
 - `acknowledged -> resolved` permitido.
 - `resolved -> acknowledged` é bloqueado.
 - A resolução não pode reabrir um alerta.
+- A configuração de limites de velocidade fica na aba Alertas, separada das ocorrências. O formulário de criação fica recolhido até o utilizador clicar para criar e lista apenas tipos configuráveis implementados. O limite explícito por veículo prevalece sobre o do grupo; sem limite explícito, aplica-se o padrão global do Traccar. A edição do veículo apresenta uma regra explícita do veículo/grupo ou informa “Sem alertas configurados”, com atalho apenas quando permitido.
 
 `acknowledged_by` só é preenchido na transição aberta para reconhecida. `resolved` não exige campos próprios de resolução além do status.
 
@@ -111,6 +114,12 @@ Recomendação: não alterar estas limitações sem validação física do proto
 - Matricula e IMEI possuem índices únicos no Supabase.
 - Operações de veículo são administrativas: developer/owner.
 - Eliminar veículo marca `deleted_at`/`deleted_by`, sem remover o dispositivo do Traccar nem o histórico. Apenas Programador pode consultar/restaurar eliminados; o fluxo requer migration 013.
+- Limites opcionais de velocidade aceitam inteiros de 1–300 km/h. O limite individual prevalece sobre o do grupo; sem ambos, fica activo o padrão global do Traccar. A API converte km/h para nós no atributo `speedLimit` do dispositivo. A migration 019 foi confirmada pelo utilizador como aplicada no remoto em 2026-12-05.
+
+## Eventos de condução
+
+- O Traccar documenta eventos de excesso de velocidade e limiares globais para aceleração/travagem; a aplicação só configura o limite de velocidade por veículo/grupo.
+- Curvas bruscas e má condução não são prometidas: o evento depende do protocolo, firmware e dados reportados pelo rastreador. O modelo TK-903 informado ainda não teve protocolo/firmware confirmados no ambiente.
 
 ## Auditoria
 
@@ -123,7 +132,7 @@ São auditadas:
 - pedidos de motor stop/resume;
 - mudanças de status de alertas.
 
-Developer pode consultar a auditoria global; Owner fica limitado à sua árvore organizacional e às próprias entradas históricas ainda sem organização associada. A API redige valores de IMEI, chassis, SIM, email, telefone, NUIT, URLs e credenciais nos detalhes. Novas alterações de veículos guardam os nomes dos campos alterados, não os valores.
+Developer pode consultar a auditoria global. Owner vê ações próprias e ações registadas na sua árvore organizacional. Manager e Dispatcher só acedem com `audit.view`, limitados às próprias ações e a registos associados aos veículos atribuídos; Viewer não tem acesso. O servidor aplica o escopo antes da paginação. A API redige valores de IMEI, chassis, SIM, email, telefone, NUIT, URLs e credenciais nos detalhes. Novas alterações de veículos guardam os nomes dos campos alterados, não os valores.
 
 A escrita de auditoria não é transacional com a operação principal; falhas são registadas no log da API e não revertem a operação.
 

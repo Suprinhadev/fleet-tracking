@@ -111,7 +111,7 @@ Estados usados:
 | Grupos de veículos | Implementada no código | APIs e UI de gestão | Integração real ainda por validar |
 | Clientes | Implementada no código | Organizações `customer` e atribuição de veículos | Fluxo externo ainda por validar |
 | Revendedores | Não encontrada | Sem modelo/API confirmados | Requer decisão de produto |
-| Planos e limites | Implementada no código | Planos, limites por hierarquia e quotas | Migrations 011/012 e concorrência das quotas pendentes |
+| Planos e limites | Implementada localmente | Planos e limites hierárquicos; verificações concorrentes usam RPC transaccional | Migration 020 criada para revisão, não aplicada nem validada em PostgreSQL |
 | Permissões granulares por módulo | Implementada no código | Role, preset, ajuste individual e editor | Dependente de configuração por utilizador |
 
 ## Playback e relatórios avançados

@@ -62,6 +62,8 @@ O dashboard:
 - Atualiza `/api/devices` e `/api/positions` a cada 10 segundos.
 - Apresenta a idade da última actualização com uma acção manual de actualização; o indicador não expõe detalhes técnicos da ligação.
 - Mantém SSE `/api/live`.
+- Se `/api/live` responder `429`, a interface não tenta reconectar automaticamente; o polling REST continua como fallback.
+- Actualizações live de dispositivos são mescladas aos metadados já carregados, para eventos Traccar que não incluem campos Supabase (por exemplo, o limite de velocidade) não os apagarem do estado da interface.
 - Recarrega a página quando recebe `accessChanged`.
 - Faz logout quando recebe `accessRevoked`.
 - Emite notificação do navegador para eventos live com permissão concedida.
@@ -72,6 +74,8 @@ O dashboard:
 ### Visão geral
 
 Organiza a frota em centro de comando, operação, distribuição/viagens, alertas, atenção e gestão/auditoria. Os indicadores operacionais, alertas, viagens e veículos offline respeitam o âmbito de veículos acessíveis; Dono/Programador com `groups.view` podem limitar a visão geral a um grupo. Os estados são calculados a partir de posições recentes e dos atributos Traccar. Os dados administrativos só são consultados para Dono/Programador com permissões efectivas.
+
+Os indicadores ligados a destinos suportados usam URLs com `filtro`, `periodo` ou `tipo` de uma lista fixa. O destino mostra um chip removível com o filtro activo e mantém compatibilidade com o botão “voltar” do navegador. Links administrativos só aparecem com a permissão correspondente; URLs directas sem permissão não mostram dados.
 
 A distância e as viagens do dia são agregadas usando os endpoints existentes de relatórios Traccar por dispositivo, em lotes pequenos e limitados aos veículos do âmbito actual. Se algum relatório falhar, a distância não é apresentada como um total parcial. Veículos sem posição aparecem como sem sinal; a duração offline é calculada a partir da última posição recebida e não é apresentada como duração de paragem. A página não apresenta módulos de combustível ou temperatura, nem inventa valores quando um relatório falha.
 
@@ -87,6 +91,10 @@ No dashboard, a sidebar usa fundo vinho/carvão, com texto branco e destaque ver
 
 Mostra o veículo seleccionado, marcador de curso/estado e geocercas no mapa. A ficha rápida do marcador é compacta; avisos de posição antiga e de telemetria em falta ficam na expansão do veículo, sem duplicação no popup.
 
+O estado mostrado combina `fixTime`, velocidade, movimento, ignição e estado de ligação Traccar. “Em movimento” usa verde, “parado” azul escuro (`#1E3A8A`), “ocioso” âmbar e estados sem sinal fiável usam vermelho. Cartões, etiquetas e marcadores usam a mesma classificação. Uma posição com velocidade até 0.5 nós é “Parado” se a ignição estiver desligada ou não for enviada; ignição ligada resulta em “Ocioso”. Uma leitura GPS recente determina o movimento mesmo que a ligação Traccar esteja offline. Quando o Traccar indica o dispositivo online, uma posição estacionária continua classificada como “Parado” ou “Ocioso” mesmo que o `fixTime` tenha mais de 10 minutos; a interface indica que o estado se baseia na última leitura GPS. Sem posição, estado online resulta em “Estado desconhecido”, e sem ligação online em “Offline”. A ligação Traccar e a frescura da posição continuam a ser sinais distintos. A telemetria expande baterias, alimentação, ignição, sinal, satélites e movimento quando esses atributos existirem na posição Traccar.
+
+Posições novas chegam por Traccar WebSocket/SSE e são também actualizadas por polling REST a cada 10 segundos. Uma posição atrasada é indicada pela idade do seu `fixTime`; o mapa não deve ser interpretado como um atraso zero quando o rastreador não envia reportes recentes.
+
 Quando não há posição válida, usa coordenadas estáticas Maputo como posição de fallback visual. Isto não representa uma localização confirmada do veículo.
 
 ### Veículos
@@ -95,17 +103,21 @@ Pesquisa, filtro por estado, ficha detalhada em modal, edição/criação/apagam
 
 ### Viagens
 
-Suporta hoje, últimos sete dias, mês civil actual e intervalo personalizado. Opções históricas e datas seleccionáveis seguem `playback.view` e o limite diário efectivo; para utilizadores com limite, o mês só é apresentado quando este cobre o período desde o primeiro dia do mês. Programador mantém o acesso histórico sem limite de plano, conforme a validação do backend. Obtém viagens, pontos da rota e paragens em chamadas separadas. A rota é ajustada ao mapa e pode ser reproduzida com Play/Pause, controlo de posição, velocidade e marcador temporal; os pontos são ordenados por hora e os inválidos são descartados. Velocidade máxima zero no relatório Traccar é tratada como telemetria ausente, não como máximo real de zero.
+Suporta hoje, últimos sete dias, mês civil actual e intervalo personalizado. O período seleccionado (incluindo as datas personalizadas aplicadas) é preservado na sessão do browser após refresh; pesquisa e filtro por utilizador voltam ao estado neutro. Opções históricas e datas seleccionáveis seguem `playback.view` e o limite diário efectivo; para utilizadores com limite, o mês só é apresentado quando este cobre o período desde o primeiro dia do mês. Programador mantém o acesso histórico sem limite de plano, conforme a validação do backend. A página agrega relatórios apenas para os veículos devolvidos por `/api/devices`, em lotes de até quatro chamadas ao endpoint existente por dispositivo. Permite pesquisar por nome, matrícula, marca ou modelo; Programador e Dono com `users.manage` podem filtrar pelas associações actuais de veículos do utilizador, limitadas à sua hierarquia. Cada viagem e linha exportada identifica o veículo e a matrícula. Obtém pontos da rota e paragens em chamadas separadas para a viagem seleccionada. A rota é ajustada ao mapa e pode ser reproduzida com Play/Pause, controlo de posição, velocidade e marcador temporal; os pontos são ordenados por hora e os inválidos são descartados. Velocidade máxima zero no relatório Traccar é tratada como telemetria ausente, não como máximo real de zero.
 
-Utilizadores com `trips.export` podem descarregar um CSV com o resumo e as viagens do veículo/período seleccionado, incluindo paragens da viagem aberta. `reports.export` permite imprimir o relatório ou guardá-lo como PDF através do diálogo do navegador. Os ficheiros não incluem IMEI, chassis ou telefone do SIM; não foi criada uma API de exportação nem uma tabela adicional.
+Utilizadores com `trips.export` podem descarregar um CSV com o resumo e as viagens correspondentes ao período e filtros actuais, incluindo paragens da viagem seleccionada. `reports.export` permite imprimir o mesmo âmbito como PDF através do diálogo do navegador. Os ficheiros não incluem IMEI, chassis ou telefone do SIM; não foi criada uma API de exportação nem uma tabela adicional.
 
 ### Alertas
 
-Lista alertas e permite reconhecer/resolver conforme papel.
+Tem as mini-abas “Ocorrências” e “Regras configuradas”. As ocorrências permitem reconhecer/resolver conforme papel. Em Regras configuradas, o formulário começa recolhido e abre ao clicar em “Criar alerta”; o selector lista apenas os tipos cuja configuração está implementada, actualmente excesso de velocidade. Developer/Owner com permissões de edição podem configurar limites inteiros de 1–300 km/h para veículo ou grupo; a regra do veículo prevalece sobre a do grupo, e sem regra explícita aplica-se o padrão Traccar. A lista apresenta as regras explícitas guardadas. Na edição do veículo, uma mini-secção mostra a regra do veículo ou do grupo, ou “Sem alertas configurados”, com atalho de gestão quando permitido.
 
 ### Utilizadores
 
-As mini-abas separam utilizadores e organizações. A lista de utilizadores, atribuições e criação/edição só ficam disponíveis conforme as permissões efectivas. A edição abre um único modal com as abas Utilizador (perfil, estado, segurança e veículos atribuídos) e Permissões (preset, permissões individuais/sensíveis e limite de playback). Dono só recebe utilizadores da sua organização; o backend continua a validar o acesso.
+As mini-abas separam utilizadores e organizações. A lista de utilizadores, atribuições e criação/edição só ficam disponíveis para Developer e Owner autorizado com `users.manage`; Manager não cria contas. Avatar, nome e botão “Overview” abrem o mesmo overview, que apresenta nome, email, contacto Auth, veículos visíveis e as cinco acções recentes executadas pela conta. Clicar num veículo navega para a secção Veículos e abre a ficha. A auditoria só é consultada com `audit.view`; o servidor mantém autenticação, escopo organizacional e filtro pelo actor. A edição abre um único modal com as abas Utilizador (perfil, estado, segurança e veículos atribuídos) e Permissões (preset, permissões individuais/sensíveis e limite de playback). Os controlos de password, recuperação e sessões são empilhados e dimensionados para ecrãs móveis. Dono só recebe utilizadores da sua organização; o backend continua a validar o acesso.
+
+A criação de utilizadores tem mini-abas Utilizador e Permissões. Os únicos papéis seleccionáveis são Dono e Gestor; Dono recebe por defeito o preset de permissões Completo, Gestor Operacional. O preset Completo não aparece para Gestor. Estes presets são permissões de utilizador, separados dos planos comerciais que limitam a organização.
+
+Os indicadores da aba não apresentam o papel do utilizador da sessão nem o número fixo de roles como um limite de contas. “Utilizadores ativos”, “Utilizadores bloqueados” e “Veículos atribuídos” reflectem os dados actualmente carregados.
 
 Programador escolhe um plano ao criar uma organização e pode alterá-lo depois. Dono cria organizações-filhas sem escolher o plano; a filha herda automaticamente o plano da mãe.
 
@@ -121,7 +133,7 @@ Só aparece na navegação para `developer`/`owner`; identifica o responsável, 
 
 ## Loading, erros e feedback
 
-Cada secção mantém estados próprios de loading. Erros são exibidos em banners/placeholders ou feedback toast. Os toasts ficam no canto inferior direito, incluem fecho manual, desaparecem após cinco segundos e fecham quando o utilizador interage com outra área. O resumo da viagem seleccionada fecha ao clicar fora; interagir com a viagem, controlos, rota ou marcador mantém-no aberto. A função `apiFailureMessage` tenta extrair `{error}` ou texto da resposta.
+Cada secção mantém estados próprios de loading. Erros são exibidos em banners/placeholders ou feedback toast. Os toasts ficam no canto inferior direito, incluem fecho manual, desaparecem após cinco segundos e fecham quando o utilizador interage com outra área. O resumo da viagem seleccionada fecha ao clicar fora; interagir com a viagem, controlos ou qualquer parte do mapa (incluindo arrastar para mover a vista) mantém-no aberto. A função `apiFailureMessage` tenta extrair `{error}` ou texto da resposta.
 
 ## Testes end-to-end
 

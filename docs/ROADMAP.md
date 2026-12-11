@@ -19,12 +19,18 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 11. Definições da plataforma.
 12. Testes e deployment.
 
+## Estado das migrations
+
+- Migrations 008–019 confirmadas pelo utilizador como aplicadas no remoto em 2026-12-05; não há migrations pendentes e não devem ser reaplicadas.
+- Uma consulta anterior encontrou apenas 001–007 no ledger; reconciliar esse histórico separadamente, sem inserir registos manualmente.
+- A migration 020 continua apenas um rascunho adiado; não aplicar.
+
 ## Estado da Fase 1
 
 - Implementado: rejeição de utilizadores sem perfil válido.
 - Implementado em helpers: normalização de estados de veículo e deduplicação de viagens.
 - Preparado em migration: organizações, IDs por organização, índices e policies RLS adicionais.
-- Aplicação das migrations 008/009 reportada pelo utilizador; atribuir organizações aos dados legados continua pendente.
+- Migrations 008/009 incluídas na confirmação de aplicação remota 008–019; atribuir organizações aos dados legados continua pendente.
 - Pendente: integração real com Traccar/Supabase para confirmar telemetria e viagens.
 
 ## Estado da Fase 2
@@ -32,7 +38,7 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 - Implementado no código: migrations de organizações, campos de veículos, grupos e histórico de atribuições.
 - Implementado no backend: APIs de organizações, grupos e atribuição de veículos.
 - Implementado no frontend: criação/listagem de organizações e grupos na área de utilizadores; cadastro de veículos pode selecionar organização/chassis/SIM.
-- Aplicação das migrations 008/009 reportada pelo utilizador.
+- Migrations 008/009 incluídas na confirmação de aplicação remota 008–019.
 - Pendente: atribuir explicitamente organização aos dados legados.
 - Pendente: validar isolamento completo da árvore de organizações em ambiente real.
 
@@ -42,9 +48,10 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 - Implementado no backend: guards de módulos, limites por árvore, herança de plano, auditoria e bloqueio de playback fora do intervalo autorizado.
 - Implementado no frontend: editor de permissões/presets, limite de playback, menus e ações condicionados pelas permissões.
 - Engine stop permanece protegido por autorização e validação de segurança do veículo.
-- Migrations 010, 011 e 012 confirmadas pelo utilizador como aplicadas; a execução não foi verificada independentemente.
+- Migrations 010–012 incluídas na confirmação de aplicação remota 008–019.
 - Pendente: validar atribuições de plano/permissões e a hierarquia com dados reais.
-- Pendente: tornar as verificações de quota concorrentes atómicas antes de considerar a fase encerrada.
+- Implementado localmente: verificações de quota de Owner serializadas pela raiz da árvore e gravação do recurso na mesma transacção SQL; Developer mantém bypass.
+- Adiado: quotas atómicas ligadas a organizações (`docs/drafts/020_atomic_organization_quotas.sql`). Não aplicar; definir primeiro o substituto de isolamento, planos e quotas para a Fase 3.
 
 ## Estado da Fase 4
 
@@ -52,7 +59,7 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 - Implementado no frontend: controles de alteração de password, recovery e encerramento de sessões no modal de utilizador.
 - Implementado no acesso público: pedido de recuperação por email e página `/reset-password` para confirmar e actualizar a senha.
 - Implementado: Owner limitado à sua organização e Developer protegido contra edição por Owner.
-- Migration 011 confirmada pelo utilizador como aplicada; validar revogação no Supabase real. Refresh tokens não são apagados fisicamente pelo Auth.
+- Migration 011 incluída na confirmação de aplicação remota 008–019; validar revogação no Supabase real. Refresh tokens não são apagados fisicamente pelo Auth.
 - Pendente: permitir a Redirect URL `/reset-password` na configuração do Supabase Auth e validar o fluxo com email real.
 
 ## Estado da Fase 5
@@ -61,6 +68,7 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 - Implementado: `/dashboard` monta a mesma visão geral de `/`; a navegação principal mantém as secções internas.
 - Implementada: identidade em grafite/cinza claro com vermelho AIConnect nos acentos e sidebar vinho escuro.
 - Pendente: agregar distância, paragens e viagens de toda a frota; os endpoints actuais devolvem relatórios por dispositivo e o dashboard explicita o veículo em foco.
+- Pendente: desenhar e aprovar um endpoint da API para consultar relatórios de viagens em lote, reduzindo o fan-out por veículo sem contornar os filtros de autorização.
 - Pendente: validação visual em browser autenticado e confirmação com dados reais.
 
 ## Estado da Fase 6
@@ -80,7 +88,7 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 ## Estado da Fase 8
 
 - Implementado: auditoria exibe responsável, ações traduzidas, detalhes redigidos e filtros locais por texto, entidade e período.
-- Implementado: Owner consulta apenas a árvore organizacional e as próprias entradas históricas não associadas; Developer mantém consulta global.
+- Implementado localmente no branch `audit-scope`: Developer consulta globalmente; Owner vê as próprias ações e a árvore organizacional; Manager/Dispatcher com `audit.view` veem ações próprias e entradas associadas aos veículos atribuídos; Viewer não tem acesso.
 - Implementado: novas entradas recebem a organização do responsável; criação de utilizador agora também é auditada.
 - Implementado: valores sensíveis não são devolvidos nos detalhes e updates de veículos registam apenas os campos alterados.
 - Pendente: validação visual autenticada e confirmação dos escopos com utilizadores de organizações reais.
@@ -161,3 +169,9 @@ As fases seguintes devem ser implementadas uma de cada vez e requerem confirmaç
 ## Futuro: remoção do papel Visualizador
 
 Não implementar até definir o papel de destino dos utilizadores `viewer`, a migração de permissões e a comunicação aos clientes. A alteração requer uma migration compatível e validação dos perfis existentes; o papel permanece activo por enquanto.
+
+## UX futura: rótulos dos papéis
+
+- Alterar apenas os rótulos visíveis: `developer` → Programador, `owner` → Admin e `manager` → Gestor.
+- Manter os valores internos dos papéis e a base de dados inalterados.
+- Decidir numa etapa posterior se `dispatcher` continua visível como Operador ou se é fundido visualmente com Gestor/removido da interface; não remover o papel interno nesta alteração.

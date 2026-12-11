@@ -25,9 +25,14 @@ Aplicar por ordem:
 14. `014_restrict_browser_table_access.sql`
 15. `015_account_lifecycle.sql`
 16. `016_organization_archiving.sql`
+17. `017_vehicle_group_unique_members.sql` (aplicação remota confirmada pelo utilizador em 2026-12-05)
+18. `018_owner_permission_preset.sql` (aplicação remota confirmada pelo utilizador em 2026-12-05; acrescenta `users.manage` ao preset `completo`)
+19. `019_vehicle_speed_limits.sql` (limites opcionais de 1–300 km/h em veículos e grupos; aplicação remota confirmada pelo utilizador em 2026-12-05)
 
-A aplicação das migrations 008–013 foi reportada pelo utilizador. O ledger consultado contém apenas 001–007. Consultas de leitura confirmaram os efeitos de segurança de 014 (RLS nas 16 tabelas, sem policies/grants para `PUBLIC`, `anon` ou `authenticated`, e sem privilégios de sequência para esses papéis) e a presença dos campos de 015/016. Não reaplicar migrations nem editar o ledger para tentar reconciliá-lo.
-O fluxo de eliminação lógica depende de `deleted_at` e `deleted_by`. A aplicação da migration 013 foi reportada, mas não foi verificada independentemente.
+O utilizador confirmou que as migrations 008–019 estão aplicadas no remoto e que não há migrations pendentes. Não as reaplicar. Uma consulta anterior ao ledger encontrou apenas 001–007; esta divergência de histórico deve ser tratada separadamente, sem inserir registos manualmente no ledger. Consultas de leitura também confirmaram efeitos de segurança de 014 e campos de 015/016.
+O fluxo de eliminação lógica depende de `deleted_at` e `deleted_by`; a migration 013 está incluída na confirmação remota de 008–019.
+
+`docs/drafts/020_atomic_organization_quotas.sql` é um rascunho, não uma migration da sequência acima. Foi adiado porque está planeada a remoção do modelo de organizações; não aplicar nem publicar o backend local que depende dessas funções antes do desenho substituto ser aprovado.
 
 ### Estado de reconciliação pendente
 
@@ -142,7 +147,9 @@ Regista os IDs de sessão Supabase observados pela API, com primeira/última uti
 
 Associa cada organização a um plano. A migration 012 atribui `completo` às organizações existentes, cria funções transacionais para criação/atribuição auditada e expõe ao backend apenas a cadeia de planos e a árvore organizacional necessárias para aplicar limites.
 
-O acesso efectivo de cada organização é a interseção dos módulos e o menor limite entre o próprio plano e os planos de todos os antepassados. As funções RPC de hierarquia são executáveis apenas por `service_role`.
+O acesso efectivo de cada organização é a interseção dos módulos e o menor limite entre o próprio plano e os planos de todos os antepassados. As funções RPC de hierarquia e de quota são executáveis apenas por `service_role`.
+
+O preset de permissões `completo` é usado por defeito na criação de Owner, mas a definição original da migration 010 não incluía `users.manage`. A migration 018, que acrescenta essa permissão, foi confirmada pelo utilizador como aplicada no remoto; não está pendente. `operacional`, sugerido para Manager, não inclui gestão de utilizadores.
 
 Política RLS permite ao utilizador ler o próprio perfil.
 
@@ -159,6 +166,8 @@ Metadados adicionais dos veículos.
 `traccar_device_id` é PK. A integração cria/atualiza esta tabela a partir das operações de veículo. Índices únicos parciais: matrícula normalizada em minúsculas e IMEI não nulo.
 
 Migration 013 acrescenta `deleted_at` e `deleted_by` para eliminação lógica. Os dispositivos são mantidos no Traccar; a API oculta eliminados dos utilizadores que não sejam Programador e preserva as referências históricas. A aplicação foi reportada pelo utilizador, mas não foi verificada independentemente; não reaplicar sem uma confirmação de estado.
+
+A migration 019 acrescenta `speed_limit_kmh` a `fleet_vehicles` e `vehicle_groups`. A coluna foi confirmada por consulta read-only ao Supabase em 2026-12-05. O valor nulo significa que o veículo herda o limite do grupo e, na ausência deste, o padrão global do Traccar.
 
 ### `alerts`
 

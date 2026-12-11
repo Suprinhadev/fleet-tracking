@@ -23,6 +23,7 @@ O módulo `src/config.ts` usa `dotenv/config` e falha no arranque quando falta q
 | `src/server.ts` | Rotas, cache, workers, auditoria e arranque |
 | `src/auth.ts` | Validação bearer, perfil e roles |
 | `src/permissions.ts` | Acesso por dispositivo |
+| `src/organization-quota-errors.ts` | Tradução de rejeições de quota transaccionais |
 | `src/cors.ts` | Validação de origens CORS |
 | `src/rate-limit.ts` | Limitação de pedidos da API |
 | `src/geofences.ts` | Filtragem de geocercas por dispositivo autorizado |
@@ -41,11 +42,15 @@ O módulo `src/config.ts` usa `dotenv/config` e falha no arranque quando falta q
 - `helmet()` com headers de segurança.
 - JSON limitado a 1 MB.
 - CORS permite origem local, ausência de `Origin` e origens exactas definidas em `CORS_ORIGINS`; previews Vercel têm de ser configurados explicitamente.
-- `/api` limita pedidos a 120 por minuto e por IP, excluindo preflight `OPTIONS`. Só confia num salto de proxy quando `TRUST_PROXY=1`, usado no stack de produção atrás do Caddy.
+- A API limita cada rota por identidade: 120 pedidos/minuto por utilizador autenticado em rotas normais, 20 em leituras dispendiosas e 10 em todos os pedidos de escrita (`POST`, `PUT`, `PATCH`, `DELETE`). `/api/reports/trips` tem um limite separado de 1200/minuto porque a interface faz uma chamada por veículo (até 500 por carga, e pode carregar visão geral e viagens no mesmo minuto). Pedidos sem bearer válido são limitados a 10/minuto por IP e rota; `OPTIONS` é excluído. Login é feito pelo Supabase Auth no frontend, não por uma rota da API.
+- Os limites podem ser ajustados com `RATE_LIMIT_UNAUTHENTICATED_PER_MINUTE` (10), `RATE_LIMIT_STANDARD_PER_MINUTE` (120), `RATE_LIMIT_EXPENSIVE_READ_PER_MINUTE` (20), `RATE_LIMIT_TRIPS_PER_MINUTE` (1200) e `RATE_LIMIT_WRITE_PER_MINUTE` (10). Os valores devem ser inteiros positivos; configuração inválida impede o arranque.
+- `TRUST_PROXY=1` faz o Express confiar num salto. O Compose de produção coloca a API atrás de um único Caddy, sem porta pública directa, e define esta variável; sem ela, `req.ip` será o endereço do proxy. Não activar a confiança se houver acesso directo público à API.
 - `requireUser` valida Supabase access token.
 - `requireRole` aplica lista explícita de roles.
 
 O Programador é o único papel global. O Dono só acede à própria organização e às descendentes; os outros papéis mantêm filtros de veículos atribuídos.
+
+O backend local contém RPCs para quotas atómicas de Owner, mas depende do rascunho `docs/drafts/020_atomic_organization_quotas.sql`, que não foi aplicado e foi adiado enquanto se redesenha o isolamento sem organizações. Não publicar essas alterações juntamente com correções independentes da API.
 
 ## Autenticação
 

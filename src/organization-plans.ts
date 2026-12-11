@@ -140,3 +140,7 @@ export function isWithinOrganizationLimit(
     requestedCount > 0 &&
     currentCount + requestedCount <= limit;
 }
+
+export function shouldEnforceOrganizationQuota(role: string): boolean {
+  return role === "owner";
+}

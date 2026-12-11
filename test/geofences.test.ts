@@ -4,7 +4,26 @@ import {
   parseGeofenceArea,
   polygonAreaWkt,
 } from "../web/lib/geofences.js";
-import { getGeofencesForUser } from "../src/geofences.js";
+import {
+  assignGeofenceToDevices,
+  getGeofencesForUser,
+} from "../src/geofences.js";
+
+test("assigns a geofence to each device with the individual Traccar permission payload", async () => {
+  const permissions: Array<{ deviceId: number; geofenceId: number }> = [];
+  await assignGeofenceToDevices(
+    [2, 2, 7],
+    34,
+    async (permission) => {
+      permissions.push(permission);
+    },
+  );
+
+  assert.deepEqual(permissions, [
+    { deviceId: 2, geofenceId: 34 },
+    { deviceId: 7, geofenceId: 34 },
+  ]);
+});
 
 test("closes a polygon and emits Traccar-compatible WKT", () => {
   const area = polygonAreaWkt([

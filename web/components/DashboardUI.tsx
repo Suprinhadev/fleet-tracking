@@ -85,7 +85,7 @@ type KpiCardProps = {
   icon: ReactNode;
   label: ReactNode;
   value: ReactNode;
-  tone?: "red" | "green" | "amber" | "navy";
+  tone?: "red" | "green" | "amber" | "navy" | "parked";
   note?: ReactNode;
   variant?: "standard" | "overview";
 };

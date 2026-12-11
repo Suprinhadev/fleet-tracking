@@ -24,6 +24,7 @@ export const auditQuerySchema = z.object({
   to: z.string().datetime({ offset: true }).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50),
+  userId: z.string().uuid().optional(),
   entityId: z.string().regex(/^[1-9]\d*$/).optional(),
   entity: z.enum([
     "alert",

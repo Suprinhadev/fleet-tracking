@@ -14,11 +14,25 @@ export type TripReport = {
   endPositionId?: number;
 };
 
+export type TripReportDevice = {
+  id: number;
+  name: string;
+  plate?: string | null;
+  brand?: string | null;
+  model?: string | null;
+};
+
+export type TripReportFilter = {
+  search?: string;
+  deviceIds?: readonly number[];
+};
+
 export type TripReportCsvOptions = {
   deviceName: string;
   plate?: string | null;
   period: string;
   trips: TripReport[];
+  devicesById?: ReadonlyMap<number, TripReportDevice>;
   selectedTrip?: TripReport | null;
   stops?: Array<{
     startTime: string;
@@ -81,27 +95,34 @@ export function buildTripReportCsv(options: TripReportCsvOptions): string {
       "Distância (km)",
       "Velocidade média (km/h)",
       "Velocidade máxima (km/h)",
+      "Veículo",
+      "Matrícula",
       "Estado",
       "Observação",
     ],
-    ...options.trips.map((trip) => [
-      trip.startTime,
-      trip.endTime,
-      trip.valid && trip.durationMs !== null
-        ? Number((trip.durationMs / 60_000).toFixed(1))
-        : null,
-      trip.valid && trip.distanceMeters !== null
-        ? Number((trip.distanceMeters / 1000).toFixed(2))
-        : null,
-      trip.valid && trip.averageSpeedKmh !== null
-        ? Number(trip.averageSpeedKmh.toFixed(1))
-        : null,
-      trip.valid && trip.maxSpeedKmh !== null
-        ? Number(trip.maxSpeedKmh.toFixed(1))
-        : null,
-      trip.valid ? "Válida" : "Inválida",
-      trip.issue,
-    ]),
+    ...options.trips.map((trip) => {
+      const device = options.devicesById?.get(trip.deviceId);
+      return [
+        trip.startTime,
+        trip.endTime,
+        trip.valid && trip.durationMs !== null
+          ? Number((trip.durationMs / 60_000).toFixed(1))
+          : null,
+        trip.valid && trip.distanceMeters !== null
+          ? Number((trip.distanceMeters / 1000).toFixed(2))
+          : null,
+        trip.valid && trip.averageSpeedKmh !== null
+          ? Number(trip.averageSpeedKmh.toFixed(1))
+          : null,
+        trip.valid && trip.maxSpeedKmh !== null
+          ? Number(trip.maxSpeedKmh.toFixed(1))
+          : null,
+        device?.name || `Veículo ${trip.deviceId}`,
+        device?.plate || "—",
+        trip.valid ? "Válida" : "Inválida",
+        trip.issue,
+      ];
+    }),
   ];
 
   if (options.selectedTrip) {
@@ -190,6 +211,36 @@ export function normalizeTripReports(value: unknown): TripReport[] {
       endPositionId: finiteNumber(raw.endPositionId) ?? undefined,
     };
   });
+}
+
+export function filterTripReports(
+  trips: TripReport[],
+  devices: TripReportDevice[],
+  filter: TripReportFilter = {},
+): TripReport[] {
+  const search = filter.search?.trim().toLocaleLowerCase() || "";
+  const allowedDeviceIds = filter.deviceIds
+    ? new Set(filter.deviceIds)
+    : null;
+  const matchingDeviceIds = new Set(
+    devices
+      .filter((device) =>
+        (!allowedDeviceIds || allowedDeviceIds.has(device.id)) &&
+        (!search || [
+          device.name,
+          device.plate,
+          device.brand,
+          device.model,
+        ].some((value) => value?.toLocaleLowerCase().includes(search))),
+      )
+      .map((device) => device.id),
+  );
+
+  return trips
+    .filter((trip) => matchingDeviceIds.has(trip.deviceId))
+    .sort((left, right) =>
+      Date.parse(right.startTime) - Date.parse(left.startTime),
+    );
 }
 
 export function summarizeTripReports(trips: TripReport[]) {

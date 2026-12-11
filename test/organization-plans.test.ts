@@ -4,6 +4,7 @@ import {
   getOrganizationPlanAccess,
   getOrganizationSubtreeIds,
   isWithinOrganizationLimit,
+  shouldEnforceOrganizationQuota,
   type OrganizationPlanChainRow,
   type OrganizationTreeRow,
 } from "../src/organization-plans.js";
@@ -74,6 +75,12 @@ test("quota checks require a configured limit and reject exceeding it", () => {
   assert.equal(isWithinOrganizationLimit(4, 1, 5), true);
   assert.equal(isWithinOrganizationLimit(5, 1, 5), false);
   assert.equal(isWithinOrganizationLimit(0, 1, undefined), false);
+});
+
+test("owner quotas are enforced while developer quotas remain unrestricted", () => {
+  assert.equal(shouldEnforceOrganizationQuota("owner"), true);
+  assert.equal(shouldEnforceOrganizationQuota("developer"), false);
+  assert.equal(shouldEnforceOrganizationQuota("manager"), false);
 });
 
 test("tree scope includes all descendant organizations but excludes unrelated trees", () => {

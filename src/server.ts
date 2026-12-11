@@ -6,7 +6,7 @@ import { config } from "./config.js";
 import { requirePermission, requireRole, requireUser } from "./auth.js";
 import { isAllowedCorsOrigin } from "./cors.js";
 import { createApiRateLimiter } from "./rate-limit.js";
-import { getGeofencesForUser } from "./geofences.js";
+import { assignGeofenceToDevices, getGeofencesForUser } from "./geofences.js";
 import {
   canArchiveOrganization,
   canAssignUserRole,
@@ -24,13 +24,25 @@ import {
   getOrganizationPlanAccess,
   getOrganizationSubtreeIds,
   isWithinOrganizationLimit,
+  shouldEnforceOrganizationQuota,
   type OrganizationPlanChainRow,
   type OrganizationTreeRow,
 } from "./organization-plans.js";
+import { getOrganizationQuotaErrorMessage } from "./organization-quota-errors.js";
 import { getEngineStopSafetyError } from "./commands.js";
 import { AlertStoreError } from "./alert-status.js";
-import { redactAuditDetails } from "./audit.js";
+import { buildOwnerAuditScope, redactAuditDetails } from "./audit.js";
 import { getAccountStatus, getBlockedUntil } from "./account-status.js";
+import {
+  findVehicleGroupConflicts,
+  uniqueVehicleGroupDeviceIds,
+} from "./vehicle-groups.js";
+import {
+  resolveSpeedLimitKmh,
+  speedLimitKmhSchema,
+  withTraccarSpeedLimit,
+  type TraccarDeviceWithAttributes,
+} from "./speed-limits.js";
 import { TraccarClient } from "./traccar/client.js";
 import { connectTraccarSocket } from "./traccar/socket.js";
 import { createAlertStore } from "./supabase/alerts.js";
@@ -154,6 +166,64 @@ async function getOrganizationDeviceIds(
     organizationIds,
   );
   return new Set(allowedDeviceIds);
+}
+
+async function setTraccarDeviceSpeedLimit(
+  deviceId: number,
+  speedLimitKmh: number | null,
+): Promise<void> {
+  const device = await traccar.get<
+    TraccarDeviceWithAttributes & { id: number; [key: string]: unknown }
+  >(`/api/devices/${deviceId}`);
+  await traccar.put(
+    `/api/devices/${deviceId}`,
+    withTraccarSpeedLimit(device, speedLimitKmh),
+  );
+}
+
+async function syncGroupSpeedLimit(
+  deviceIds: number[],
+  groupSpeedLimitKmh: number | null,
+): Promise<void> {
+  const uniqueDeviceIds = [...new Set(deviceIds)];
+  if (!uniqueDeviceIds.length) return;
+
+  const { data: vehicles, error } = await supabaseAdmin
+    .from("fleet_vehicles")
+    .select("traccar_device_id, speed_limit_kmh")
+    .in("traccar_device_id", uniqueDeviceIds);
+  if (error) throw error;
+
+  const speedLimitByDeviceId = new Map(
+    (vehicles || []).map((vehicle) => [
+      Number(vehicle.traccar_device_id),
+      vehicle.speed_limit_kmh as number | null,
+    ]),
+  );
+  for (const id of uniqueDeviceIds) {
+    await setTraccarDeviceSpeedLimit(
+      id,
+      resolveSpeedLimitKmh(speedLimitByDeviceId.get(id), groupSpeedLimitKmh),
+    );
+  }
+}
+
+async function getGroupSpeedLimitForDevice(deviceId: number): Promise<number | null> {
+  const { data: membership, error: membershipError } = await supabaseAdmin
+    .from("vehicle_group_members")
+    .select("group_id")
+    .eq("traccar_device_id", deviceId)
+    .maybeSingle();
+  if (membershipError) throw membershipError;
+  if (!membership) return null;
+
+  const { data: group, error: groupError } = await supabaseAdmin
+    .from("vehicle_groups")
+    .select("speed_limit_kmh")
+    .eq("id", membership.group_id)
+    .maybeSingle();
+  if (groupError) throw groupError;
+  return (group?.speed_limit_kmh as number | null | undefined) ?? null;
 }
 
 async function getTargetUserProfile(userId: string) {
@@ -918,7 +988,7 @@ app.post(
       }
 
       const { data, error } = await supabaseAdmin.rpc(
-        "create_organization_with_plan",
+        "create_organization_with_plan_and_quota",
         {
           organization_name: body.data.name,
           organization_kind: body.data.kind,
@@ -932,12 +1002,15 @@ app.post(
           target_plan_id: planId,
           created_by_user_id: res.locals.authUser.id,
           plan_inherited: planInherited,
+          enforce_owner_quota: shouldEnforceOrganizationQuota(appUser.role),
         },
       );
       if (error) throw error;
       const organization = Array.isArray(data) ? data[0] : data;
       res.status(201).json({ ...organization, planId, planCode });
     } catch (error) {
+      const quotaMessage = getOrganizationQuotaErrorMessage(error);
+      if (quotaMessage) return res.status(403).json({ error: quotaMessage });
       res.status(500).json({ error: (error as Error).message });
     }
   },
@@ -1261,6 +1334,7 @@ app.post(
       name: z.string().trim().min(2).max(100),
       description: z.string().trim().max(500).optional(),
       deviceIds: z.array(z.number().int().positive()).default([]),
+      speedLimitKmh: speedLimitKmhSchema.optional(),
     }).safeParse(req.body);
     if (!body.success) return res.status(400).json(body.error.flatten());
     const appUser = res.locals.appUser;
@@ -1274,6 +1348,19 @@ app.post(
     if (body.data.deviceIds.some((deviceId) => !allowedDeviceIds.has(deviceId))) {
       return res.status(403).json({ error: "Um ou mais veículos não pertencem à organização" });
     }
+    const uniqueDeviceIds = uniqueVehicleGroupDeviceIds(body.data.deviceIds);
+    if (uniqueDeviceIds.length) {
+      const { data: existingMembers, error: existingMembersError } = await supabaseAdmin
+        .from("vehicle_group_members")
+        .select("traccar_device_id")
+        .in("traccar_device_id", uniqueDeviceIds);
+      if (existingMembersError) throw existingMembersError;
+      if (findVehicleGroupConflicts(uniqueDeviceIds, existingMembers || []).length) {
+        return res.status(409).json({
+          error: "Um ou mais veículos já pertencem a outro grupo",
+        });
+      }
+    }
 
     try {
       const { data: group, error } = await supabaseAdmin
@@ -1282,15 +1369,16 @@ app.post(
           organization_id: body.data.organizationId,
           name: body.data.name,
           description: body.data.description || null,
+          speed_limit_kmh: body.data.speedLimitKmh ?? null,
         })
         .select("*")
         .single();
       if (error) throw error;
 
-      if (body.data.deviceIds.length) {
+      if (uniqueDeviceIds.length) {
         const { error: memberError } = await supabaseAdmin
           .from("vehicle_group_members")
-          .insert(body.data.deviceIds.map((deviceId) => ({
+          .insert(uniqueDeviceIds.map((deviceId) => ({
             organization_id: body.data.organizationId,
             group_id: group.id,
             traccar_device_id: deviceId,
@@ -1303,7 +1391,15 @@ app.post(
         "group",
         group.id,
         res.locals.authUser.id,
-        { organizationId: body.data.organizationId, deviceIds: body.data.deviceIds },
+        {
+          organizationId: body.data.organizationId,
+          deviceIds: body.data.deviceIds,
+          speedLimitKmh: body.data.speedLimitKmh ?? null,
+        },
+      );
+      await syncGroupSpeedLimit(
+        uniqueDeviceIds,
+        body.data.speedLimitKmh ?? null,
       );
       res.status(201).json(group);
     } catch (error) {
@@ -1322,6 +1418,7 @@ app.put(
     const body = z.object({
       name: z.string().trim().min(2).max(100).optional(),
       description: z.string().trim().max(500).nullable().optional(),
+      speedLimitKmh: speedLimitKmhSchema.optional(),
     }).safeParse(req.body);
     if (!groupId.success || !body.success) {
       return res.status(400).json({ error: "Dados do grupo inválidos" });
@@ -1330,7 +1427,7 @@ app.put(
     try {
       const { data: existing, error: existingError } = await supabaseAdmin
         .from("vehicle_groups")
-        .select("organization_id")
+        .select("organization_id, speed_limit_kmh")
         .eq("id", groupId.data)
         .maybeSingle();
       if (existingError) throw existingError;
@@ -1339,11 +1436,25 @@ app.put(
         return res.status(403).json({ error: "Acesso negado ao grupo" });
       }
 
+      let memberDeviceIds: number[] = [];
+      if (body.data.speedLimitKmh !== undefined) {
+        const { data: members, error: membersError } = await supabaseAdmin
+          .from("vehicle_group_members")
+          .select("traccar_device_id")
+          .eq("group_id", groupId.data);
+        if (membersError) throw membersError;
+        memberDeviceIds = (members || []).map((member) =>
+          Number(member.traccar_device_id),
+        );
+      }
       const update: Record<string, unknown> = {
         updated_at: new Date().toISOString(),
       };
       if (body.data.name !== undefined) update.name = body.data.name;
       if (body.data.description !== undefined) update.description = body.data.description;
+      if (body.data.speedLimitKmh !== undefined) {
+        update.speed_limit_kmh = body.data.speedLimitKmh;
+      }
 
       const { data, error } = await supabaseAdmin
         .from("vehicle_groups")
@@ -1353,12 +1464,22 @@ app.put(
         .maybeSingle();
       if (error) throw error;
       await auditAction(
-        "vehicle_group_updated",
+        body.data.speedLimitKmh !== undefined
+          ? "vehicle_group_speed_limit_updated"
+          : "vehicle_group_updated",
         "group",
         groupId.data,
         res.locals.authUser.id,
-        body.data,
+        body.data.speedLimitKmh !== undefined
+          ? {
+              previousLimitKmh: existing.speed_limit_kmh ?? null,
+              speedLimitKmh: body.data.speedLimitKmh,
+            }
+          : body.data,
       );
+      if (body.data.speedLimitKmh !== undefined) {
+        await syncGroupSpeedLimit(memberDeviceIds, body.data.speedLimitKmh);
+      }
       res.json(data);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
@@ -1383,7 +1504,7 @@ app.put(
     try {
       const { data: group, error: groupError } = await supabaseAdmin
         .from("vehicle_groups")
-        .select("organization_id")
+        .select("organization_id, speed_limit_kmh")
         .eq("id", groupId.data)
         .maybeSingle();
       if (groupError) throw groupError;
@@ -1398,6 +1519,35 @@ app.put(
       if (body.data.deviceIds.some((deviceId) => !allowedDeviceIds.has(deviceId))) {
         return res.status(403).json({ error: "Um ou mais veículos não pertencem à organização" });
       }
+      const uniqueDeviceIds = uniqueVehicleGroupDeviceIds(body.data.deviceIds);
+      const { data: previousMembers, error: previousMembersError } = await supabaseAdmin
+        .from("vehicle_group_members")
+        .select("traccar_device_id")
+        .eq("group_id", groupId.data);
+      if (previousMembersError) throw previousMembersError;
+      const affectedDeviceIds = [
+        ...new Set([
+          ...(previousMembers || []).map((member) => Number(member.traccar_device_id)),
+          ...uniqueDeviceIds,
+        ]),
+      ];
+      if (uniqueDeviceIds.length) {
+        const { data: existingMembers, error: existingMembersError } = await supabaseAdmin
+          .from("vehicle_group_members")
+          .select("traccar_device_id, group_id")
+          .in("traccar_device_id", uniqueDeviceIds);
+        if (existingMembersError) throw existingMembersError;
+        const conflictingDeviceIds = findVehicleGroupConflicts(
+          uniqueDeviceIds,
+          existingMembers || [],
+          groupId.data,
+        );
+        if (conflictingDeviceIds.length) {
+          return res.status(409).json({
+            error: "Um ou mais veículos já pertencem a outro grupo",
+          });
+        }
+      }
 
       const { error: deleteError } = await supabaseAdmin
         .from("vehicle_group_members")
@@ -1405,10 +1555,10 @@ app.put(
         .eq("group_id", groupId.data);
       if (deleteError) throw deleteError;
 
-      if (body.data.deviceIds.length) {
+      if (uniqueDeviceIds.length) {
         const { error: insertError } = await supabaseAdmin
           .from("vehicle_group_members")
-          .insert(body.data.deviceIds.map((deviceId) => ({
+          .insert(uniqueDeviceIds.map((deviceId) => ({
             organization_id: group.organization_id,
             group_id: groupId.data,
             traccar_device_id: deviceId,
@@ -1422,6 +1572,14 @@ app.put(
         groupId.data,
         res.locals.authUser.id,
         { deviceIds: body.data.deviceIds },
+      );
+      await syncGroupSpeedLimit(
+        uniqueDeviceIds,
+        group.speed_limit_kmh as number | null,
+      );
+      await syncGroupSpeedLimit(
+        affectedDeviceIds.filter((deviceId) => !uniqueDeviceIds.includes(deviceId)),
+        null,
       );
       res.status(204).send();
     } catch (error) {
@@ -1472,36 +1630,21 @@ app.post(
         return res.status(403).json({ error: "Acesso negado ao veículo" });
       }
 
-      await supabaseAdmin
-        .from("vehicle_assignment_history")
-        .update({
-          ended_at: new Date().toISOString(),
-        })
-        .eq("traccar_device_id", deviceId.data)
-        .is("ended_at", null);
-
-      const { error: updateError } = await supabaseAdmin
-        .from("fleet_vehicles")
-        .update({
-          organization_id: body.data.organizationId,
-          customer_organization_id: body.data.organizationId,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("traccar_device_id", deviceId.data);
-      if (updateError) throw updateError;
-
-      const { error: historyError } = await supabaseAdmin
-        .from("vehicle_assignment_history")
-        .insert({
-          traccar_device_id: deviceId.data,
-          previous_organization_id: vehicle.organization_id || null,
-          current_organization_id: body.data.organizationId,
-          previous_responsible_user_id: null,
-          current_responsible_user_id: body.data.responsibleUserId || null,
-          changed_by: res.locals.authUser.id,
-          reason: body.data.reason || null,
-        });
-      if (historyError) throw historyError;
+      const { error: assignmentError } = await supabaseAdmin.rpc(
+        "set_fleet_vehicle_organization_with_quota",
+        {
+          target_device_id: deviceId.data,
+          target_organization_id: body.data.organizationId,
+          target_customer_organization_id: body.data.organizationId,
+          changed_by_user_id: res.locals.authUser.id,
+          responsible_user_id: body.data.responsibleUserId || null,
+          assignment_reason: body.data.reason || null,
+          enforce_owner_quota: shouldEnforceOrganizationQuota(
+            res.locals.appUser.role,
+          ),
+        },
+      );
+      if (assignmentError) throw assignmentError;
 
       await auditAction(
         "vehicle_assigned",
@@ -1512,6 +1655,8 @@ app.post(
       );
       res.status(204).send();
     } catch (error) {
+      const quotaMessage = getOrganizationQuotaErrorMessage(error);
+      if (quotaMessage) return res.status(403).json({ error: quotaMessage });
       res.status(500).json({ error: (error as Error).message });
     }
   },
@@ -1583,6 +1728,7 @@ app.get("/api/devices", requireUser, requirePermission("vehicles.view"), async (
           chassis: canViewChassis ? metadata?.chassis || null : null,
           simPhone: canViewSim ? metadata?.sim_phone || null : null,
           registrationStatus: metadata?.registration_status || "active",
+          speedLimitKmh: metadata?.speed_limit_kmh ?? null,
           deletedAt: res.locals.appUser.role === "developer"
             ? metadata?.deleted_at || null
             : null,
@@ -1616,6 +1762,7 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
       chassis: z.string().trim().max(100).optional(),
       simPhone: z.string().trim().max(50).optional(),
       registrationStatus: z.enum(["active", "inactive", "suspended"]).optional(),
+      speedLimitKmh: speedLimitKmhSchema.optional(),
     })
     .safeParse(req.body);
   if (!body.success) return res.status(400).json(body.error.flatten());
@@ -1646,12 +1793,19 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
         name: body.data.name,
         uniqueId: body.data.imei,
         category: body.data.vehicleType || "car",
+        ...(body.data.speedLimitKmh === undefined || body.data.speedLimitKmh === null
+          ? {}
+          : {
+              attributes: withTraccarSpeedLimit(
+                { attributes: {} },
+                body.data.speedLimitKmh,
+              ).attributes,
+            }),
       },
     );
 
-    const { error } = await supabaseAdmin
-      .from("fleet_vehicles")
-      .insert({
+    const { error } = await supabaseAdmin.rpc("create_fleet_vehicle_with_quota", {
+      vehicle_data: {
         traccar_device_id: traccarDevice.id,
         name: body.data.name,
         plate: body.data.plate || null,
@@ -1668,8 +1822,27 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
         chassis: body.data.chassis || null,
         sim_phone: body.data.simPhone || null,
         registration_status: body.data.registrationStatus || "active",
-      });
-    if (error) throw error;
+        speed_limit_kmh: body.data.speedLimitKmh ?? null,
+      },
+      enforce_owner_quota: shouldEnforceOrganizationQuota(appUser.role),
+    });
+    if (error) {
+      try {
+        await traccar.delete(`/api/devices/${traccarDevice.id}`);
+      } catch (cleanupError) {
+        console.error(
+          "Traccar cleanup failed after fleet vehicle persistence error:",
+          (cleanupError as Error).message,
+        );
+        return res.status(502).json({
+          error: "Não foi possível guardar o veículo nem reverter a criação no Traccar",
+        });
+      }
+
+      const quotaMessage = getOrganizationQuotaErrorMessage(error);
+      if (quotaMessage) return res.status(403).json({ error: quotaMessage });
+      throw error;
+    }
 
     await auditAction(
       "vehicle_created",
@@ -1685,6 +1858,8 @@ app.post("/api/devices", requireUser, requireRole("developer", "owner"), require
       ...body.data,
     });
   } catch (error) {
+    const quotaMessage = getOrganizationQuotaErrorMessage(error);
+    if (quotaMessage) return res.status(403).json({ error: quotaMessage });
     res.status(500).json({ error: (error as Error).message });
   }
 });
@@ -1708,6 +1883,7 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
       chassis: z.string().trim().max(100).optional(),
       simPhone: z.string().trim().max(50).optional(),
       registrationStatus: z.enum(["active", "inactive", "suspended"]).optional(),
+      speedLimitKmh: speedLimitKmhSchema.optional(),
     })
     .safeParse(req.body);
   if (!deviceId.success || !body.success) {
@@ -1743,23 +1919,40 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
     }
     const { data: existingVehicle, error: existingVehicleError } = await supabaseAdmin
       .from("fleet_vehicles")
-      .select("deleted_at")
+      .select("deleted_at, speed_limit_kmh, organization_id, customer_organization_id")
       .eq("traccar_device_id", id)
       .maybeSingle();
     if (existingVehicleError) throw existingVehicleError;
     if (existingVehicle?.deleted_at) {
       return res.status(404).json({ error: "Veículo eliminado" });
     }
-    const traccarDevice = await traccar.get<{ id: number; name: string; uniqueId: string; category?: string }>(
+    const traccarDevice = await traccar.get<
+      TraccarDeviceWithAttributes & {
+        id: number;
+        name: string;
+        uniqueId: string;
+        category?: string;
+        [key: string]: unknown;
+      }
+    >(
       `/api/devices/${id}`,
     );
-    const traccarUpdate = {
+    let traccarUpdate = {
       ...traccarDevice,
       name: body.data.name ?? traccarDevice.name,
       uniqueId: body.data.imei ?? traccarDevice.uniqueId,
       category: body.data.vehicleType ?? traccarDevice.category,
     };
-    await traccar.put(`/api/devices/${id}`, traccarUpdate);
+    if (body.data.speedLimitKmh !== undefined) {
+      const groupSpeedLimitKmh = await getGroupSpeedLimitForDevice(id);
+      traccarUpdate = withTraccarSpeedLimit(
+        traccarUpdate,
+        resolveSpeedLimitKmh(body.data.speedLimitKmh, groupSpeedLimitKmh),
+      );
+    }
+    if (body.data.speedLimitKmh === undefined) {
+      await traccar.put(`/api/devices/${id}`, traccarUpdate);
+    }
 
     const metadataUpdate: Record<string, unknown> = {};
     if (body.data.name !== undefined) metadataUpdate.name = body.data.name;
@@ -1775,26 +1968,71 @@ app.put("/api/devices/:deviceId", requireUser, requireRole("developer", "owner")
     if (body.data.organizationId !== undefined || appUser.role === "owner") {
       metadataUpdate.organization_id = organizationId;
     }
-    if (body.data.customerOrganizationId !== undefined) metadataUpdate.customer_organization_id = body.data.customerOrganizationId;
+    if (body.data.customerOrganizationId !== undefined) {
+      metadataUpdate.customer_organization_id = body.data.customerOrganizationId;
+    }
     if (body.data.chassis !== undefined) metadataUpdate.chassis = body.data.chassis || null;
     if (body.data.simPhone !== undefined) metadataUpdate.sim_phone = body.data.simPhone || null;
     if (body.data.registrationStatus !== undefined) metadataUpdate.registration_status = body.data.registrationStatus;
+    if (body.data.speedLimitKmh !== undefined) {
+      metadataUpdate.speed_limit_kmh = body.data.speedLimitKmh;
+    }
     metadataUpdate.updated_at = new Date().toISOString();
 
-    const { error } = await supabaseAdmin
-      .from("fleet_vehicles")
-      .upsert({ traccar_device_id: id, name: traccarUpdate.name, ...metadataUpdate });
-    if (error) throw error;
+    const vehicleData = {
+      traccar_device_id: id,
+      name: traccarUpdate.name,
+      ...metadataUpdate,
+    };
+    const { error } = await supabaseAdmin.rpc("upsert_fleet_vehicle_with_quota", {
+      vehicle_data: vehicleData,
+      enforce_owner_quota: shouldEnforceOrganizationQuota(appUser.role),
+    });
+    if (error) {
+      const quotaMessage = getOrganizationQuotaErrorMessage(error);
+      if (quotaMessage) {
+        if (body.data.speedLimitKmh === undefined) {
+          try {
+            await traccar.put(`/api/devices/${id}`, traccarDevice);
+          } catch (rollbackError) {
+            console.error(
+              "Traccar rollback failed after atomic quota rejection:",
+              (rollbackError as Error).message,
+            );
+            return res.status(502).json({
+              error: "A quota impediu a gravação, mas não foi possível reverter o Traccar",
+            });
+          }
+        }
+        return res.status(403).json({ error: quotaMessage });
+      }
+      if (error.message.startsWith("vehicle_not_found:")) {
+        return res.status(404).json({ error: "Veículo não encontrado" });
+      }
+      throw error;
+    }
 
     await auditAction(
-      "vehicle_updated",
+      body.data.speedLimitKmh !== undefined
+        ? "vehicle_speed_limit_updated"
+        : "vehicle_updated",
       "vehicle",
       id,
       res.locals.authUser.id,
-      { changedFields: Object.keys(body.data) },
+      body.data.speedLimitKmh !== undefined
+        ? {
+            previousLimitKmh: existingVehicle?.speed_limit_kmh ?? null,
+            speedLimitKmh: body.data.speedLimitKmh,
+          }
+        : { changedFields: Object.keys(body.data) },
     );
+    if (body.data.speedLimitKmh !== undefined) {
+      await traccar.put(`/api/devices/${id}`, traccarUpdate);
+    }
     res.json({ id, ...body.data, name: traccarUpdate.name, uniqueId: traccarUpdate.uniqueId });
   } catch (error) {
+    const quotaMessage = getOrganizationQuotaErrorMessage(error);
+    if (quotaMessage) return res.status(403).json({ error: quotaMessage });
     res.status(500).json({ error: (error as Error).message });
   }
 });
@@ -1941,11 +2179,13 @@ app.post("/api/geofences", requireUser, requireRole("developer", "owner"), requi
     );
 
     try {
-      await traccar.post("/api/permissions", body.data.deviceIds.map((deviceId) => ({
-        deviceId,
-        geofenceId: geofence.id,
-      })));
-    } catch {
+      await assignGeofenceToDevices(
+        body.data.deviceIds,
+        geofence.id,
+        (permission) => traccar.postNoContent("/api/permissions", permission),
+      );
+    } catch (error) {
+      console.error("Traccar geofence assignment failed:", error);
       try {
         await traccar.delete(`/api/geofences/${geofence.id}`);
       } catch (cleanupError) {
@@ -2016,10 +2256,11 @@ app.post("/api/geofences/:geofenceId/devices", requireUser, requireRole("develop
     if (body.data.deviceIds.some((deviceId) => !visibleDeviceIds.has(deviceId))) {
       return res.status(403).json({ error: "Acesso negado a um ou mais veículos" });
     }
-    await traccar.post("/api/permissions", body.data.deviceIds.map((deviceId) => ({
-      deviceId,
-      geofenceId: geofenceId.data,
-    })));
+    await assignGeofenceToDevices(
+      body.data.deviceIds,
+      geofenceId.data,
+      (permission) => traccar.postNoContent("/api/permissions", permission),
+    );
     res.status(204).send();
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
@@ -2056,7 +2297,7 @@ app.post(
     }
     const plate = vehicle?.plate || "Sem matrícula";
 
-    if (body.data.type === "engineStop") {
+    if (body.data.type === "engineStop" && res.locals.appUser.role !== "developer") {
       const now = new Date();
       const positions = await traccar.get<Array<{
         fixTime?: string;
@@ -2368,10 +2609,11 @@ app.get("/api/audit", requireUser, requireRole("developer", "owner"), requirePer
       );
     if (parsed.data.from) query = query.gte("created_at", parsed.data.from);
     if (parsed.data.to) query = query.lte("created_at", parsed.data.to);
+    if (parsed.data.userId) query = query.eq("user_id", parsed.data.userId);
     if (parsed.data.entity) query = query.eq("entity_type", parsed.data.entity);
     if (parsed.data.entityId) query = query.eq("entity_id", parsed.data.entityId);
     if (appUser.role === "owner") {
-      const filters = [`user_id.eq.${appUser.id}`];
+      const organizationIds: string[] = [];
       if (appUser.organizationId) {
         const { data: organizationTree, error: treeError } = await supabaseAdmin.rpc(
           "get_organization_tree",
@@ -2385,15 +2627,13 @@ app.get("/api/audit", requireUser, requireRole("developer", "owner"), requirePer
         ) {
           throw new Error("Hierarquia da organização inválida para consulta de auditoria.");
         }
-        const organizationIds = getOrganizationSubtreeIds(
+        const scopedOrganizationIds = getOrganizationSubtreeIds(
           appUser.organizationId,
           treeRows,
         );
-        if (organizationIds.length) {
-          filters.unshift(`organization_id.in.(${organizationIds.join(",")})`);
-        }
+        organizationIds.push(...scopedOrganizationIds);
       }
-      query = query.or(filters.join(","));
+      query = query.or(buildOwnerAuditScope(appUser.id, organizationIds));
     }
 
     const offset = (parsed.data.page - 1) * parsed.data.pageSize;
@@ -2521,7 +2761,17 @@ app.get("/api/live", requireUser, requirePermission("map.view"), async (req, res
     res.write(": connected\n\n");
 
     addLiveClient(res, appUser, deletedDeviceIds);
-    req.on("close", () => removeLiveClient(res));
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded) {
+        clearInterval(heartbeat);
+        return;
+      }
+      res.write(": keepalive\n\n");
+    }, 15_000);
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      removeLiveClient(res);
+    });
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
   }
@@ -2532,6 +2782,86 @@ app.get(
   requireUser,
   async (_req, res) => {
     res.json(res.locals.appUser);
+  },
+);
+
+app.put(
+  "/api/access/me/profile",
+  requireUser,
+  async (req, res) => {
+    const body = z.object({
+      displayName: z.string().trim().min(2).max(100),
+    }).safeParse(req.body);
+    if (!body.success) return res.status(400).json({ error: "Nome de perfil inválido" });
+    try {
+      const userId = res.locals.authUser.id;
+      const { error } = await supabaseAdmin
+        .from("app_profiles")
+        .update({ display_name: body.data.displayName })
+        .eq("user_id", userId);
+      if (error) throw error;
+      await auditAction(
+        "own_profile_updated",
+        "user",
+        userId,
+        userId,
+        { displayName: body.data.displayName },
+      );
+      res.json({ displayName: body.data.displayName });
+    } catch (error) {
+      res.status(500).json({ error: (error as Error).message });
+    }
+  },
+);
+
+app.post(
+  "/api/access/me/password",
+  requireUser,
+  async (req, res) => {
+    const body = z.object({
+      password: z.string().min(12).max(200),
+    }).safeParse(req.body);
+    if (!body.success) return res.status(400).json({ error: "Password mínima de 12 caracteres" });
+    try {
+      const userId = res.locals.authUser.id;
+      const { data, error } = await supabaseAdmin.auth.admin.updateUserById(
+        userId,
+        { password: body.data.password },
+      );
+      if (error || !data.user) {
+        return res.status(400).json({ error: "Não foi possível alterar a password" });
+      }
+      await revokeUserSessions(userId);
+      await auditAction(
+        "own_password_updated",
+        "user",
+        userId,
+        userId,
+      );
+      res.status(204).send();
+    } catch (error) {
+      res.status(500).json({ error: (error as Error).message });
+    }
+  },
+);
+
+app.post(
+  "/api/access/me/revoke-sessions",
+  requireUser,
+  async (_req, res) => {
+    try {
+      const userId = res.locals.authUser.id;
+      await revokeUserSessions(userId);
+      await auditAction(
+        "own_sessions_revoked",
+        "user",
+        userId,
+        userId,
+      );
+      res.status(204).send();
+    } catch (error) {
+      res.status(500).json({ error: (error as Error).message });
+    }
   },
 );
 
@@ -2624,6 +2954,9 @@ app.get(
           return {
             id: user.id,
             email: user.email,
+            contact: typeof user.user_metadata?.contact === "string"
+              ? user.user_metadata.contact
+              : null,
             displayName: profile?.display_name || null,
             role: profile?.role || "viewer",
             disabled: profile
@@ -2665,7 +2998,7 @@ app.post(
         email: z.string().email(),
         password: z.string().min(12).max(128),
         displayName: z.string().trim().min(2).max(100),
-        role: z.enum(["owner", "manager", "dispatcher", "viewer"]),
+        role: z.enum(["owner", "manager"]),
         deviceIds: z.array(z.number().int().positive()).default([]),
         organizationId: z.string().uuid().optional(),
         preset: z.enum(["consulta", "operacional", "completo"]).nullable().optional(),
@@ -2743,40 +3076,42 @@ app.post(
         return res.status(400).json({ error: error?.message || "User creation failed" });
       }
 
-      const profile = await supabaseAdmin
-        .from("app_profiles")
-        .insert({
-          user_id: data.user.id,
-          role: body.data.role,
-          display_name: body.data.displayName,
-          disabled: false,
-          organization_id: organizationId,
-        });
-      if (profile.error) throw profile.error;
-
-      if (body.data.deviceIds.length) {
-        const assignments = await supabaseAdmin
-          .from("user_devices")
-          .insert(
-            body.data.deviceIds.map((deviceId) => ({
-              user_id: data.user.id,
-              traccar_device_id: deviceId,
-            })),
+      const { error: provisioningError } = await supabaseAdmin.rpc(
+        "create_app_user_with_quota",
+        {
+          target_user_id: data.user.id,
+          target_organization_id: organizationId,
+          target_role: body.data.role,
+          target_display_name: body.data.displayName,
+          target_device_ids: body.data.deviceIds,
+          target_preset: body.data.preset || null,
+          target_permissions: permissions,
+          target_sensitive_permissions: body.data.sensitivePermissions || [],
+          target_playback_max_days: playbackMaxDays,
+          changed_by_user_id: res.locals.authUser.id,
+          enforce_owner_quota: shouldEnforceOrganizationQuota(
+            res.locals.appUser.role,
+          ),
+        },
+      );
+      if (provisioningError) {
+        const { error: cleanupError } = await supabaseAdmin.auth.admin.deleteUser(
+          data.user.id,
+        );
+        if (cleanupError) {
+          console.error(
+            "Auth cleanup failed after user profile provisioning error:",
+            cleanupError.message,
           );
-        if (assignments.error) throw assignments.error;
-      }
+          return res.status(500).json({
+            error: "O perfil não foi criado e a conta Auth não pôde ser removida",
+          });
+        }
 
-      const { error: permissionsError } = await supabaseAdmin
-        .from("user_permissions")
-        .insert({
-          user_id: data.user.id,
-          preset: body.data.preset || null,
-          permissions,
-          sensitive_permissions: body.data.sensitivePermissions || [],
-          playback_max_days: playbackMaxDays,
-          updated_by: res.locals.authUser.id,
-        });
-      if (permissionsError) throw permissionsError;
+        const quotaMessage = getOrganizationQuotaErrorMessage(provisioningError);
+        if (quotaMessage) return res.status(403).json({ error: quotaMessage });
+        throw provisioningError;
+      }
 
       await auditAction(
         "user_created",
@@ -2803,6 +3138,8 @@ app.post(
         playbackMaxDays,
       });
     } catch (error) {
+      const quotaMessage = getOrganizationQuotaErrorMessage(error);
+      if (quotaMessage) return res.status(403).json({ error: quotaMessage });
       res.status(500).json({ error: (error as Error).message });
     }
   },

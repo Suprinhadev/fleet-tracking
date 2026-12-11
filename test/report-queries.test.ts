@@ -69,12 +69,14 @@ test("parses the summary daily query as an explicit boolean", () => {
 });
 
 test("validates audit date filters and bounded server pagination", () => {
+  const userId = "00000000-0000-4000-8000-000000000021";
   const parsed = auditQuerySchema.safeParse({
     from: "2026-11-24T00:00:00+02:00",
     to: "2026-11-25T00:00:00+02:00",
     page: "2",
     pageSize: "25",
     entity: "vehicle",
+    userId,
   });
 
   assert.equal(parsed.success, true);
@@ -83,6 +85,8 @@ test("validates audit date filters and bounded server pagination", () => {
     assert.equal(parsed.data.pageSize, 25);
     assert.equal(parsed.data.entity, "vehicle");
   }
+  assert.equal(auditQuerySchema.safeParse({ userId }).success, true);
+  assert.equal(auditQuerySchema.safeParse({ userId: "not-an-id" }).success, false);
   assert.equal(auditQuerySchema.safeParse({ page: "0" }).success, false);
   assert.equal(auditQuerySchema.safeParse({ pageSize: "101" }).success, false);
   assert.equal(auditQuerySchema.safeParse({

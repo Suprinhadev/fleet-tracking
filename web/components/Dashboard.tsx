@@ -52,9 +52,11 @@ import {
 } from "./DashboardUI";
 import { getEngineStopBlockReason } from "../lib/engine-stop";
 import { polygonAreaWkt } from "../lib/geofences";
+import { getVehicleTelemetryFields } from "../lib/vehicle-telemetry";
+import { getChangedProfileEmail } from "../lib/profile-email";
+import { mergeDeviceUpdates } from "../lib/device-updates";
 import {
   getVehicleState,
-  getLivePositionStatus,
   isValidCoordinates,
   MAX_POSITION_AGE_MS,
   mergeLatestPositions,
@@ -67,9 +69,11 @@ import {
 } from "../lib/dashboard-overview";
 import {
   buildTripReportCsv,
+  filterTripReports,
   normalizeTripReports,
   summarizeTripReports,
   type TripReport,
+  type TripReportDevice,
 } from "../lib/trips";
 import {
   InvalidPlaybackPayloadError,
@@ -106,6 +110,7 @@ type Device = {
   chassis?: string | null;
   simPhone?: string | null;
   registrationStatus?: "active" | "inactive" | "suspended";
+  speedLimitKmh?: number | null;
   deletedAt?: string | null;
   deletedBy?: string | null;
 };
@@ -237,6 +242,15 @@ function getMaputoDayRange(now = new Date()) {
   };
 }
 
+function getMaputoWeekRange(now = new Date()) {
+  const dayRange = getMaputoDayRange(now);
+  const from = new Date(Date.parse(dayRange.from) - 6 * 24 * 60 * 60 * 1000);
+  return {
+    from: from.toISOString(),
+    to: dayRange.to,
+  };
+}
+
 type Position = {
   id: number;
   deviceId: number;
@@ -298,6 +312,7 @@ type RemoteCommandRequest = {
 type FleetUser = {
   id: string;
   email?: string;
+  contact?: string | null;
   displayName: string | null;
   role: string;
   disabled: boolean;
@@ -382,13 +397,15 @@ type VehicleGroup = {
   organization_id: string;
   name: string;
   description?: string | null;
+  speed_limit_kmh?: number | null;
   vehicle_group_members?: Array<{ traccar_device_id: number }>;
 };
 
 function getVehicleDisplayState(
   position: Position | undefined,
+  deviceStatus?: string,
 ): VehicleDisplayState {
-  const state = getVehicleState(position);
+  const state = getVehicleState(position, Date.now(), undefined, deviceStatus);
   if (state === "stale") return "stale";
   if (state === "gps-invalid" || state === "unknown") return "unknown";
   return state;
@@ -405,7 +422,7 @@ function getVehicleDisplayStateLabel(state: VehicleDisplayState): string {
     case "offline":
       return "Offline";
     case "stale":
-      return "Desatualizado";
+      return "Sem estado actual";
     default:
       return "Estado desconhecido";
   }
@@ -462,7 +479,9 @@ const auditActionLabels: Record<string, string> = {
   vehicle_deleted: "Veículo eliminado",
   vehicle_group_created: "Grupo de veículos criado",
   vehicle_group_devices_updated: "Veículos do grupo atualizados",
+  vehicle_group_speed_limit_updated: "Limite de velocidade do grupo alterado",
   vehicle_group_updated: "Grupo de veículos atualizado",
+  vehicle_speed_limit_updated: "Limite de velocidade do veículo alterado",
   vehicle_updated: "Veículo atualizado",
 };
 
@@ -687,6 +706,20 @@ export default function Dashboard() {
   >("all");
   const [vehicleListGroupFilter, setVehicleListGroupFilter] = useState("all");
   const [vehicleIncompleteOnly, setVehicleIncompleteOnly] = useState(false);
+  const [alertTypeFilter, setAlertTypeFilter] = useState<
+    "all" | "overspeed" | "geofence" | "harsh" | "alarm"
+  >("all");
+  const [alertStatusFilter, setAlertStatusFilter] = useState<
+    "all" | "open" | "acknowledged" | "resolved"
+  >("all");
+  const [alertWorkspaceTab, setAlertWorkspaceTab] =
+    useState<"events" | "rules">("events");
+  const [alertRuleTargetType, setAlertRuleTargetType] =
+    useState<"vehicle" | "group">("vehicle");
+  const [alertRuleTargetId, setAlertRuleTargetId] = useState("");
+  const [alertRuleValue, setAlertRuleValue] = useState("");
+  const [alertRuleFormOpen, setAlertRuleFormOpen] = useState(false);
+  const [alertRuleSaving, setAlertRuleSaving] = useState(false);
   const [dataWarning, setDataWarning] = useState("");
   const [dataRefreshing, setDataRefreshing] = useState(false);
   const [dataRefreshVersion, setDataRefreshVersion] = useState(0);
@@ -722,6 +755,10 @@ export default function Dashboard() {
   const [tripPeriod, setTripPeriod] = useState<
     "today" | "week" | "month" | "custom"
   >("today");
+  const [tripFiltersReady, setTripFiltersReady] = useState(false);
+  const [customRangeNeedsApply, setCustomRangeNeedsApply] = useState(false);
+  const [tripSearch, setTripSearch] = useState("");
+  const [tripUserFilter, setTripUserFilter] = useState("all");
   const [trips, setTrips] = useState<TripReport[]>([]);
   const [overviewTrips, setOverviewTrips] = useState<TripReport[]>([]);
   const [overviewTripsLoading, setOverviewTripsLoading] = useState(false);
@@ -743,6 +780,10 @@ export default function Dashboard() {
   const [fleetUsers, setFleetUsers] = useState<FleetUser[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersLoadError, setUsersLoadError] = useState("");
+  const [userOverviewTarget, setUserOverviewTarget] = useState<FleetUser | null>(null);
+  const [userOverviewAuditEntries, setUserOverviewAuditEntries] = useState<AuditEntry[]>([]);
+  const [userOverviewAuditLoading, setUserOverviewAuditLoading] = useState(false);
+  const [userOverviewAuditError, setUserOverviewAuditError] = useState("");
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationsLoadError, setOrganizationsLoadError] = useState("");
   const [organizationRefreshVersion, setOrganizationRefreshVersion] = useState(0);
@@ -756,6 +797,8 @@ export default function Dashboard() {
   const [groupsRefreshVersion, setGroupsRefreshVersion] = useState(0);
   const [overviewGroupFilterId, setOverviewGroupFilterId] = useState("all");
   const [vehicleTab, setVehicleTab] = useState<"vehicles" | "groups">("vehicles");
+  const [editingVehicleGroup, setEditingVehicleGroup] = useState<VehicleGroup | null>(null);
+  const [vehicleGroupDeviceIds, setVehicleGroupDeviceIds] = useState<number[]>([]);
   const [vehicleProfileTab, setVehicleProfileTab] =
     useState<VehicleProfileTab>("summary");
   const [organizationCreateOpen, setOrganizationCreateOpen] = useState(false);
@@ -765,7 +808,9 @@ export default function Dashboard() {
   const [userCreateSaving, setUserCreateSaving] = useState(false);
   const [userCreateError, setUserCreateError] = useState("");
   const [userCreateDeviceIds, setUserCreateDeviceIds] = useState<number[]>([]);
-  const [userCreatePreset, setUserCreatePreset] = useState("consulta");
+  const [userCreateRole, setUserCreateRole] = useState<"owner" | "manager">("manager");
+  const [userCreateTab, setUserCreateTab] = useState<"user" | "permissions">("user");
+  const [userCreatePreset, setUserCreatePreset] = useState("operacional");
   const [userCreatePlaybackMaxDays, setUserCreatePlaybackMaxDays] = useState(0);
   const [vehicleFormOpen, setVehicleFormOpen] = useState(false);
   const [vehicleFormSaving, setVehicleFormSaving] = useState(false);
@@ -803,6 +848,17 @@ export default function Dashboard() {
   const [auditRefreshVersion, setAuditRefreshVersion] = useState(0);
   const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
   const [notificationOpen, setNotificationOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
+  const [accountDrawerOpen, setAccountDrawerOpen] = useState(false);
+  const [profileNameInput, setProfileNameInput] = useState("");
+  const [profileEmailInput, setProfileEmailInput] = useState("");
+  const [profileContactInput, setProfileContactInput] = useState("");
+  const [profileWhatsAppInput, setProfileWhatsAppInput] = useState("");
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [accountPassword, setAccountPassword] = useState("");
+  const [accountPasswordConfirmation, setAccountPasswordConfirmation] = useState("");
+  const [accountSaving, setAccountSaving] = useState(false);
   const [platformApiStatus, setPlatformApiStatus] = useState<PlatformCheckStatus>("idle");
   const [platformApiMessage, setPlatformApiMessage] = useState("");
   const [platformChannelsStatus, setPlatformChannelsStatus] = useState<PlatformCheckStatus>("idle");
@@ -814,6 +870,7 @@ export default function Dashboard() {
   }>({ traccar: "idle", database: "idle" });
   const [platformSettingsRefreshVersion, setPlatformSettingsRefreshVersion] = useState(0);
   const notificationWrapRef = useRef<HTMLDivElement>(null);
+  const profileWrapRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const closeSidebarButtonRef = useRef<HTMLButtonElement>(null);
   const sidebarTouchStartRef = useRef<number | null>(null);
@@ -841,7 +898,137 @@ export default function Dashboard() {
     useState<VehicleActionMenuState | null>(null);
   const vehicleActionMenuRef = useRef<HTMLDivElement>(null);
   const vehicleActionTriggerRefs = useRef(new Map<number, HTMLButtonElement>());
-  const tripSummary = useMemo(() => summarizeTripReports(trips), [trips]);
+  const tripUserDeviceIds = useMemo(() => {
+    if (tripUserFilter === "all") return undefined;
+    return fleetUsers.find((user) => user.id === tripUserFilter)?.deviceIds ?? [];
+  }, [fleetUsers, tripUserFilter]);
+  const visibleTrips = useMemo(
+    () => filterTripReports(trips, devices, {
+      search: tripSearch,
+      deviceIds: tripUserDeviceIds,
+    }),
+    [devices, tripSearch, tripUserDeviceIds, trips],
+  );
+  const tripSummary = useMemo(
+    () => summarizeTripReports(visibleTrips),
+    [visibleTrips],
+  );
+  const tripReportDevices = useMemo(
+    () => new Map<number, TripReportDevice>(
+      devices.map((device) => [device.id, device]),
+    ),
+    [devices],
+  );
+  const tripDeviceIdsSignature = useMemo(
+    () => devices.map((device) => device.id).sort((a, b) => a - b).join(","),
+    [devices],
+  );
+  const tripUserOptions = useMemo(() => {
+    const accessibleDeviceIds = new Set(devices.map((device) => device.id));
+    return fleetUsers.filter((user) =>
+      user.deviceIds.some((deviceId) => accessibleDeviceIds.has(deviceId)),
+    );
+  }, [devices, fleetUsers]);
+  const canFilterTripsByUser =
+    (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+    hasAccess("users.manage");
+  const selectedTripUser = fleetUsers.find((user) => user.id === tripUserFilter);
+  const tripReportScopeLabel = tripUserFilter === "all"
+    ? tripSearch.trim()
+      ? "Veículos filtrados"
+      : "Todos os veículos acessíveis"
+    : `Utilizador: ${selectedTripUser?.displayName || selectedTripUser?.email ||
+      "selecionado"}`;
+
+  useEffect(() => {
+    try {
+      const stored = window.sessionStorage.getItem("fleet-trip-period");
+      if (stored) {
+        const parsed: unknown = JSON.parse(stored);
+        if (parsed && typeof parsed === "object") {
+          const value = parsed as {
+            period?: unknown;
+            customFrom?: unknown;
+            customTo?: unknown;
+          };
+          if (["today", "week", "month", "custom"].includes(String(value.period))) {
+            setTripPeriod(value.period as "today" | "week" | "month" | "custom");
+          }
+          if (typeof value.customFrom === "string" &&
+              /^\d{4}-\d{2}-\d{2}$/.test(value.customFrom) &&
+              Number.isFinite(Date.parse(`${value.customFrom}T00:00:00Z`))) {
+            setCustomFrom(value.customFrom);
+          }
+          if (typeof value.customTo === "string" &&
+              /^\d{4}-\d{2}-\d{2}$/.test(value.customTo) &&
+              Number.isFinite(Date.parse(`${value.customTo}T00:00:00Z`))) {
+            setCustomTo(value.customTo);
+          }
+        }
+      }
+    } catch (error) {
+      console.error("Could not restore the selected trip period.", error);
+    } finally {
+      setTripFiltersReady(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!tripFiltersReady || (tripPeriod === "custom" && customRangeNeedsApply)) return;
+    try {
+      window.sessionStorage.setItem("fleet-trip-period", JSON.stringify({
+        period: tripPeriod,
+        customFrom,
+        customTo,
+      }));
+    } catch (error) {
+      console.error("Could not persist the selected trip period.", error);
+    }
+  }, [
+    customFrom,
+    customRangeNeedsApply,
+    customTo,
+    tripFiltersReady,
+    tripPeriod,
+  ]);
+
+  useEffect(() => {
+    if (!accessLoaded || accessRoleCode === "developer") return;
+    const canUsePlayback = hasAccess("playback.view") && playbackMaxDays > 0;
+    const monthPlaybackDays = new Date(
+      Date.now() + 2 * 60 * 60 * 1000,
+    ).getUTCDate();
+    const periodAllowed = tripPeriod === "week"
+      ? canUsePlayback && playbackMaxDays >= 7
+      : tripPeriod === "month"
+        ? canUsePlayback && playbackMaxDays >= monthPlaybackDays
+        : tripPeriod === "custom"
+          ? canUsePlayback
+          : true;
+    if (!periodAllowed) selectTripPeriod("today");
+  }, [
+    accessLoaded,
+    accessRoleCode,
+    effectivePermissions,
+    playbackMaxDays,
+    tripPeriod,
+  ]);
+
+  useEffect(() => {
+    if (tripUserFilter !== "all" &&
+        !tripUserOptions.some((user) => user.id === tripUserFilter)) {
+      setTripUserFilter("all");
+    }
+  }, [tripUserFilter, tripUserOptions]);
+
+  useEffect(() => {
+    if (!selectedTrip || visibleTrips.includes(selectedTrip)) return;
+    setSelectedTrip(null);
+    setTripRoute([]);
+    setTripPlaybackIndex(0);
+    setTripPlaybackPlaying(false);
+    setTripStops([]);
+  }, [selectedTrip, visibleTrips]);
 
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -1030,8 +1217,8 @@ export default function Dashboard() {
     [overviewTrips],
   );
   const overviewStatusSegments = [
-    { label: "Em movimento", count: overviewFleetCounts.moving, color: "#C81E2B" },
-    { label: "Parado", count: overviewFleetCounts.parked, color: "#16A34A" },
+    { label: "Em movimento", count: overviewFleetCounts.moving, color: "#16A34A" },
+    { label: "Parado", count: overviewFleetCounts.parked, color: "#1E3A8A" },
     { label: "Ocioso", count: overviewFleetCounts.idle, color: "#D97706" },
     { label: "Sem estado fiável", count: overviewFleetCounts.unavailable, color: "#A1A1AA" },
   ];
@@ -1130,7 +1317,7 @@ export default function Dashboard() {
       if (
         target instanceof Element &&
         target.closest(
-          ".trip-item, .trip-playback-controls, .selected-trip-details, .trip-stops-list, .vehicle-marker, .leaflet-overlay-pane",
+          ".trip-item, .trip-playback-controls, .selected-trip-details, .trip-stops-list, .trip-map-panel",
         )
       ) return;
       closeSelectedTrip();
@@ -1159,9 +1346,12 @@ export default function Dashboard() {
   }
 
   function openUserCreateDrawer() {
+    if (!canManageUsers()) return;
     setUserCreateError("");
     setUserCreateDeviceIds([]);
-    setUserCreatePreset("consulta");
+    setUserCreateRole("manager");
+    setUserCreateTab("user");
+    setUserCreatePreset("operacional");
     setUserCreatePlaybackMaxDays(0);
     setUserCreateOpen(true);
   }
@@ -1169,6 +1359,11 @@ export default function Dashboard() {
   function hasAccess(permission: string) {
     return accessRoleCode === "developer" ||
       effectivePermissions.includes(permission);
+  }
+
+  function canManageUsers() {
+    return (accessRoleCode === "developer" || accessRoleCode === "owner") &&
+      hasAccess("users.manage");
   }
 
   function canOpenSection(section: DashboardSection) {
@@ -1200,9 +1395,140 @@ export default function Dashboard() {
     }
   }
 
-  function navigateToSection(section: typeof activeSection) {
+  async function saveOwnProfile(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase) return;
+    setProfileSaving(true);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const session = sessionData.session;
+      const token = session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!session || !token || !baseUrl) throw new Error("Sessão ou API indisponível.");
+      const changedEmail = getChangedProfileEmail(
+        session.user.email,
+        profileEmailInput,
+      );
+
+      const profileResponse = await fetch(`${baseUrl}/api/access/me/profile`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ displayName: profileNameInput.trim() }),
+      });
+      if (!profileResponse.ok) {
+        throw new Error(await apiFailureMessage(profileResponse, "Não foi possível editar o perfil."));
+      }
+
+      const metadataResponse = await supabase.auth.updateUser({
+        ...(changedEmail ? { email: changedEmail } : {}),
+        data: {
+          contact: profileContactInput.trim() || null,
+          whatsapp: profileWhatsAppInput.trim() || null,
+        },
+      });
+      if (metadataResponse.error) throw metadataResponse.error;
+
+      setAccessRole(profileNameInput.trim());
+      setProfileDrawerOpen(false);
+      showFeedback(
+        "success",
+        changedEmail
+          ? "Perfil atualizado. Confirme o novo email antes da alteração ficar ativa."
+          : "Perfil atualizado.",
+      );
+    } catch (error) {
+      showFeedback("error", error instanceof Error ? error.message : "Não foi possível editar o perfil.");
+    } finally {
+      setProfileSaving(false);
+    }
+  }
+
+  async function changeOwnPassword() {
+    if (!supabase) return;
+    if (accountPassword.length < 12) {
+      showFeedback("error", "A password deve ter pelo menos 12 caracteres.");
+      return;
+    }
+    if (accountPassword !== accountPasswordConfirmation) {
+      showFeedback("error", "A confirmação da password não coincide.");
+      return;
+    }
+    setAccountSaving(true);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) throw new Error("Sessão ou API indisponível.");
+      const response = await fetch(`${baseUrl}/api/access/me/password`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ password: accountPassword }),
+      });
+      if (!response.ok) {
+        throw new Error(await apiFailureMessage(response, "Não foi possível alterar a password."));
+      }
+      setAccountPassword("");
+      setAccountPasswordConfirmation("");
+      showFeedback("success", "Password alterada e sessões revogadas.");
+      setAccountDrawerOpen(false);
+    } catch (error) {
+      showFeedback("error", error instanceof Error ? error.message : "Não foi possível alterar a password.");
+    } finally {
+      setAccountSaving(false);
+    }
+  }
+
+  async function revokeOwnSessions() {
+    if (!supabase) return;
+    setAccountSaving(true);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) throw new Error("Sessão ou API indisponível.");
+      const response = await fetch(`${baseUrl}/api/access/me/revoke-sessions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        throw new Error(await apiFailureMessage(response, "Não foi possível terminar as sessões."));
+      }
+      showFeedback("success", "Todas as sessões observadas foram revogadas.");
+    } catch (error) {
+      showFeedback("error", error instanceof Error ? error.message : "Não foi possível terminar as sessões.");
+    } finally {
+      setAccountSaving(false);
+    }
+  }
+
+  function navigateToSection(
+    section: typeof activeSection,
+    params?: {
+      filtro?: "moving" | "parked" | "idle" | "offline" | "incomplete" | "audit";
+      periodo?: "week";
+      tipo?: "overspeed" | "geofence" | "harsh" | "alarm";
+    },
+  ) {
     setViewingVehicle(null);
     setActiveSection(section);
+    const url = new URL(window.location.href);
+    for (const key of ["filtro", "periodo", "tipo"]) {
+      url.searchParams.delete(key);
+    }
+    if (params) {
+      if (params.filtro) url.searchParams.set("filtro", params.filtro);
+      if (params.periodo) url.searchParams.set("periodo", params.periodo);
+      if (params.tipo) url.searchParams.set("tipo", params.tipo);
+      window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    } else {
+      window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    }
     closeSidebar();
   }
 
@@ -1211,6 +1537,168 @@ export default function Dashboard() {
     setSelectedDeviceId(device.id);
     setVehicleProfileTab("summary");
     setViewingVehicle(device);
+  }
+
+  function openAlertRuleEditor(
+    targetType: "vehicle" | "group",
+    targetId: string,
+    currentLimit: number | null,
+  ) {
+    if (
+      (targetType === "vehicle" && !hasAccess("vehicles.edit")) ||
+      (targetType === "group" && !hasAccess("groups.edit")) ||
+      !hasAccess("alerts.view")
+    ) return;
+    setAlertRuleTargetType(targetType);
+    setAlertRuleTargetId(targetId);
+    setAlertRuleValue(currentLimit === null ? "" : String(currentLimit));
+    setAlertRuleFormOpen(true);
+    setAlertWorkspaceTab("rules");
+    navigateToSection("alerts");
+  }
+
+  function openAlertRuleForDevice(device: Device) {
+    const group = vehicleGroups.find((item) =>
+      item.vehicle_group_members?.some((member) =>
+        member.traccar_device_id === device.id,
+      ),
+    );
+    if (
+      device.speedLimitKmh !== null &&
+      device.speedLimitKmh !== undefined &&
+      hasAccess("vehicles.edit")
+    ) {
+      openAlertRuleEditor("vehicle", String(device.id), device.speedLimitKmh);
+    } else if (group && hasAccess("groups.edit")) {
+      openAlertRuleEditor("group", group.id, group.speed_limit_kmh ?? null);
+    } else if (hasAccess("vehicles.edit")) {
+      openAlertRuleEditor("vehicle", String(device.id), null);
+    }
+  }
+
+  async function saveSpeedLimitRule(removeLimit = false) {
+    if (!supabase) return;
+    if (
+      (alertRuleTargetType === "vehicle" && !hasAccess("vehicles.edit")) ||
+      (alertRuleTargetType === "group" && !hasAccess("groups.edit"))
+    ) {
+      showFeedback("error", "Não tem permissão para alterar esta regra.");
+      return;
+    }
+
+    const parsedDeviceId = alertRuleTargetType === "vehicle"
+      ? Number(alertRuleTargetId)
+      : null;
+    const parsedLimit = alertRuleValue.trim() === ""
+      ? null
+      : Number(alertRuleValue);
+    if (
+      alertRuleTargetId.length === 0 ||
+      (alertRuleTargetType === "vehicle" &&
+        (!Number.isSafeInteger(parsedDeviceId) || Number(parsedDeviceId) <= 0)) ||
+      (!removeLimit &&
+        (parsedLimit === null ||
+          !Number.isInteger(parsedLimit) ||
+          parsedLimit < 1 ||
+          parsedLimit > 300))
+    ) {
+      showFeedback("error", "Escolha um veículo ou grupo e indique um limite inteiro entre 1 e 300 km/h.");
+      return;
+    }
+
+    setAlertRuleSaving(true);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        throw new Error("A sessão ou a configuração da API está indisponível.");
+      }
+
+      const endpoint = alertRuleTargetType === "vehicle"
+        ? `${baseUrl}/api/devices/${parsedDeviceId}`
+        : `${baseUrl}/api/groups/${encodeURIComponent(alertRuleTargetId)}`;
+      const response = await fetch(endpoint, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ speedLimitKmh: removeLimit ? null : parsedLimit }),
+      });
+      if (!response.ok) {
+        throw new Error(await apiFailureMessage(
+          response,
+          "Não foi possível guardar a regra de velocidade.",
+        ));
+      }
+
+      const updatedLimit = removeLimit ? null : parsedLimit;
+      const savedRule: unknown = await response.json();
+      const limitField = alertRuleTargetType === "vehicle"
+        ? "speedLimitKmh"
+        : "speed_limit_kmh";
+      if (
+        typeof savedRule !== "object" ||
+        savedRule === null ||
+        Array.isArray(savedRule) ||
+        !Object.prototype.hasOwnProperty.call(savedRule, limitField) ||
+        (savedRule as Record<string, unknown>)[limitField] !== updatedLimit
+      ) {
+        throw new Error(
+          "A API não confirmou o limite guardado. A versão da API em uso pode estar desactualizada; a regra não foi confirmada.",
+        );
+      }
+
+      if (alertRuleTargetType === "vehicle" && parsedDeviceId !== null) {
+        setDevices((current) => current.map((device) =>
+          device.id === parsedDeviceId
+            ? { ...device, speedLimitKmh: updatedLimit }
+            : device,
+        ));
+        setViewingVehicle((current) => current?.id === parsedDeviceId
+          ? { ...current, speedLimitKmh: updatedLimit }
+          : current);
+        setEditingVehicle((current) => current?.id === parsedDeviceId
+          ? { ...current, speedLimitKmh: updatedLimit }
+          : current);
+      } else {
+        setVehicleGroups((current) => current.map((group) =>
+          group.id === alertRuleTargetId
+            ? { ...group, speed_limit_kmh: updatedLimit }
+            : group,
+        ));
+      }
+      setAlertRuleValue(updatedLimit === null ? "" : String(updatedLimit));
+      setAlertRuleFormOpen(false);
+      showFeedback(
+        "success",
+        removeLimit
+          ? "Limite removido; será aplicado o limite herdado ou o padrão Traccar."
+          : "Regra de excesso de velocidade guardada.",
+      );
+    } catch (error) {
+      showFeedback(
+        "error",
+        error instanceof Error ? error.message : "Não foi possível guardar a regra.",
+      );
+    } finally {
+      setAlertRuleSaving(false);
+    }
+  }
+
+  function openUserOverview(user: FleetUser) {
+    if (!canManageUsers()) return;
+    setUserOverviewAuditEntries([]);
+    setUserOverviewAuditError("");
+    setUserOverviewTarget(user);
+  }
+
+  function openVehicleFromUserOverview(device: Device) {
+    if (!hasAccess("vehicles.view")) return;
+    setUserOverviewTarget(null);
+    navigateToSection("vehicles");
+    openVehicleProfile(device);
   }
 
   function toggleVehicleActionMenu(
@@ -1296,6 +1784,10 @@ export default function Dashboard() {
       if (notificationWrapRef.current &&
           !notificationWrapRef.current.contains(event.target)) {
         setNotificationOpen(false);
+      }
+      if (profileWrapRef.current &&
+          !profileWrapRef.current.contains(event.target)) {
+        setProfileMenuOpen(false);
       }
       document.querySelectorAll<HTMLDetailsElement>(".info-tip[open]").forEach((tip) => {
         if (!tip.contains(event.target as Node)) tip.open = false;
@@ -1609,7 +2101,102 @@ export default function Dashboard() {
     if (params.get("section") === "map" && hasAccess("map.view")) {
       setActiveSection("map");
     }
+    const vehicleFilter = params.get("filtro");
+    if (vehicleFilter && hasAccess("vehicles.view")) {
+      if (vehicleFilter === "incomplete") {
+        setVehicleIncompleteOnly(true);
+        setVehicleListStateFilter("all");
+        setShowDeletedVehicles(false);
+        setVehicleTab("vehicles");
+        setActiveSection("vehicles");
+      } else if (["moving", "parked", "idle", "offline"].includes(vehicleFilter)) {
+        setVehicleIncompleteOnly(false);
+        setVehicleListStateFilter(
+          vehicleFilter as "moving" | "parked" | "idle" | "offline",
+        );
+        setShowDeletedVehicles(false);
+        setVehicleTab("vehicles");
+        setActiveSection("vehicles");
+      }
+    }
+    if (params.get("periodo") === "week" && hasAccess("trips.view")) {
+      if (hasAccess("playback.view") && (unlimitedTripHistory || playbackMaxDays >= 7)) {
+        setTripPeriod("week");
+        setActiveSection("trips");
+      } else {
+        showFeedback("error", "Sem permissão histórica suficiente para abrir os últimos 7 dias.");
+        setActiveSection("overview");
+      }
+    }
+    const alertType = params.get("tipo");
+    if (alertType && ["overspeed", "geofence", "harsh", "alarm"].includes(alertType)) {
+      if (hasAccess("alerts.view")) {
+        setAlertTypeFilter(
+          alertType as "overspeed" | "geofence" | "harsh" | "alarm",
+        );
+        setAlertStatusFilter("open");
+        setActiveSection("alerts");
+      } else {
+        showFeedback("error", "Sem permissão para consultar alertas.");
+        setActiveSection("overview");
+      }
+    }
+    if (vehicleFilter === "audit" && hasAccess("audit.view")) {
+      setActiveSection("audit");
+    } else if (vehicleFilter === "audit") {
+      showFeedback("error", "Sem permissão para consultar a auditoria.");
+      setActiveSection("overview");
+    }
   }, [accessLoaded, effectivePermissions, sessionReady]);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      setVehicleListStateFilter("all");
+      setVehicleIncompleteOnly(false);
+      setAlertTypeFilter("all");
+      setAlertStatusFilter("all");
+
+      const vehicleFilter = params.get("filtro");
+      if (vehicleFilter === "incomplete" && hasAccess("vehicles.view")) {
+        setVehicleListStateFilter("all");
+        setVehicleIncompleteOnly(true);
+        setVehicleTab("vehicles");
+        setActiveSection("vehicles");
+      } else if (
+        ["moving", "parked", "idle", "offline"].includes(vehicleFilter || "") &&
+        hasAccess("vehicles.view")
+      ) {
+        setVehicleListStateFilter(
+          vehicleFilter as "moving" | "parked" | "idle" | "offline",
+        );
+        setVehicleTab("vehicles");
+        setActiveSection("vehicles");
+      } else if (params.get("periodo") === "week" && hasAccess("trips.view")) {
+        setTripPeriod("week");
+        setActiveSection("trips");
+      } else {
+        const alertType = params.get("tipo");
+        if (alertType && ["overspeed", "geofence", "harsh", "alarm"].includes(alertType) &&
+          hasAccess("alerts.view")) {
+          setAlertTypeFilter(
+            alertType as "overspeed" | "geofence" | "harsh" | "alarm",
+          );
+          setAlertStatusFilter("open");
+          setActiveSection("alerts");
+        } else if (vehicleFilter === "audit" && hasAccess("audit.view")) {
+          setActiveSection("audit");
+        } else if (![...params.keys()].some((key) =>
+          ["filtro", "periodo", "tipo"].includes(key),
+        )) {
+          setTripPeriod("today");
+          setActiveSection("overview");
+        }
+      }
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [accessLoaded, accessRoleCode, effectivePermissions]);
 
   useEffect(() => {
     if (!supabase || !sessionReady || !accessLoaded || !hasAccess("map.view")) {
@@ -1617,6 +2204,8 @@ export default function Dashboard() {
     }
 
     const controller = new AbortController();
+    let reconnectTimer: number | undefined;
+    let liveRateLimited = false;
 
     const connectLive = async () => {
       try {
@@ -1632,6 +2221,11 @@ export default function Dashboard() {
           },
           signal: controller.signal,
         });
+        if (response.status === 429) {
+          liveRateLimited = true;
+          console.warn("Live feed is rate limited; REST polling remains active.");
+          return;
+        }
         if (!response.ok || !response.body) return;
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -1678,11 +2272,10 @@ export default function Dashboard() {
             }
 
             if (message.devices?.length) {
-              setDevices((current) => {
-                const map = new Map(current.map((device) => [device.id, device]));
-                for (const device of message.devices || []) map.set(device.id, device);
-                return Array.from(map.values());
-              });
+              setDevices((current) => mergeDeviceUpdates(
+                current,
+                message.devices || [],
+              ));
             }
 
             if (message.positions?.length) {
@@ -1712,8 +2305,18 @@ export default function Dashboard() {
       }
     };
 
-    void connectLive();
-    return () => controller.abort();
+    const reconnectLive = () => {
+      if (controller.signal.aborted || liveRateLimited) return;
+      reconnectTimer = window.setTimeout(() => {
+        void connectLive().finally(reconnectLive);
+      }, 3000);
+    };
+
+    void connectLive().finally(reconnectLive);
+    return () => {
+      controller.abort();
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+    };
   }, [accessLoaded, accessRoleCode, effectivePermissions, sessionReady, supabase]);
 
   async function signIn(event: React.FormEvent) {
@@ -1966,6 +2569,9 @@ export default function Dashboard() {
     const formData = new FormData(form);
     const organizationId = String(formData.get("groupOrganization") || "");
     const name = String(formData.get("groupName") || "").trim();
+    const deviceIds = formData.getAll("groupDeviceIds")
+      .map((value) => Number(String(value)))
+      .filter((deviceId) => Number.isInteger(deviceId) && deviceId > 0);
     if (!organizationId || !name) return;
     const { data } = await supabase.auth.getSession();
     const token = data.session?.access_token;
@@ -1985,6 +2591,7 @@ export default function Dashboard() {
           organizationId,
           name,
           description: String(formData.get("groupDescription") || "").trim() || undefined,
+          deviceIds,
         }),
       });
       if (!response.ok) {
@@ -1992,11 +2599,68 @@ export default function Dashboard() {
         return;
       }
       const group = (await response.json()) as VehicleGroup;
-      setVehicleGroups((current) => [...current, group]);
+      setVehicleGroups((current) => [
+        ...current,
+        {
+          ...group,
+          vehicle_group_members: deviceIds.map((traccar_device_id) => ({ traccar_device_id })),
+        },
+      ]);
       form.reset();
       showFeedback("success", "Grupo criado.");
     } catch {
       showFeedback("error", "Falha de comunicação ao criar o grupo.");
+    }
+  }
+
+  async function saveVehicleGroup(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !editingVehicleGroup) return;
+    const form = new FormData(event.currentTarget);
+    const name = String(form.get("editGroupName") || "").trim();
+    const description = String(form.get("editGroupDescription") || "").trim();
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+    if (!token || !baseUrl) {
+      showFeedback("error", "A sessão ou a configuração da API está indisponível.");
+      return;
+    }
+    try {
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+      const nameResponse = await fetch(
+        `${baseUrl}/api/groups/${editingVehicleGroup.id}`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ name, description }),
+        },
+      );
+      if (!nameResponse.ok) {
+        showFeedback("error", await apiFailureMessage(nameResponse, "Não foi possível editar o grupo"));
+        return;
+      }
+      const devicesResponse = await fetch(
+        `${baseUrl}/api/groups/${editingVehicleGroup.id}/devices`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ deviceIds: vehicleGroupDeviceIds }),
+        },
+      );
+      if (!devicesResponse.ok) {
+        showFeedback("error", await apiFailureMessage(devicesResponse, "Não foi possível atualizar os veículos"));
+        return;
+      }
+      setGroupsRefreshVersion((version) => version + 1);
+      setEditingVehicleGroup(null);
+      setVehicleGroupDeviceIds([]);
+      showFeedback("success", "Grupo atualizado.");
+    } catch {
+      showFeedback("error", "Falha de comunicação ao editar o grupo.");
     }
   }
 
@@ -2059,26 +2723,43 @@ export default function Dashboard() {
         showFeedback("error", "A data inicial não pode ser posterior à data final.");
         return null;
       }
+      const startOfSelectedDay = new Date(`${customFrom}T00:00:00+02:00`);
       const endOfSelectedDay = new Date(`${customTo}T23:59:59+02:00`);
+      if (!Number.isFinite(startOfSelectedDay.getTime()) ||
+          !Number.isFinite(endOfSelectedDay.getTime())) {
+        showFeedback("error", "O intervalo personalizado contém uma data inválida.");
+        return null;
+      }
       return {
-        from: new Date(`${customFrom}T00:00:00+02:00`).toISOString(),
+        from: startOfSelectedDay.toISOString(),
         to: new Date(Math.min(endOfSelectedDay.getTime(), Date.now())).toISOString(),
       };
     }
     return null;
   }
 
+  function selectTripPeriod(period: "today" | "week" | "month" | "custom") {
+    setTripPeriod(period);
+    setCustomRangeNeedsApply(false);
+  }
+
   async function loadTrips() {
-    if (!supabase || !selectedDevice?.id) return;
-    tripLoadRequestRef.current += 1;
-    const { data } = await supabase.auth.getSession();
-    const token = data.session?.access_token;
-    const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
-    if (!token || !baseUrl) {
-      showFeedback("error", "A sessão ou a configuração da API está indisponível.");
+    const requestId = ++tripLoadRequestRef.current;
+    const profileDeviceId = viewingVehicle?.id ?? selectedDevice?.id;
+    const deviceIds = activeSection === "trips"
+      ? [...new Set(devices.map((device) => device.id))].sort((a, b) => a - b)
+      : profileDeviceId
+        ? [profileDeviceId]
+        : [];
+    if (!supabase || deviceIds.length === 0) {
+      setTrips([]);
+      setTripsLoading(false);
+      setTripsLoadError("");
+      setSelectedTrip(null);
+      setTripRoute([]);
+      setTripStops([]);
       return;
     }
-
     const range = getTripRange();
     if (!range) return;
     setTripsLoading(true);
@@ -2090,41 +2771,62 @@ export default function Dashboard() {
     setTripStops([]);
 
     try {
-      const params = new URLSearchParams({
-        deviceId: String(selectedDevice.id),
-        from: range.from,
-        to: range.to,
-      });
-      const response = await fetch(
-        `${baseUrl}/api/reports/trips?${params.toString()}`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: "no-store",
-        },
-      );
-      if (!response.ok) {
+      const { data } = await supabase.auth.getSession();
+      if (requestId !== tripLoadRequestRef.current) return;
+      const token = data.session?.access_token;
+      const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+      if (!token || !baseUrl) {
+        const message = "A sessão ou a configuração da API está indisponível.";
         setTrips([]);
-        const message = await apiFailureMessage(response, "Não foi possível carregar as viagens");
         setTripsLoadError(message);
         showFeedback("error", message);
         return;
       }
-      const report: unknown = await response.json();
-      if (!Array.isArray(report)) {
-        setTrips([]);
-        const message = "O relatório devolveu um formato de viagens inesperado.";
-        setTripsLoadError(message);
-        showFeedback("error", message);
-        return;
+
+      const reports: TripReport[] = [];
+      for (let offset = 0; offset < deviceIds.length; offset += 4) {
+        const batch = deviceIds.slice(offset, offset + 4);
+        const batchReports = await Promise.all(batch.map(async (deviceId) => {
+          const params = new URLSearchParams({
+            deviceId: String(deviceId),
+            from: range.from,
+            to: range.to,
+          });
+          const response = await fetch(
+            `${baseUrl}/api/reports/trips?${params.toString()}`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+              cache: "no-store",
+            },
+          );
+          if (!response.ok) {
+            throw new Error(await apiFailureMessage(
+              response,
+              "Não foi possível carregar as viagens",
+            ));
+          }
+          const report: unknown = await response.json();
+          if (!Array.isArray(report)) {
+            throw new Error("O relatório devolveu um formato de viagens inesperado.");
+          }
+          return normalizeTripReports(report);
+        }));
+        if (requestId !== tripLoadRequestRef.current) return;
+        reports.push(...batchReports.flat());
       }
-      setTrips(normalizeTripReports(report));
-    } catch {
+
+      if (requestId !== tripLoadRequestRef.current) return;
+      setTrips(reports);
+    } catch (error) {
+      if (requestId !== tripLoadRequestRef.current) return;
       setTrips([]);
-      const message = "Falha de comunicação ao carregar as viagens.";
+      const message = error instanceof Error
+        ? error.message
+        : "Falha de comunicação ao carregar as viagens.";
       setTripsLoadError(message);
       showFeedback("error", message);
     } finally {
-      setTripsLoading(false);
+      if (requestId === tripLoadRequestRef.current) setTripsLoading(false);
     }
   }
 
@@ -2366,7 +3068,7 @@ export default function Dashboard() {
       email: String(form.get("email") || "").trim().toLowerCase(),
       password,
       displayName: String(form.get("displayName") || "").trim(),
-      role: String(form.get("role") || "viewer"),
+      role: String(form.get("role") || "manager"),
       organizationId,
       deviceIds,
       preset: String(form.get("preset") || "") || null,
@@ -3131,18 +3833,24 @@ export default function Dashboard() {
     if (
       (activeSection === "trips" || profileTripsVisible) &&
       sessionReady &&
-      tripPeriod !== "custom"
+      tripFiltersReady &&
+      (tripPeriod !== "custom" ||
+        (Boolean(customFrom && customTo) && !customRangeNeedsApply))
     ) {
       void loadTrips();
     }
   }, [
     activeSection,
+    customFrom,
+    customRangeNeedsApply,
+    customTo,
     tripPeriod,
+    tripFiltersReady,
     selectedDeviceId,
     sessionReady,
     viewingVehicle?.id,
     vehicleProfileTab,
-    devices.length,
+    tripDeviceIdsSignature,
     effectivePermissions,
   ]);
 
@@ -3176,7 +3884,12 @@ export default function Dashboard() {
           return;
         }
 
-        const range = getMaputoDayRange();
+        const canUseWeekOverview =
+          accessRoleCode === "developer" ||
+          (hasAccess("playback.view") && playbackMaxDays >= 7);
+        const range = canUseWeekOverview
+          ? getMaputoWeekRange()
+          : getMaputoDayRange();
         const reports: TripReport[] = [];
         for (let offset = 0; offset < reportDeviceIds.length; offset += 4) {
           const batch = reportDeviceIds.slice(offset, offset + 4);
@@ -3233,6 +3946,7 @@ export default function Dashboard() {
     activeSection,
     dataRefreshVersion,
     effectivePermissions,
+    playbackMaxDays,
     overviewDeviceIdsSignature,
     sessionReady,
     supabase,
@@ -3313,8 +4027,9 @@ export default function Dashboard() {
     const adminOverview = activeSection === "overview" &&
       (accessRoleCode === "developer" ||
         (accessRoleCode === "owner" && effectivePermissions.includes("users.manage")));
+    const tripUserFilter = activeSection === "trips" && canManageUsers();
     if (!supabase || !sessionReady ||
-        (activeSection !== "users" && !adminOverview)) return;
+        (activeSection !== "users" && !adminOverview && !tripUserFilter)) return;
 
     let active = true;
     const controller = new AbortController();
@@ -3449,7 +4164,7 @@ export default function Dashboard() {
                 signal: controller.signal,
               })
             : Promise.resolve(null),
-          hasAccess("users.manage")
+          canManageUsers()
             ? fetch(`${baseUrl}/api/organizations`, {
                 headers: { Authorization: `Bearer ${token}` },
                 cache: "no-store",
@@ -3498,9 +4213,56 @@ export default function Dashboard() {
   ]);
 
   useEffect(() => {
+    if (activeSection !== "alerts" || alertWorkspaceTab !== "rules") return;
+    const editableVehicles = hasAccess("vehicles.edit") ? devices : [];
+    const editableGroups = hasAccess("groups.edit") ? vehicleGroups : [];
+    let targetType = alertRuleTargetType;
+    if (targetType === "vehicle" && !editableVehicles.length && editableGroups.length) {
+      targetType = "group";
+    } else if (targetType === "group" && !editableGroups.length && editableVehicles.length) {
+      targetType = "vehicle";
+    }
+
+    const currentTargetExists = targetType === "vehicle"
+      ? editableVehicles.some((device) => String(device.id) === alertRuleTargetId)
+      : editableGroups.some((group) => group.id === alertRuleTargetId);
+    if (currentTargetExists && targetType === alertRuleTargetType) return;
+
+    if (targetType === "vehicle") {
+      const target = currentTargetExists
+        ? editableVehicles.find((device) => String(device.id) === alertRuleTargetId)
+        : editableVehicles[0];
+      setAlertRuleTargetType("vehicle");
+      setAlertRuleTargetId(target ? String(target.id) : "");
+      setAlertRuleValue(
+        target?.speedLimitKmh == null ? "" : String(target.speedLimitKmh),
+      );
+    } else {
+      const target = currentTargetExists
+        ? editableGroups.find((group) => group.id === alertRuleTargetId)
+        : editableGroups[0];
+      setAlertRuleTargetType("group");
+      setAlertRuleTargetId(target?.id || "");
+      setAlertRuleValue(
+        target?.speed_limit_kmh == null ? "" : String(target.speed_limit_kmh),
+      );
+    }
+  }, [
+    activeSection,
+    alertRuleTargetId,
+    alertRuleTargetType,
+    alertWorkspaceTab,
+    accessRoleCode,
+    devices,
+    effectivePermissions,
+    vehicleGroups,
+  ]);
+
+  useEffect(() => {
     if (!supabase ||
         !sessionReady ||
         (activeSection !== "map" &&
+          activeSection !== "alerts" &&
           !(activeSection === "vehicles" && vehicleTab === "vehicles")) ||
         !hasAccess("groups.view")) return;
 
@@ -3918,6 +4680,92 @@ export default function Dashboard() {
     supabase,
   ]);
 
+  const userOverviewCanViewAudit =
+    accessRoleCode === "developer" || effectivePermissions.includes("audit.view");
+  useEffect(() => {
+    const userId = userOverviewTarget?.id;
+    if (!userId) {
+      setUserOverviewAuditEntries([]);
+      setUserOverviewAuditError("");
+      setUserOverviewAuditLoading(false);
+      return;
+    }
+    if (!userOverviewCanViewAudit) {
+      setUserOverviewAuditEntries([]);
+      setUserOverviewAuditError("");
+      setUserOverviewAuditLoading(false);
+      return;
+    }
+    if (!sessionReady) {
+      setUserOverviewAuditLoading(true);
+      return;
+    }
+    if (!supabase) {
+      setUserOverviewAuditEntries([]);
+      setUserOverviewAuditError("A sessão ou a configuração da API está indisponível.");
+      setUserOverviewAuditLoading(false);
+      return;
+    }
+
+    let active = true;
+    const controller = new AbortController();
+    const loadUserAudit = async () => {
+      setUserOverviewAuditLoading(true);
+      setUserOverviewAuditError("");
+      try {
+        const { data } = await supabase.auth.getSession();
+        if (!active) return;
+        const token = data.session?.access_token;
+        const baseUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+        if (!token || !baseUrl) {
+          throw new Error("A sessão ou a configuração da API está indisponível.");
+        }
+        const params = new URLSearchParams({ userId, pageSize: "5" });
+        const response = await fetch(`${baseUrl}/api/audit?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!active) return;
+        if (!response.ok) {
+          throw new Error(await apiFailureMessage(
+            response,
+            "Não foi possível carregar as ações recentes.",
+          ));
+        }
+        const result: unknown = await response.json();
+        if (!result || typeof result !== "object" ||
+            !Array.isArray((result as AuditResponse).entries)) {
+          throw new Error("A plataforma devolveu ações recentes num formato inesperado.");
+        }
+        setUserOverviewAuditEntries((result as AuditResponse).entries);
+      } catch (error) {
+        if (active && !controller.signal.aborted) {
+          setUserOverviewAuditEntries([]);
+          setUserOverviewAuditError(
+            error instanceof Error
+              ? error.message
+              : "Falha de comunicação ao carregar as ações recentes.",
+          );
+        }
+      } finally {
+        if (active) setUserOverviewAuditLoading(false);
+      }
+    };
+    void loadUserAudit();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [
+    accessRoleCode,
+    effectivePermissions,
+    sessionReady,
+    supabase,
+    userOverviewCanViewAudit,
+    userOverviewTarget?.id,
+  ]);
+
   const vehicleListSource = showDeletedVehicles && accessRoleCode === "developer"
     ? deletedVehicles
     : devices;
@@ -3930,7 +4778,7 @@ export default function Dashboard() {
   });
 
   const vehicleListDevices = searchedDevices.filter((device) => {
-    const state = getVehicleDisplayState(positionsByDevice.get(device.id));
+    const state = getVehicleDisplayState(positionsByDevice.get(device.id), device.status);
     const matchesState = vehicleListStateFilter === "all" ||
       (vehicleListStateFilter === "offline"
         ? state === "offline" || state === "stale" || state === "unknown"
@@ -3944,6 +4792,79 @@ export default function Dashboard() {
       !device.plate || !device.ownerName;
     return matchesState && matchesGroup && matchesCompleteness;
   });
+  const filteredAlerts = alerts.filter((alert) => {
+    const matchesStatus = alertStatusFilter === "all" ||
+      alert.status === alertStatusFilter;
+    const matchesType =
+      alertTypeFilter === "all" ||
+      (alertTypeFilter === "overspeed" && /overspeed/i.test(alert.type)) ||
+      (alertTypeFilter === "geofence" && /geofence/i.test(alert.type)) ||
+      (alertTypeFilter === "harsh" && /harsh/i.test(alert.type)) ||
+      (alertTypeFilter === "alarm" && /alarm/i.test(alert.type));
+    return matchesStatus && matchesType;
+  });
+  const alertRuleEditableVehicles = hasAccess("vehicles.edit") ? devices : [];
+  const alertRuleEditableGroups = hasAccess("groups.edit") ? vehicleGroups : [];
+  const unconfiguredAlertVehicle = alertRuleEditableVehicles.find((device) =>
+    device.speedLimitKmh === null || device.speedLimitKmh === undefined,
+  );
+  const unconfiguredAlertGroup = alertRuleEditableGroups.find((group) =>
+    group.speed_limit_kmh === null || group.speed_limit_kmh === undefined,
+  );
+  const alertRuleCreationTarget = unconfiguredAlertVehicle
+    ? { targetType: "vehicle" as const, targetId: String(unconfiguredAlertVehicle.id) }
+    : unconfiguredAlertGroup
+      ? { targetType: "group" as const, targetId: unconfiguredAlertGroup.id }
+      : null;
+  const editingVehicleMembershipGroup = editingVehicle
+    ? vehicleGroups.find((group) =>
+        group.vehicle_group_members?.some((member) =>
+          member.traccar_device_id === editingVehicle.id,
+        ),
+      )
+    : undefined;
+  const editingVehicleSpeedRule = editingVehicle?.speedLimitKmh != null
+    ? `${editingVehicle.speedLimitKmh} km/h · regra do veículo`
+    : editingVehicleMembershipGroup?.speed_limit_kmh != null
+      ? `${editingVehicleMembershipGroup.speed_limit_kmh} km/h · grupo ${editingVehicleMembershipGroup.name}`
+      : null;
+  const configuredSpeedLimitRules: Array<{
+    id: string;
+    targetType: "vehicle" | "group";
+    targetId: string;
+    label: string;
+    limitKmh: number;
+    canEdit: boolean;
+  }> = [
+    ...(hasAccess("vehicles.view")
+      ? devices.flatMap((device) =>
+          device.speedLimitKmh === null || device.speedLimitKmh === undefined
+            ? []
+            : [{
+                id: `vehicle-${device.id}`,
+                targetType: "vehicle" as const,
+                targetId: String(device.id),
+                label: device.plate || device.name,
+                limitKmh: device.speedLimitKmh,
+                canEdit: hasAccess("vehicles.edit"),
+              }],
+        )
+      : []),
+    ...(hasAccess("groups.view")
+      ? vehicleGroups.flatMap((group) =>
+          group.speed_limit_kmh === null || group.speed_limit_kmh === undefined
+            ? []
+            : [{
+                id: `group-${group.id}`,
+                targetType: "group" as const,
+                targetId: group.id,
+                label: group.name,
+                limitKmh: group.speed_limit_kmh,
+                canEdit: hasAccess("groups.edit"),
+              }],
+        )
+      : []),
+  ];
   const mapSearchTerm = `${search} ${mapSearch}`.trim().toLowerCase();
   const mapFilteredDevices = devices
     .filter((device) => {
@@ -3953,7 +4874,7 @@ export default function Dashboard() {
         .includes(mapSearchTerm);
     })
     .filter((device) => {
-      const state = getVehicleDisplayState(positionsByDevice.get(device.id));
+      const state = getVehicleDisplayState(positionsByDevice.get(device.id), device.status);
       const matchesState = vehicleStateFilter === "all" ||
         (vehicleStateFilter === "offline"
           ? state === "offline" || state === "stale" || state === "unknown"
@@ -3966,8 +4887,8 @@ export default function Dashboard() {
       return matchesState && matchesGroup;
     })
     .sort((left, right) => {
-      const leftState = getVehicleDisplayState(positionsByDevice.get(left.id));
-      const rightState = getVehicleDisplayState(positionsByDevice.get(right.id));
+      const leftState = getVehicleDisplayState(positionsByDevice.get(left.id), left.status);
+      const rightState = getVehicleDisplayState(positionsByDevice.get(right.id), right.status);
       if ((leftState === "moving") !== (rightState === "moving")) {
         return leftState === "moving" ? -1 : 1;
       }
@@ -4046,21 +4967,23 @@ export default function Dashboard() {
   }, [activeSection, selectedDevice?.id, sessionReady]);
 
   function downloadTripReportCsv() {
-    if (!hasAccess("trips.export") || tripsLoading || trips.length === 0) return;
+    if (!hasAccess("trips.export") || tripsLoading || visibleTrips.length === 0) return;
 
     const csv = buildTripReportCsv({
-      deviceName: selectedDevice?.name || "Veículo",
-      plate: selectedDevice?.plate,
+      deviceName: tripReportScopeLabel,
       period: tripReportPeriodLabel,
-      trips,
-      selectedTrip,
+      trips: visibleTrips,
+      devicesById: tripReportDevices,
+      selectedTrip: selectedTrip && visibleTrips.includes(selectedTrip)
+        ? selectedTrip
+        : null,
       stops: tripStops,
     });
     const blob = new Blob([`\uFEFF${csv}`], {
       type: "text/csv;charset=utf-8",
     });
     const url = URL.createObjectURL(blob);
-    const vehicleFileName = (selectedDevice?.name || "veiculo")
+    const vehicleFileName = (tripUserFilter === "all" ? "frota" : "utilizador")
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
@@ -4075,7 +4998,7 @@ export default function Dashboard() {
   }
 
   function printTripReport() {
-    if (!hasAccess("reports.export") || tripsLoading || trips.length === 0) return;
+    if (!hasAccess("reports.export") || tripsLoading || visibleTrips.length === 0) return;
     window.print();
   }
 
@@ -4238,7 +5161,10 @@ export default function Dashboard() {
     );
   }
 
-  const selectedPositionStatus = getLivePositionStatus(selectedPosition);
+  const selectedVehicleDisplayState = getVehicleDisplayState(
+    selectedPosition,
+    selectedDevice?.status,
+  );
   const hasValidCoordinates = Boolean(
     selectedPosition &&
       isValidCoordinates(selectedPosition.latitude, selectedPosition.longitude),
@@ -4249,10 +5175,9 @@ export default function Dashboard() {
   const longitude = hasValidCoordinates && selectedPosition
     ? selectedPosition.longitude
     : 32.5478;
-  const isMoving = selectedPositionStatus === "moving";
   function renderVehicleQuickDetails(device: Device, compact = false) {
     const position = positionsByDevice.get(device.id);
-    const state = getVehicleDisplayState(position);
+    const state = getVehicleDisplayState(position, device.status);
     const positionTime = position?.fixTime || device.lastUpdate;
     const ageMs = positionTime ? Date.now() - Date.parse(positionTime) : NaN;
     const positionIsStale = !Number.isFinite(ageMs) ||
@@ -4279,31 +5204,18 @@ export default function Dashboard() {
         missingTechnicalFields.push("velocidade GPS");
       }
 
-      const rssiValue = attributes.rssi;
-      if (typeof rssiValue === "number" || typeof rssiValue === "string") {
-        technicalFields.push({ label: "Sinal", value: String(rssiValue) });
-      } else {
+      const telemetryFields = getVehicleTelemetryFields(attributes);
+      for (const telemetryField of telemetryFields) {
+        technicalFields.push(telemetryField);
+      }
+
+      if (!telemetryFields.some((field) => field.label === "Sinal")) {
         missingTechnicalFields.push("sinal");
       }
-
-      const ignitionValue = attributes.ignition;
-      if (typeof ignitionValue === "boolean" || typeof ignitionValue === "string") {
-        technicalFields.push({
-          label: "Ignição",
-          value: ignitionValue === true || ignitionValue === "true"
-            ? "Ligada"
-            : ignitionValue === false || ignitionValue === "false"
-              ? "Desligada"
-              : ignitionValue,
-        });
-      } else {
+      if (!telemetryFields.some((field) => field.label === "Ignição")) {
         missingTechnicalFields.push("ignição");
       }
-
-      const batteryValue = attributes.batteryLevel;
-      if (typeof batteryValue === "number" && Number.isFinite(batteryValue)) {
-        technicalFields.push({ label: "Bateria", value: `${batteryValue}%` });
-      } else {
+      if (!telemetryFields.some((field) => field.label === "Bateria")) {
         missingTechnicalFields.push("bateria");
       }
 
@@ -4315,27 +5227,14 @@ export default function Dashboard() {
         });
       }
 
-      if (accessRoleCode === "developer") {
-        const satelliteValue = attributes.sat;
-        if (typeof satelliteValue === "number" && Number.isFinite(satelliteValue)) {
-          technicalFields.push({ label: "Satélites", value: String(satelliteValue) });
-        }
-        const motionValue = attributes.motion;
-        if (typeof motionValue === "boolean" || typeof motionValue === "string") {
-          technicalFields.push({
-            label: "Flag de movimento",
-            value: motionValue === true || motionValue === "true" ? "Em movimento" : "Parado",
-          });
-        }
-      }
     }
 
-    const warning = state === "stale"
-      ? `Última posição recebida ${formatRelativeTime(positionTime).toLocaleLowerCase("pt-MZ")}; estes dados não representam o estado actual.`
-      : state === "offline"
+    const warning = state === "offline"
         ? positionTime
           ? `Sem sinal recente. Última posição ${formatRelativeTime(positionTime).toLocaleLowerCase("pt-MZ")}.`
           : "Este veículo nunca enviou uma posição GPS."
+        : positionIsStale
+          ? `Última posição recebida ${formatRelativeTime(positionTime).toLocaleLowerCase("pt-MZ")}; estado baseado na última leitura GPS.`
         : state === "unknown"
           ? "Não foi possível determinar o estado actual do veículo com os dados disponíveis."
           : null;
@@ -4373,7 +5272,7 @@ export default function Dashboard() {
       longitude: position.longitude,
       label: device.plate || device.name,
       course: position.course,
-      state: getVehicleDisplayState(position),
+      state: getVehicleDisplayState(position, device.status),
       popup: renderVehicleQuickDetails(device, true),
     }];
   });
@@ -4400,7 +5299,7 @@ export default function Dashboard() {
       ? geofenceSelectedDevices[0].plate || geofenceSelectedDevices[0].name
       : `${geofenceSelectedDevices.length} veículos seleccionados`;
   const profileVehicleState = selectedDevice
-    ? getVehicleDisplayState(selectedPosition)
+    ? getVehicleDisplayState(selectedPosition, selectedDevice?.status)
     : "offline";
   const profilePositionTime = selectedPosition?.fixTime || selectedDevice?.lastUpdate || "";
   const profilePositionAge = profilePositionTime
@@ -4415,15 +5314,32 @@ export default function Dashboard() {
       selectedPosition.speed >= 0
     ? knotsToKilometersPerHour(selectedPosition.speed)
     : null;
-  const profilePositionWarning = profileVehicleState === "stale"
-    ? `Última posição ${formatRelativeTime(profilePositionTime).toLocaleLowerCase("pt-MZ")}; estes dados podem não representar o estado actual.`
-    : profileVehicleState === "offline"
+  const profilePositionWarning = profileVehicleState === "offline"
       ? profilePositionTime
         ? `Última posição ${formatRelativeTime(profilePositionTime).toLocaleLowerCase("pt-MZ")}; o veículo está sem sinal recente.`
         : "Este veículo nunca enviou uma posição GPS."
+      : profilePositionIsStale
+        ? `Última posição ${formatRelativeTime(profilePositionTime).toLocaleLowerCase("pt-MZ")}; estado baseado na última leitura GPS.`
       : profileVehicleState === "unknown"
         ? "Não foi possível determinar o estado actual do veículo com os dados disponíveis."
         : undefined;
+  const profileGroup = selectedDevice
+    ? vehicleGroups.find((group) =>
+        group.vehicle_group_members?.some((member) =>
+          member.traccar_device_id === selectedDevice.id,
+        ),
+      )
+    : undefined;
+  const profileSpeedLimitKmh = selectedDevice?.speedLimitKmh ??
+    profileGroup?.speed_limit_kmh ??
+    null;
+  const profileSpeedLimitSource = selectedDevice?.speedLimitKmh !== null &&
+      selectedDevice?.speedLimitKmh !== undefined
+    ? "Veículo"
+    : profileGroup?.speed_limit_kmh !== null &&
+        profileGroup?.speed_limit_kmh !== undefined
+      ? `Grupo: ${profileGroup.name}`
+      : "Padrão global Traccar";
   const profileTrips = selectedDevice
     ? trips.filter((trip) => trip.deviceId === selectedDevice.id)
     : [];
@@ -4570,7 +5486,7 @@ export default function Dashboard() {
           >
             <CircleGauge size={18} />Alertas
           </button>}
-          {hasAccess("users.manage") && <button
+          {canManageUsers() && <button
             className={`nav-item ${activeSection === "users" ? "active" : ""}`}
             onClick={() => navigateToSection("users")}
             aria-current={activeSection === "users" ? "page" : undefined}
@@ -4697,12 +5613,51 @@ export default function Dashboard() {
               </div>
             )}
           </div>
-          <div className="profile-button">
-            <div className="avatar" aria-hidden="true">{getInitials(profileName)}</div>
-            <div>
-              <strong>{profileName}</strong>
-              <span>{profileRole}</span>
-            </div>
+          <div className="profile-wrap" ref={profileWrapRef}>
+            <button
+              type="button"
+              className="profile-button"
+              aria-expanded={profileMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setProfileMenuOpen((open) => !open)}
+            >
+              <div className="avatar" aria-hidden="true">{getInitials(profileName)}</div>
+              <div>
+                <strong>{profileName}</strong>
+                <span>{profileRole}</span>
+              </div>
+            </button>
+            {profileMenuOpen && (
+              <div className="profile-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    setProfileNameInput(profileName);
+                    void supabase?.auth.getUser().then(({ data }) => {
+                      const user = data.user;
+                      setProfileEmailInput(user?.email || "");
+                      setProfileContactInput(String(user?.user_metadata?.contact || ""));
+                      setProfileWhatsAppInput(String(user?.user_metadata?.whatsapp || ""));
+                    });
+                    setProfileDrawerOpen(true);
+                  }}
+                >
+                  Editar perfil
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    setAccountDrawerOpen(true);
+                  }}
+                >
+                  Gerir conta
+                </button>
+              </div>
+            )}
           </div>
         </header>
         {accessBlockedReason && (
@@ -4755,7 +5710,7 @@ export default function Dashboard() {
               >
                 Novo veículo
               </button>
-            ) : activeSection === "users" && hasAccess("users.manage") ? (
+            ) : activeSection === "users" && canManageUsers() ? (
               <button
                 type="button"
                 className="primary-button"
@@ -4790,18 +5745,18 @@ export default function Dashboard() {
             <div className="metrics">
               <KpiCard
                 icon={<Activity size={18} />}
-                tone="red"
+                tone="green"
                 label="Em movimento"
                 value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id)) === "moving",
+                  getVehicleDisplayState(positionsByDevice.get(device.id), device.status) === "moving",
                 ).length}
               />
               <KpiCard
                 icon={<CircleGauge size={18} />}
-                tone="green"
+                tone="parked"
                 label="Parados"
                 value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id)) === "parked",
+                  getVehicleDisplayState(positionsByDevice.get(device.id), device.status) === "parked",
                 ).length}
               />
               <KpiCard
@@ -4809,7 +5764,7 @@ export default function Dashboard() {
                 tone="amber"
                 label="Ociosos"
                 value={devices.filter((device) =>
-                  getVehicleDisplayState(positionsByDevice.get(device.id)) === "idle",
+                  getVehicleDisplayState(positionsByDevice.get(device.id), device.status) === "idle",
                 ).length}
               />
               <KpiCard
@@ -4817,7 +5772,10 @@ export default function Dashboard() {
                 tone="red"
                 label="Offline / sem estado fiável"
                 value={devices.filter((device) => {
-                    const state = getVehicleDisplayState(positionsByDevice.get(device.id));
+                    const state = getVehicleDisplayState(
+                      positionsByDevice.get(device.id),
+                      device.status,
+                    );
                     return state === "offline" || state === "stale" || state === "unknown";
                   }).length}
               />
@@ -4838,6 +5796,8 @@ export default function Dashboard() {
                       setVehicleIncompleteOnly(true);
                       setShowDeletedVehicles(false);
                       setVehicleTab("vehicles");
+                      setVehicleListStateFilter("all");
+                      navigateToSection("vehicles", { filtro: "incomplete" });
                     }}
                   >
                     Ver veículos a completar
@@ -4850,7 +5810,7 @@ export default function Dashboard() {
               <KpiCard
                 icon={<Activity size={18} />}
                 label="Viagens"
-                value={tripsLoading ? "Carregando" : trips.length}
+                value={tripsLoading ? "Carregando" : visibleTrips.length}
               />
               <KpiCard
                 icon={<Navigation size={18} />}
@@ -4892,16 +5852,37 @@ export default function Dashboard() {
           ) : activeSection === "alerts" ? (
             <div className="metrics">
               <KpiCard icon={<CircleGauge size={18} />} label="Alertas abertos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "open").length} />
-              <KpiCard icon={<CircleGauge size={18} />} tone="amber" label="Graves" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "open" && /overspeed|harsh|geofence|alarm/i.test(alert.type)).length} />
+              <KpiCard
+                icon={<CircleGauge size={18} />}
+                tone="amber"
+                label="Excesso de velocidade"
+                value={alertsLoading
+                  ? "Carregando"
+                  : alerts.filter((alert) =>
+                      alert.status === "open" && /overspeed/i.test(alert.type),
+                    ).length}
+                note={(
+                  <button
+                    type="button"
+                    className="vehicle-incomplete-link"
+                    onClick={() => {
+                      setAlertStatusFilter("open");
+                      setAlertTypeFilter("overspeed");
+                      navigateToSection("alerts", { tipo: "overspeed" });
+                    }}
+                  >
+                    Ver excesso de velocidade
+                  </button>
+                )}
+              />
               <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Reconhecidos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "acknowledged").length} />
               <KpiCard icon={<ShieldCheck size={18} />} tone="navy" label="Resolvidos" value={alertsLoading ? "Carregando" : alerts.filter((alert) => alert.status === "resolved").length} />
             </div>
           ) : activeSection === "users" ? (
             <div className="metrics">
               <KpiCard icon={<Users size={18} />} label="Utilizadores ativos" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.filter((user) => !user.disabled).length} />
-              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Perfis disponíveis" value="5" />
+              <KpiCard icon={<ShieldCheck size={18} />} tone="green" label="Utilizadores bloqueados" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.filter((user) => user.disabled).length} />
               <KpiCard icon={<Navigation size={18} />} tone="amber" label="Veículos atribuídos" value={usersLoading ? "Carregando" : usersLoadError ? "Indisponível" : fleetUsers.length ? new Set(fleetUsers.flatMap((user) => user.deviceIds)).size : (accessLoaded ? accessDeviceIds.length : "Carregando")} />
-              <KpiCard icon={<Users size={18} />} tone="navy" label="Papel atual" value={profileRole} />
             </div>
           ) : activeSection === "geofences" ? (
             <div className="metrics">
@@ -4963,18 +5944,37 @@ export default function Dashboard() {
                       icon={<Activity size={20} />}
                       label="Em movimento"
                       value={dataWarning ? "—" : overviewFleetCounts.moving}
-                      note={dataWarning
-                        ? "Dados indisponíveis"
-                        : overviewFleetCounts.total
-                          ? `${Math.round(overviewFleetCounts.moving / overviewFleetCounts.total * 100)}% do âmbito`
-                          : "Sem veículos visíveis"}
+                      note={
+                        <>
+                          {dataWarning
+                            ? "Dados indisponíveis"
+                            : overviewFleetCounts.total
+                              ? `${Math.round(overviewFleetCounts.moving / overviewFleetCounts.total * 100)}% do âmbito`
+                              : "Sem veículos visíveis"}
+                          {overviewFleetCounts.moving > 0 && hasAccess("vehicles.view") && (
+                            <button
+                              type="button"
+                              className="overview-link"
+                              onClick={() => {
+                                setVehicleListStateFilter("moving");
+                                setVehicleIncompleteOnly(false);
+                                setShowDeletedVehicles(false);
+                                setVehicleTab("vehicles");
+                                navigateToSection("vehicles", { filtro: "moving" });
+                              }}
+                            >
+                              Ver em movimento
+                            </button>
+                          )}
+                        </>
+                      }
                     />
                   )}
                   {hasAccess("trips.view") && (
                     <KpiCard
                       variant="overview"
                       icon={<Route size={20} />}
-                      label="Distância percorrida hoje"
+                      label="Distância percorrida · 7 dias"
                       value={overviewTripsLoading
                         ? "A carregar…"
                         : overviewTripsError || dataWarning
@@ -5056,7 +6056,30 @@ export default function Dashboard() {
                                   style={{ backgroundColor: segment.color }}
                                   aria-hidden="true"
                                 />
-                                <span>{segment.label}</span>
+                                <button
+                                  type="button"
+                                  className="overview-status-link"
+                                  onClick={() => {
+                                    if (!hasAccess("vehicles.view")) return;
+                                    const filtro =
+                                      segment.label === "Em movimento"
+                                        ? "moving"
+                                        : segment.label === "Parado"
+                                          ? "parked"
+                                          : segment.label === "Ocioso"
+                                            ? "idle"
+                                            : "offline";
+                                    setVehicleListStateFilter(
+                                      filtro as "moving" | "parked" | "idle" | "offline",
+                                    );
+                                    setVehicleIncompleteOnly(false);
+                                    setShowDeletedVehicles(false);
+                                    setVehicleTab("vehicles");
+                                    navigateToSection("vehicles", { filtro });
+                                  }}
+                                >
+                                  {segment.label}
+                                </button>
                                 <strong>{dataWarning ? "—" : segment.count}</strong>
                                 <small>
                                   {dataWarning || overviewFleetCounts.total === 0
@@ -5075,20 +6098,28 @@ export default function Dashboard() {
                         <section className="overview-panel">
                           <header className="overview-panel-heading">
                             <div>
-                              <p className="eyebrow">HOJE · PT-MZ</p>
+                              <p className="eyebrow">ÚLTIMOS 7 DIAS · PT-MZ</p>
                               <h3>Viagens recentes</h3>
                               <small className="overview-panel-caption">{overviewScopeLabel}</small>
                             </div>
                             <button
                               type="button"
                               className="overview-link"
-                              onClick={() => navigateToSection("trips")}
+                              onClick={() => {
+                                if (hasAccess("playback.view") &&
+                                  (unlimitedTripHistory || playbackMaxDays >= 7)) {
+                                  selectTripPeriod("week");
+                                  navigateToSection("trips", { periodo: "week" });
+                                } else {
+                                  navigateToSection("trips");
+                                }
+                              }}
                             >
                               Ver viagens <ArrowRight size={14} aria-hidden="true" />
                             </button>
                           </header>
                           {overviewTripsLoading ? (
-                            <p className="overview-state-message" role="status">A carregar viagens de hoje…</p>
+                            <p className="overview-state-message" role="status">A carregar viagens dos últimos 7 dias…</p>
                           ) : overviewTripsError ? (
                             <p className="overview-state-message error" role="alert">{overviewTripsError}</p>
                           ) : (
@@ -5117,11 +6148,19 @@ export default function Dashboard() {
                         </section>
                       ) : (
                         <div className="overview-empty-trip-strip" role="status">
-                          <span><Route size={17} aria-hidden="true" />Sem viagens recentes em {overviewScopeLabel.toLowerCase()}.</span>
+                          <span><Route size={17} aria-hidden="true" />Sem viagens nos últimos 7 dias em {overviewScopeLabel.toLowerCase()}.</span>
                           <button
                             type="button"
                             className="overview-link"
-                            onClick={() => navigateToSection("trips")}
+                            onClick={() => {
+                              if (hasAccess("playback.view") &&
+                                (unlimitedTripHistory || playbackMaxDays >= 7)) {
+                                selectTripPeriod("week");
+                                navigateToSection("trips", { periodo: "week" });
+                              } else {
+                                navigateToSection("trips");
+                              }
+                            }}
                           >
                             Ver viagens <ArrowRight size={14} aria-hidden="true" />
                           </button>
@@ -5142,7 +6181,13 @@ export default function Dashboard() {
                     <button
                       type="button"
                       className="overview-link"
-                      onClick={() => navigateToSection("vehicles")}
+                      onClick={() => {
+                        setVehicleListStateFilter("offline");
+                        setVehicleIncompleteOnly(false);
+                        setShowDeletedVehicles(false);
+                        setVehicleTab("vehicles");
+                        navigateToSection("vehicles", { filtro: "offline" });
+                      }}
                     >
                       Ver veículos <ArrowRight size={14} aria-hidden="true" />
                     </button>
@@ -5205,6 +6250,19 @@ export default function Dashboard() {
                     >
                       Ver alertas <ArrowRight size={14} aria-hidden="true" />
                     </button>
+                    {hasAccess("alerts.view") && (
+                      <button
+                        type="button"
+                        className="overview-link"
+                        onClick={() => {
+                          setAlertStatusFilter("open");
+                          setAlertTypeFilter("geofence");
+                          navigateToSection("alerts", { tipo: "geofence" });
+                        }}
+                      >
+                        Alertas de geocerca <ArrowRight size={14} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                   {alertsLoadError && (
                     <p className="overview-state-message error" role="alert">{alertsLoadError}</p>
@@ -5241,7 +6299,7 @@ export default function Dashboard() {
                       <h2 id="overview-admin-heading">Gestão &amp; auditoria</h2>
                     </div>
                     <div className="overview-two-column">
-                      {hasAccess("users.manage") && (
+                      {canManageUsers() && (
                         <section className="overview-panel">
                           <header className="overview-panel-heading">
                             <div>
@@ -5278,7 +6336,7 @@ export default function Dashboard() {
                             <button
                               type="button"
                               className="overview-link"
-                              onClick={() => navigateToSection("audit")}
+                              onClick={() => navigateToSection("audit", { filtro: "audit" })}
                             >
                               Ver auditoria <ArrowRight size={14} aria-hidden="true" />
                             </button>
@@ -5357,6 +6415,34 @@ export default function Dashboard() {
                   </span>
                 </div>
                 <div className="vehicle-list-filters">
+                  {(vehicleListStateFilter !== "all" || vehicleIncompleteOnly) && (
+                    <button
+                      type="button"
+                      className="mini-link-filter-chip"
+                      aria-label="Remover filtro de veículos"
+                      onClick={() => {
+                        setVehicleListStateFilter("all");
+                        setVehicleIncompleteOnly(false);
+                        setSearch("");
+                        const url = new URL(window.location.href);
+                        url.searchParams.delete("filtro");
+                        window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+                      }}
+                    >
+                      Filtro:
+                      {" "}
+                      {vehicleIncompleteOnly
+                        ? "Cadastro incompleto"
+                        : vehicleListStateFilter === "offline"
+                          ? "Offline / sem dados actuais"
+                          : vehicleListStateFilter === "moving"
+                            ? "Em movimento"
+                            : vehicleListStateFilter === "parked"
+                              ? "Parado"
+                              : "Ocioso"}
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  )}
                   {hasAccess("groups.view") && vehicleGroups.length > 0 && !showDeletedVehicles && (
                     <select
                       value={vehicleListGroupFilter}
@@ -5452,7 +6538,7 @@ export default function Dashboard() {
                 <div className="vehicle-table">
                   {vehicleListDevices.map((device) => {
                     const position = positionsByDevice.get(device.id);
-                    const state = getVehicleDisplayState(position);
+                    const state = getVehicleDisplayState(position, device.status);
                     return (
                     <article className={`vehicle-row${device.deletedAt ? " deleted" : ""}`} key={device.id}>
                       <div className="vehicle-row-icon">
@@ -5628,6 +6714,23 @@ export default function Dashboard() {
                         Descrição
                         <input name="groupDescription" maxLength={500} />
                       </label>
+                      <fieldset className="group-vehicle-picker">
+                        <legend>Veículos</legend>
+                        {devices.length === 0 ? (
+                          <p className="section-note">Sem veículos disponíveis.</p>
+                        ) : (
+                          devices.map((device) => (
+                            <label key={device.id}>
+                              <input
+                                type="checkbox"
+                                name="groupDeviceIds"
+                                value={device.id}
+                              />
+                              <span>{device.plate || device.name}</span>
+                            </label>
+                          ))
+                        )}
+                      </fieldset>
                       {organizationsLoadError && (
                         <p className="form-error">{organizationsLoadError}</p>
                       )}
@@ -5656,6 +6759,61 @@ export default function Dashboard() {
                           Atualizar
                         </button>
                       </div>
+                      {editingVehicleGroup && (
+                        <form className="vehicle-form group-edit-form" onSubmit={saveVehicleGroup}>
+                          <h3>Editar grupo</h3>
+                          <label>
+                            Nome
+                            <input
+                              name="editGroupName"
+                              required
+                              minLength={2}
+                              maxLength={100}
+                              defaultValue={editingVehicleGroup.name}
+                            />
+                          </label>
+                          <label>
+                            Descrição
+                            <input
+                              name="editGroupDescription"
+                              maxLength={500}
+                              defaultValue={editingVehicleGroup.description || ""}
+                            />
+                          </label>
+                          <fieldset className="group-vehicle-picker">
+                            <legend>Veículos</legend>
+                            {devices.map((device) => (
+                              <label key={device.id}>
+                                <input
+                                  type="checkbox"
+                                  checked={vehicleGroupDeviceIds.includes(device.id)}
+                                  onChange={() => setVehicleGroupDeviceIds((current) =>
+                                    current.includes(device.id)
+                                      ? current.filter((id) => id !== device.id)
+                                      : [...current, device.id],
+                                  )}
+                                />
+                                <span>{device.plate || device.name}</span>
+                              </label>
+                            ))}
+                          </fieldset>
+                          <div className="vehicle-form-actions">
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => {
+                                setEditingVehicleGroup(null);
+                                setVehicleGroupDeviceIds([]);
+                              }}
+                            >
+                              Cancelar
+                            </button>
+                            <button type="submit" className="primary-button">
+                              Guardar
+                            </button>
+                          </div>
+                        </form>
+                      )}
                       {groupsLoading ? (
                         <p className="section-note" role="status">A carregar grupos…</p>
                       ) : groupsLoadError ? (
@@ -5703,6 +6861,22 @@ export default function Dashboard() {
                           <span>
                             {group.vehicle_group_members?.length || 0} veículo(s)
                           </span>
+                          {hasAccess("groups.edit") && (
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => {
+                                setEditingVehicleGroup(group);
+                                setVehicleGroupDeviceIds(
+                                  group.vehicle_group_members?.map((member) =>
+                                    member.traccar_device_id,
+                                  ) || [],
+                                );
+                              }}
+                            >
+                              Editar
+                            </button>
+                          )}
                         </article>
                       ))}
                     </section>
@@ -5713,10 +6887,27 @@ export default function Dashboard() {
           ) : activeSection === "trips" ? (
             <div className="trips-layout">
               <aside className="trips-filters">
+                {tripPeriod === "week" &&
+                  new URLSearchParams(window.location.search).get("periodo") === "week" && (
+                    <button
+                      type="button"
+                      className="mini-link-filter-chip"
+                      aria-label="Remover período dos últimos 7 dias"
+                      onClick={() => {
+                        selectTripPeriod("today");
+                        const url = new URL(window.location.href);
+                        url.searchParams.delete("periodo");
+                        window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+                      }}
+                    >
+                      Período: últimos 7 dias
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  )}
                 <div className="period-tabs">
                   <button
                     className={tripPeriod === "today" ? "active" : ""}
-                    onClick={() => setTripPeriod("today")}
+                    onClick={() => selectTripPeriod("today")}
                   >
                     Hoje
                   </button>
@@ -5724,7 +6915,7 @@ export default function Dashboard() {
                     (unlimitedTripHistory || playbackMaxDays >= 7) && (
                     <button
                       className={tripPeriod === "week" ? "active" : ""}
-                      onClick={() => setTripPeriod("week")}
+                      onClick={() => selectTripPeriod("week")}
                     >
                       7 dias
                     </button>
@@ -5734,7 +6925,7 @@ export default function Dashboard() {
                       playbackMaxDays >= tripMonthPlaybackDays) && (
                     <button
                       className={tripPeriod === "month" ? "active" : ""}
-                      onClick={() => setTripPeriod("month")}
+                      onClick={() => selectTripPeriod("month")}
                     >
                       Mês
                     </button>
@@ -5743,7 +6934,7 @@ export default function Dashboard() {
                     (unlimitedTripHistory || playbackMaxDays > 0) && (
                     <button
                       className={tripPeriod === "custom" ? "active" : ""}
-                      onClick={() => setTripPeriod("custom")}
+                      onClick={() => selectTripPeriod("custom")}
                     >
                       Personalizado
                     </button>
@@ -5759,7 +6950,10 @@ export default function Dashboard() {
                         min={playbackMinDate || undefined}
                         max={todayDate}
                         value={customFrom}
-                        onChange={(event) => setCustomFrom(event.target.value)}
+                        onChange={(event) => {
+                          setCustomFrom(event.target.value);
+                          setCustomRangeNeedsApply(true);
+                        }}
                       />
                     </label>
                     <label>
@@ -5769,14 +6963,64 @@ export default function Dashboard() {
                         min={playbackMinDate || undefined}
                         max={todayDate}
                         value={customTo}
-                        onChange={(event) => setCustomTo(event.target.value)}
+                        onChange={(event) => {
+                          setCustomTo(event.target.value);
+                          setCustomRangeNeedsApply(true);
+                        }}
                       />
                     </label>
-                    <button type="button" className="apply-period" onClick={() => void loadTrips()}>
+                    <button
+                      type="button"
+                      className="apply-period"
+                      onClick={() => setCustomRangeNeedsApply(false)}
+                    >
                       Aplicar período
                     </button>
                   </div>
                 )}
+
+                <div className="trip-filter-controls">
+                  <label className="trip-filter-field">
+                    Pesquisar veículo
+                    <span className="trip-filter-search">
+                      <Search size={15} aria-hidden="true" />
+                      <input
+                        type="search"
+                        aria-label="Pesquisar viagens por veículo ou matrícula"
+                        placeholder="Nome ou matrícula"
+                        value={tripSearch}
+                        onChange={(event) => setTripSearch(event.target.value)}
+                      />
+                    </span>
+                  </label>
+                  {canFilterTripsByUser && (
+                    <label className="trip-filter-field">
+                      Utilizador
+                      <select
+                        aria-label="Filtrar viagens por utilizador"
+                        value={tripUserFilter}
+                        disabled={usersLoading || Boolean(usersLoadError)}
+                        onChange={(event) => setTripUserFilter(event.target.value)}
+                      >
+                        <option value="all">Todos os utilizadores</option>
+                        {tripUserOptions.map((user) => (
+                          <option key={user.id} value={user.id}>
+                            {user.displayName || user.email || "Utilizador"}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {canFilterTripsByUser && usersLoadError && (
+                    <p className="trip-filter-error" role="status">
+                      Não foi possível carregar o filtro por utilizador.
+                    </p>
+                  )}
+                  <p className="trip-filter-count" role="status">
+                    {visibleTrips.length} viagem(ns) ·{" "}
+                    {new Set(visibleTrips.map((trip) => trip.deviceId)).size} veículo(s)
+                  </p>
+                </div>
 
                 <div className="trip-list">
                   {(hasAccess("trips.export") || hasAccess("reports.export")) && (
@@ -5785,7 +7029,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           title="Descarregar relatório CSV"
-                          disabled={tripsLoading || trips.length === 0}
+                          disabled={tripsLoading || visibleTrips.length === 0}
                           onClick={downloadTripReportCsv}
                         >
                           <Download size={14} aria-hidden="true" />
@@ -5796,7 +7040,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           title="Imprimir ou guardar como PDF"
-                          disabled={tripsLoading || trips.length === 0}
+                          disabled={tripsLoading || visibleTrips.length === 0}
                           onClick={printTripReport}
                         >
                           <Printer size={14} aria-hidden="true" />
@@ -5806,7 +7050,11 @@ export default function Dashboard() {
                     </div>
                   )}
                   {tripsLoading && <p className="trip-empty">Carregando viagens…</p>}
-                  {!tripsLoading && trips.length === 0 && (
+                  {!tripsLoading && tripsLoadError && (
+                    <p className="trip-data-warning" role="alert">{tripsLoadError}</p>
+                  )}
+                  {!tripsLoading && !tripsLoadError &&
+                    trips.length === 0 && (
                     <EmptyState
                       className="trip-empty-state"
                       compact
@@ -5824,13 +7072,37 @@ export default function Dashboard() {
                       )}
                     />
                   )}
-                  {!tripsLoading && tripSummary.invalidCount > 0 && (
+                  {!tripsLoading && !tripsLoadError && trips.length > 0 &&
+                    visibleTrips.length === 0 && (
+                    <EmptyState
+                      className="trip-empty-state"
+                      compact
+                      icon={<Search size={24} />}
+                      title="Nenhuma viagem corresponde aos filtros"
+                      description="Altere a pesquisa ou o utilizador selecionado."
+                      action={(
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => {
+                            setTripSearch("");
+                            setTripUserFilter("all");
+                          }}
+                        >
+                          Limpar filtros
+                        </button>
+                      )}
+                    />
+                  )}
+                  {!tripsLoading && !tripsLoadError && tripSummary.invalidCount > 0 && (
                     <p className="trip-data-warning" role="status">
                       {tripSummary.invalidCount} viagem(ns) com dados inconsistentes foram excluídas dos totais.
                     </p>
                   )}
                   {!tripsLoading &&
-                    trips.map((trip, index) => {
+                    visibleTrips.map((trip, index) => {
+                      const vehicle = tripReportDevices.get(trip.deviceId);
+                      const vehicleLabel = vehicle?.name || `Veículo ${trip.deviceId}`;
                       const time = new Date(trip.startTime);
                       const timeLabel = Number.isFinite(time.getTime())
                         ? new Intl.DateTimeFormat("pt-MZ", {
@@ -5847,7 +7119,7 @@ export default function Dashboard() {
                             className="trip-item trip-item-invalid"
                             aria-label="Viagem com dados inconsistentes"
                           >
-                            <strong>{timeLabel}</strong>
+                            <strong>{timeLabel} · {vehicleLabel}</strong>
                             <span>Dados inválidos</span>
                             <small>{trip.issue}</small>
                           </article>
@@ -5860,9 +7132,10 @@ export default function Dashboard() {
                           className={`trip-item ${selectedTrip === trip ? "selected" : ""}`}
                           onClick={() => void openTrip(trip)}
                         >
-                          <strong>{timeLabel}</strong>
+                          <strong>{timeLabel} · {vehicleLabel}</strong>
                           <span>{((trip.distanceMeters ?? 0) / 1000).toFixed(2)} km</span>
                           <small>
+                            {vehicle?.plate ? `Matrícula ${vehicle.plate} · ` : ""}
                             Média {trip.averageSpeedKmh?.toFixed(1) ?? "—"} km/h · Máx.{" "}
                             {trip.maxSpeedKmh?.toFixed(1) ?? "—"} km/h
                           </small>
@@ -5875,6 +7148,13 @@ export default function Dashboard() {
               <section className="trip-map-panel">
                 {selectedTrip ? (
                   <div className="selected-trip-details">
+                    <div>
+                      <span>Veículo</span>
+                      <strong>
+                        {tripReportDevices.get(selectedTrip.deviceId)?.name ||
+                          `Veículo ${selectedTrip.deviceId}`}
+                      </strong>
+                    </div>
                     <div>
                       <span>Início</span>
                       <strong>{new Date(selectedTrip.startTime).toLocaleString("pt-MZ")}</strong>
@@ -6014,7 +7294,10 @@ export default function Dashboard() {
                   longitude={selectedTrip && tripPlaybackPoint
                     ? tripPlaybackPoint.longitude
                     : longitude}
-                  name={selectedTrip ? selectedDevice?.name || "Veículo" : "Viagem"}
+                  name={selectedTrip
+                    ? tripReportDevices.get(selectedTrip.deviceId)?.name ||
+                      `Veículo ${selectedTrip.deviceId}`
+                    : "Viagem"}
                   route={tripRouteCoordinates}
                   fitRoute={Boolean(selectedTrip)}
                   followPosition={!selectedTrip}
@@ -6022,12 +7305,12 @@ export default function Dashboard() {
                   state={selectedTrip
                     ? tripPlaybackPoint?.speed !== undefined && tripPlaybackPoint.speed > 0.5
                       ? "moving"
-                      : "static"
-                    : isMoving ? "moving" : "static"}
+                      : "parked"
+                    : getVehicleDisplayState(selectedPosition, selectedDevice?.status)}
                   showVehicleMarker={Boolean(selectedTrip && tripPlaybackPoint)}
                 />
               </section>
-              {hasAccess("reports.export") && !tripsLoading && trips.length > 0 && (
+              {hasAccess("reports.export") && !tripsLoading && visibleTrips.length > 0 && (
                 <section className="trip-print-report">
                   <header>
                     <div>
@@ -6037,8 +7320,7 @@ export default function Dashboard() {
                     <small>Gerado em {new Date().toLocaleString("pt-MZ")}</small>
                   </header>
                   <p>
-                    <strong>Veículo:</strong> {selectedDevice?.name || "Veículo"}
-                    {selectedDevice?.plate ? ` · Matrícula ${selectedDevice.plate}` : ""}
+                    <strong>Âmbito:</strong> {tripReportScopeLabel}
                   </p>
                   <p><strong>Período:</strong> {tripReportPeriodLabel}</p>
                   <div className="trip-print-summary">
@@ -6073,11 +7355,15 @@ export default function Dashboard() {
                           <th>Distância</th>
                           <th>Média</th>
                           <th>Máxima</th>
+                          <th>Veículo</th>
+                          <th>Matrícula</th>
                           <th>Estado</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {trips.map((trip, index) => (
+                        {visibleTrips.map((trip, index) => {
+                          const vehicle = tripReportDevices.get(trip.deviceId);
+                          return (
                           <tr key={`${trip.deviceId}-${trip.startTime}-${index}`}>
                             <td>{formatReportDateTime(trip.startTime)}</td>
                             <td>{formatReportDateTime(trip.endTime)}</td>
@@ -6101,9 +7387,12 @@ export default function Dashboard() {
                                 ? `${trip.maxSpeedKmh.toFixed(1)} km/h`
                                 : "—"}
                             </td>
+                            <td>{vehicle?.name || `Veículo ${trip.deviceId}`}</td>
+                            <td>{vehicle?.plate || "—"}</td>
                             <td>{trip.valid ? "Válida" : `Inválida: ${trip.issue || "dados inconsistentes"}`}</td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                   </ResponsiveTable>
@@ -6149,6 +7438,97 @@ export default function Dashboard() {
             </div>
           ) : activeSection === "alerts" ? (
             <div className="alert-layout">
+              <div className="alert-workspace-tabs" role="tablist" aria-label="Gestão de alertas">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={alertWorkspaceTab === "events"}
+                  className={alertWorkspaceTab === "events" ? "active" : ""}
+                  onClick={() => setAlertWorkspaceTab("events")}
+                >
+                  Ocorrências
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={alertWorkspaceTab === "rules"}
+                  className={alertWorkspaceTab === "rules" ? "active" : ""}
+                  onClick={() => setAlertWorkspaceTab("rules")}
+                >
+                  Regras configuradas
+                </button>
+              </div>
+              {alertWorkspaceTab === "events" ? (
+                <>
+              {(alertTypeFilter !== "all" || alertStatusFilter !== "all") && (
+                <div className="mini-link-filter-chip" role="status">
+                  Filtro ativo:
+                  {alertStatusFilter !== "all" && (
+                    <span>
+                      {alertStatusFilter === "open"
+                        ? " Abertos"
+                        : alertStatusFilter === "acknowledged"
+                          ? " Reconhecidos"
+                          : " Resolvidos"}
+                    </span>
+                  )}
+                  {alertTypeFilter !== "all" && (
+                    <span>
+                      {alertTypeFilter === "overspeed"
+                        ? " Excesso de velocidade"
+                        : alertTypeFilter === "geofence"
+                          ? " Geocercas"
+                          : alertTypeFilter === "harsh"
+                            ? " Má condução"
+                            : " Alarmes"}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="Remover filtro de alertas"
+                    onClick={() => {
+                      setAlertTypeFilter("all");
+                      setAlertStatusFilter("all");
+                      const url = new URL(window.location.href);
+                      url.searchParams.delete("tipo");
+                      window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+                    }}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+              <div className="alert-filter-toolbar">
+                <select
+                  value={alertTypeFilter}
+                  onChange={(event) =>
+                    setAlertTypeFilter(
+                      event.target.value as typeof alertTypeFilter,
+                    )
+                  }
+                  aria-label="Filtrar alertas por tipo"
+                >
+                  <option value="all">Todos os tipos</option>
+                  <option value="overspeed">Excesso de velocidade</option>
+                  <option value="geofence">Geocercas</option>
+                  <option value="harsh">Má condução</option>
+                  <option value="alarm">Alarmes</option>
+                </select>
+                <select
+                  value={alertStatusFilter}
+                  onChange={(event) =>
+                    setAlertStatusFilter(
+                      event.target.value as typeof alertStatusFilter,
+                    )
+                  }
+                  aria-label="Filtrar alertas por estado"
+                >
+                  <option value="all">Todos os estados</option>
+                  <option value="open">Abertos</option>
+                  <option value="acknowledged">Reconhecidos</option>
+                  <option value="resolved">Resolvidos</option>
+                </select>
+              </div>
               {alertsLoading ? (
                 <div className="section-placeholder"><p>Carregando alertas…</p></div>
               ) : alertsLoadError ? (
@@ -6166,24 +7546,40 @@ export default function Dashboard() {
                     </button>
                   )}
                 />
-              ) : alerts.length === 0 ? (
+              ) : filteredAlerts.length === 0 ? (
                 <EmptyState
                   icon={<CircleGauge size={28} />}
-                  title="Sem alertas"
-                  description="Não existem eventos registados para os veículos permitidos."
+                  title="Sem resultados"
+                  description={
+                    alertTypeFilter === "all" && alertStatusFilter === "all"
+                      ? "Não existem eventos registados para os veículos permitidos."
+                      : "Nenhum alerta corresponde aos filtros activos."
+                  }
                   action={(
                     <button
                       type="button"
                       className="secondary-button"
-                      onClick={() => setAlertsRefreshVersion((version) => version + 1)}
+                      onClick={() => {
+                        if (alertTypeFilter !== "all" || alertStatusFilter !== "all") {
+                          setAlertTypeFilter("all");
+                          setAlertStatusFilter("all");
+                          const url = new URL(window.location.href);
+                          url.searchParams.delete("tipo");
+                          window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+                        } else {
+                          setAlertsRefreshVersion((version) => version + 1);
+                        }
+                      }}
                     >
-                      Actualizar alertas
+                      {alertTypeFilter !== "all" || alertStatusFilter !== "all"
+                        ? "Limpar filtros"
+                        : "Actualizar alertas"}
                     </button>
                   )}
                 />
               ) : (
                 <div className="alert-list">
-                  {alerts.map((alert) => {
+                  {filteredAlerts.map((alert) => {
                     const device = devices.find((item) => item.id === alert.device_id);
                     return (
                       <article className="alert-card" key={alert.event_id}>
@@ -6223,6 +7619,225 @@ export default function Dashboard() {
                   })}
                 </div>
               )}
+                </>
+              ) : (
+                <div className="alert-rules-layout">
+                  <section className="alert-rule-config-card">
+                    <div className="alert-rule-heading">
+                      <div>
+                        <p className="eyebrow">CONFIGURAÇÃO</p>
+                        <h2>Excesso de velocidade</h2>
+                      </div>
+                      <CircleGauge size={20} aria-hidden="true" />
+                    </div>
+                    <p className="section-note">
+                      Define o limite em km/h por veículo ou grupo. O limite do veículo prevalece sobre o do grupo. Sem limite configurado, é usado o padrão global do Traccar.
+                    </p>
+                    <p className="section-note">
+                      Eventos de curvas bruscas ou má condução dependem do protocolo e dos dados enviados pelo rastreador; ainda não estão configurados aqui.
+                    </p>
+                    {alertRuleCreationTarget && !alertRuleFormOpen ? (
+                      <button
+                        type="button"
+                        className="primary-button alert-rule-create-button"
+                        onClick={() => {
+                          setAlertRuleTargetType(alertRuleCreationTarget.targetType);
+                          setAlertRuleTargetId(alertRuleCreationTarget.targetId);
+                          setAlertRuleValue("");
+                          setAlertRuleFormOpen(true);
+                        }}
+                      >
+                        Criar alerta
+                      </button>
+                    ) : alertRuleFormOpen && (
+                      alertRuleEditableVehicles.length > 0 ||
+                      alertRuleEditableGroups.length > 0
+                    ) ? (
+                      <form
+                        className="alert-rule-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void saveSpeedLimitRule();
+                        }}
+                      >
+                        <label>
+                          Tipo de alerta
+                          <select value="overspeed" disabled aria-label="Tipo de alerta">
+                            <option value="overspeed">Excesso de velocidade</option>
+                          </select>
+                        </label>
+                        {(alertRuleEditableVehicles.length > 0 &&
+                          alertRuleEditableGroups.length > 0) && (
+                          <label>
+                            Aplicar a
+                            <select
+                              value={alertRuleTargetType}
+                              onChange={(event) => {
+                                const targetType = event.target.value as "vehicle" | "group";
+                                setAlertRuleTargetType(targetType);
+                                if (targetType === "vehicle") {
+                                  const target = alertRuleEditableVehicles[0];
+                                  setAlertRuleTargetId(target ? String(target.id) : "");
+                                  setAlertRuleValue(
+                                    target?.speedLimitKmh == null
+                                      ? ""
+                                      : String(target.speedLimitKmh),
+                                  );
+                                } else {
+                                  const target = alertRuleEditableGroups[0];
+                                  setAlertRuleTargetId(target?.id || "");
+                                  setAlertRuleValue(
+                                    target?.speed_limit_kmh == null
+                                      ? ""
+                                      : String(target.speed_limit_kmh),
+                                  );
+                                }
+                              }}
+                            >
+                              <option value="vehicle">Veículo</option>
+                              <option value="group">Grupo</option>
+                            </select>
+                          </label>
+                        )}
+                        <label>
+                          {alertRuleTargetType === "vehicle" ? "Veículo" : "Grupo"}
+                          <select
+                            value={alertRuleTargetId}
+                            onChange={(event) => {
+                              const targetId = event.target.value;
+                              setAlertRuleTargetId(targetId);
+                              if (alertRuleTargetType === "vehicle") {
+                                const target = alertRuleEditableVehicles.find(
+                                  (device) => String(device.id) === targetId,
+                                );
+                                setAlertRuleValue(
+                                  target?.speedLimitKmh == null
+                                    ? ""
+                                    : String(target.speedLimitKmh),
+                                );
+                              } else {
+                                const target = alertRuleEditableGroups.find(
+                                  (group) => group.id === targetId,
+                                );
+                                setAlertRuleValue(
+                                  target?.speed_limit_kmh == null
+                                    ? ""
+                                    : String(target.speed_limit_kmh),
+                                );
+                              }
+                            }}
+                            required
+                          >
+                            {alertRuleTargetType === "vehicle"
+                              ? alertRuleEditableVehicles.map((device) => (
+                                  <option key={device.id} value={String(device.id)}>
+                                    {device.plate || device.name}
+                                  </option>
+                                ))
+                              : alertRuleEditableGroups.map((group) => (
+                                  <option key={group.id} value={group.id}>
+                                    {group.name}
+                                  </option>
+                                ))}
+                          </select>
+                        </label>
+                        <label>
+                          Limite de velocidade (km/h)
+                          <input
+                            type="number"
+                            min={1}
+                            max={300}
+                            step={1}
+                            inputMode="numeric"
+                            value={alertRuleValue}
+                            onChange={(event) => setAlertRuleValue(event.target.value)}
+                            aria-label="Limite de velocidade em km/h"
+                            required
+                          />
+                          <span className="section-note">Inteiro de 1 a 300 km/h.</span>
+                        </label>
+                        <div className="vehicle-form-actions">
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            disabled={alertRuleSaving}
+                            onClick={() => setAlertRuleFormOpen(false)}
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="submit"
+                            className="primary-button"
+                            disabled={alertRuleSaving || !alertRuleTargetId}
+                          >
+                            {alertRuleSaving ? "A guardar…" : "Guardar regra"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            disabled={
+                              alertRuleSaving ||
+                              !alertRuleTargetId ||
+                              alertRuleValue.trim() === ""
+                            }
+                            onClick={() => void saveSpeedLimitRule(true)}
+                          >
+                            Remover limite
+                          </button>
+                        </div>
+                      </form>
+                    ) : alertRuleEditableVehicles.length === 0 &&
+                      alertRuleEditableGroups.length === 0 ? (
+                      <p className="alert-rule-permission-note">
+                        Sem permissões para criar ou editar limites de velocidade.
+                      </p>
+                    ) : null}
+                  </section>
+                  <section className="alert-rule-list-section">
+                    <div className="alert-rule-heading">
+                      <div>
+                        <p className="eyebrow">REGRAS ACTIVAS</p>
+                        <h2>Limites configurados</h2>
+                      </div>
+                    </div>
+                    {groupsLoading ? (
+                      <p className="section-note" role="status">A carregar grupos…</p>
+                    ) : configuredSpeedLimitRules.length === 0 ? (
+                      <EmptyState
+                        compact
+                        icon={<CircleGauge size={24} />}
+                        title="Nenhuma regra configurada"
+                        description="Os limites explícitos por veículo ou grupo aparecerão aqui."
+                      />
+                    ) : (
+                      <div className="alert-rule-list">
+                        {configuredSpeedLimitRules.map((rule) => (
+                          <article className="alert-rule-item" key={rule.id}>
+                            <div>
+                              <strong>{rule.label}</strong>
+                              <span>{rule.targetType === "vehicle" ? "Veículo" : "Grupo"}</span>
+                            </div>
+                            <b>{rule.limitKmh} km/h</b>
+                            {rule.canEdit && (
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => openAlertRuleEditor(
+                                  rule.targetType,
+                                  rule.targetId,
+                                  rule.limitKmh,
+                                )}
+                              >
+                                Editar
+                              </button>
+                            )}
+                          </article>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )}
             </div>
           ) : activeSection === "users" ? (
             <div className="users-layout">
@@ -6247,7 +7862,7 @@ export default function Dashboard() {
                     )}
                   </div>
                 )}
-              {hasAccess("users.manage") && (
+              {canManageUsers() && (
                 <div className="section-tabs users-subtabs" role="tablist" aria-label="Gestão de utilizadores">
                   <button
                     type="button"
@@ -6269,7 +7884,7 @@ export default function Dashboard() {
                   </button>
                 </div>
               )}
-              {hasAccess("users.manage") && (
+              {canManageUsers() && (
                 <div className="users-toolbar">
                   <div>
                     <strong>
@@ -6283,7 +7898,7 @@ export default function Dashboard() {
                   </div>
                 </div>
               )}
-              {hasAccess("users.manage") && usersActiveTab === "users" && (
+              {canManageUsers() && usersActiveTab === "users" && (
                 <div className="section-tabs user-status-tabs" role="tablist" aria-label="Estado das contas">
                   <button
                     type="button"
@@ -6314,7 +7929,7 @@ export default function Dashboard() {
                   </button>
                 </div>
               )}
-              {hasAccess("users.manage") && usersActiveTab === "organizations" && (
+              {canManageUsers() && usersActiveTab === "organizations" && (
                 <div className="organization-group-layout">
                   <div className="organizations-list">
                     <strong>Organizações</strong>
@@ -6340,7 +7955,7 @@ export default function Dashboard() {
                         icon={<Users size={24} />}
                         title="Sem organizações"
                         description="Ainda não existem organizações para apresentar."
-                        action={hasAccess("users.manage") ? (
+                        action={canManageUsers() ? (
                           <button
                             type="button"
                             className="secondary-button"
@@ -6454,7 +8069,7 @@ export default function Dashboard() {
                         ? "As contas bloqueadas aparecerão aqui até serem desbloqueadas."
                         : "Ainda não existem contas ativas para apresentar."
                   }
-                  action={hasAccess("users.manage") && userStatusTab === "active" ? (
+                  action={canManageUsers() && userStatusTab === "active" ? (
                     <button
                       type="button"
                       className="primary-button"
@@ -6468,11 +8083,22 @@ export default function Dashboard() {
                 <div className="user-list">
                   {usersForStatus.map((user) => (
                     <article className="user-card" key={user.id}>
-                      <div className="user-avatar">
+                      <button
+                        type="button"
+                        className="user-avatar user-overview-avatar"
+                        aria-label={`Abrir overview de ${user.displayName || user.email || "utilizador"}`}
+                        onClick={() => openUserOverview(user)}
+                      >
                         {(user.displayName || user.email || "U").charAt(0).toUpperCase()}
-                      </div>
+                      </button>
                       <div className="user-main">
-                        <strong>{user.displayName || user.email || "Utilizador"}</strong>
+                        <button
+                          type="button"
+                          className="user-overview-name"
+                          onClick={() => openUserOverview(user)}
+                        >
+                          {user.displayName || user.email || "Utilizador"}
+                        </button>
                         <span>{user.email || "Email indisponível"}</span>
                       </div>
                       <span className="user-role">{getRoleLabel(user.role)}</span>
@@ -6493,8 +8119,11 @@ export default function Dashboard() {
                           </small>
                         )}
                       </span>
-                      {hasAccess("users.manage") && (
+                      {canManageUsers() && (
                         <div className="user-actions">
+                          <button type="button" onClick={() => openUserOverview(user)}>
+                            Overview
+                          </button>
                           {userStatusTab !== "deleted" && (
                             <>
                               <button
@@ -6764,7 +8393,7 @@ export default function Dashboard() {
                     ? geofenceDraftCenter[1]
                     : geofenceMapCenter?.[1] ?? longitude}
                   name="Mapa de geocercas"
-                  state="static"
+                  state="parked"
                   showVehicleMarker={false}
                   route={geofenceDraftMode === "polygon" ? geofenceDraftPoints : []}
                   draftPoints={geofenceDraftMode === "polygon" ? geofenceDraftPoints : []}
@@ -7162,13 +8791,11 @@ export default function Dashboard() {
                 </div>
                 <span
                   className={`status ${selectedDevice
-                    ? getVehicleDisplayState(selectedPosition)
+                    ? selectedVehicleDisplayState
                     : "unknown"}`}
                 >
                   {selectedDevice
-                    ? getVehicleDisplayStateLabel(
-                        getVehicleDisplayState(selectedPosition),
-                      )
+                    ? getVehicleDisplayStateLabel(selectedVehicleDisplayState)
                     : "Sem veículos"}
                 </span>
               </div>
@@ -7186,13 +8813,7 @@ export default function Dashboard() {
                   }
                   name={selectedDevice?.name || "Veículo"}
                   course={selectedPosition?.course}
-                  state={
-                    selectedPositionStatus === "moving"
-                      ? "moving"
-                      : selectedPositionStatus === "stationary"
-                        ? "static"
-                        : "offline"
-                  }
+                  state={selectedVehicleDisplayState}
                   followPosition={false}
                   vehicles={mapMarkerVehicles}
                   focusDeviceId={selectedDevice?.id}
@@ -7295,7 +8916,7 @@ export default function Dashboard() {
                     )}
                     {section.devices.map((device) => {
                     const position = positionsByDevice.get(device.id);
-                    const state = getVehicleDisplayState(position);
+                    const state = getVehicleDisplayState(position, device.status);
                     const positionTime = position?.fixTime || device.lastUpdate;
                     const deviceSpeedKmh = state !== "stale" &&
                         state !== "offline" && state !== "unknown" &&
@@ -7328,9 +8949,7 @@ export default function Dashboard() {
                             </span>
                             <span className={`device-state-label ${state}`}>
                               <i aria-hidden="true" />
-                              {state === "stale"
-                                ? "Sem estado actual"
-                                : getVehicleDisplayStateLabel(state)}
+                              {getVehicleDisplayStateLabel(state)}
                             </span>
                           </span>
                           <span className="device-speed">
@@ -7401,6 +9020,16 @@ export default function Dashboard() {
                     option.value === (viewingVehicle.vehicleType || viewingVehicle.category),
                   )?.label || "—",
                 }}
+                speedLimitKmh={profileSpeedLimitKmh}
+                speedLimitSource={profileSpeedLimitSource}
+                onManageSpeedLimit={
+                  profileShowAlerts &&
+                  (hasAccess("vehicles.edit") || (
+                    Boolean(profileGroup) && hasAccess("groups.edit")
+                  ))
+                    ? () => openAlertRuleForDevice(viewingVehicle)
+                    : undefined
+                }
                 sensitiveFields={[
                   ...(accessRoleCode === "developer" && hasAccess("sensitive.imei")
                     ? [{
@@ -7540,6 +9169,9 @@ export default function Dashboard() {
               </label>
               <label>Chassis<input name="chassis" maxLength={100} /></label>
               <label>SIM / telefone<input name="simPhone" maxLength={50} /></label>
+              <p className="section-note vehicle-alert-settings-note">
+                Os limites e regras de velocidade são geridos na aba Alertas após o cadastro.
+              </p>
               <label className="vehicle-photo-field">Foto (URL opcional)<input name="photoUrl" type="url" placeholder="https://..." /></label>
               {vehicleFormError && <p className="form-error">{vehicleFormError}</p>}
               <div className="vehicle-form-actions">
@@ -7582,6 +9214,25 @@ export default function Dashboard() {
               )}
               <label>Cliente / proprietário<input name="ownerName" defaultValue={editingVehicle.ownerName || ""} /></label>
               <label>Cor<input name="color" defaultValue={editingVehicle.color || ""} /></label>
+              {hasAccess("alerts.view") && (
+                <section className="vehicle-alert-settings-note" aria-label="Alertas do veículo">
+                  <div>
+                    <strong>Alertas</strong>
+                    <span>
+                      {editingVehicleSpeedRule || "Sem alertas configurados"}
+                    </span>
+                  </div>
+                  {(hasAccess("vehicles.edit") || hasAccess("groups.edit")) && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => openAlertRuleForDevice(editingVehicle)}
+                    >
+                      Gerir alertas deste veículo
+                    </button>
+                  )}
+                </section>
+              )}
               <label className="vehicle-photo-field">Foto (URL opcional)<input name="photoUrl" type="url" defaultValue={editingVehicle.photoUrl || ""} /></label>
               {vehicleEditError && <p className="form-error">{vehicleEditError}</p>}
               <div className="vehicle-form-actions">
@@ -7593,6 +9244,94 @@ export default function Dashboard() {
                 </button>
               </div>
             </form>
+        </Drawer>
+      )}
+      {userOverviewTarget && (
+        <Drawer
+          open
+          eyebrow="GESTÃO DE ACESSOS"
+          title={`Overview de ${userOverviewTarget.displayName || userOverviewTarget.email || "utilizador"}`}
+          closeLabel="Fechar overview do utilizador"
+          className="user-overview-drawer"
+          onClose={() => setUserOverviewTarget(null)}
+        >
+          <div className="user-overview-content">
+            <section>
+              <h3>Perfil</h3>
+              <dl className="user-overview-fields">
+                <div>
+                  <dt>Nome</dt>
+                  <dd>{userOverviewTarget.displayName || "Não configurado"}</dd>
+                </div>
+                <div>
+                  <dt>Email</dt>
+                  <dd>{userOverviewTarget.email || "Email indisponível"}</dd>
+                </div>
+                <div>
+                  <dt>Contacto</dt>
+                  <dd>{userOverviewTarget.contact || "Não configurado"}</dd>
+                </div>
+                <div>
+                  <dt>Papel</dt>
+                  <dd>{getRoleLabel(userOverviewTarget.role)}</dd>
+                </div>
+              </dl>
+            </section>
+            <section>
+              <h3>Veículos atribuídos</h3>
+              {devices.filter((device) =>
+                userOverviewTarget.deviceIds.includes(device.id),
+              ).length > 0 ? (
+                <ul className="user-overview-list">
+                  {devices
+                    .filter((device) => userOverviewTarget.deviceIds.includes(device.id))
+                    .map((device) => (
+                      <li key={device.id}>
+                        {hasAccess("vehicles.view") ? (
+                          <button
+                            type="button"
+                            onClick={() => openVehicleFromUserOverview(device)}
+                          >
+                            {device.plate || device.name}
+                          </button>
+                        ) : (
+                          <span>{device.plate || device.name}</span>
+                        )}
+                      </li>
+                    ))}
+                </ul>
+              ) : (
+                <p className="user-overview-empty">Sem veículos atribuídos visíveis.</p>
+              )}
+            </section>
+            <section>
+              <h3>Ações recentes</h3>
+              {!userOverviewCanViewAudit ? (
+                <p className="user-overview-empty">
+                  Sem permissão para consultar ações recentes.
+                </p>
+              ) : userOverviewAuditLoading ? (
+                <p className="user-overview-empty" role="status">A carregar ações…</p>
+              ) : userOverviewAuditError ? (
+                <p className="user-overview-empty error" role="alert">
+                  {userOverviewAuditError}
+                </p>
+              ) : userOverviewAuditEntries.length === 0 ? (
+                <p className="user-overview-empty">Ainda não há ações registadas.</p>
+              ) : (
+                <ul className="user-overview-list">
+                  {userOverviewAuditEntries.map((entry) => (
+                    <li key={entry.id}>
+                      <strong>{getAuditActionLabel(entry.action)}</strong>
+                      <span>
+                        {getAuditEntityLabel(entry.entity_type)} · {formatRelativeTime(entry.created_at)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
         </Drawer>
       )}
       {editingUser && (
@@ -7924,7 +9663,38 @@ export default function Dashboard() {
             setUserCreateDeviceIds([]);
           }}
         >
-            <form className="vehicle-form" onSubmit={createUser}>
+          <div className="user-edit-tabs user-create-tabs" role="tablist" aria-label="Secções do novo utilizador">
+            <button
+              type="button"
+              role="tab"
+              id="user-create-tab-user"
+              aria-selected={userCreateTab === "user"}
+              aria-controls="user-create-panel-user"
+              className={userCreateTab === "user" ? "active" : ""}
+              onClick={() => setUserCreateTab("user")}
+            >
+              Utilizador
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="user-create-tab-permissions"
+              aria-selected={userCreateTab === "permissions"}
+              aria-controls="user-create-panel-permissions"
+              className={userCreateTab === "permissions" ? "active" : ""}
+              onClick={() => setUserCreateTab("permissions")}
+            >
+              Permissões
+            </button>
+          </div>
+          <form className="vehicle-form user-create-form" onSubmit={createUser}>
+            <section
+              id="user-create-panel-user"
+              className="user-create-panel"
+              role="tabpanel"
+              aria-labelledby="user-create-tab-user"
+              hidden={userCreateTab !== "user"}
+            >
               <label>
                 Nome
                 <input name="displayName" required minLength={2} maxLength={100} autoComplete="name" />
@@ -7938,27 +9708,20 @@ export default function Dashboard() {
                 <span className="user-role-control">
                   <select
                     name="role"
-                    defaultValue="viewer"
+                    value={userCreateRole}
                     onChange={(event) => {
-                      const role = event.target.value;
-                      const preset = role === "owner"
-                        ? "completo"
-                        : role === "viewer"
-                          ? "consulta"
-                          : "operacional";
+                      const role = event.target.value === "owner" ? "owner" : "manager";
+                      const preset = role === "owner" ? "completo" : "operacional";
+                      setUserCreateRole(role);
                       setUserCreatePreset(preset);
-                      setUserCreatePlaybackMaxDays(
-                        preset === "completo" ? 30 : preset === "operacional" ? 7 : 0,
-                      );
+                      setUserCreatePlaybackMaxDays(role === "owner" ? 30 : 7);
                     }}
                   >
                     <option value="owner">Dono</option>
                     <option value="manager">Gestor</option>
-                    <option value="dispatcher">Operador</option>
-                    <option value="viewer">Visualizador</option>
                   </select>
                   <InfoTip label="Sobre os papéis">
-                    Programador tem acesso global. Dono fica limitado à própria organização e descendentes; os outros papéis só veem veículos atribuídos dentro da organização autorizada.
+                    O Dono pode criar utilizadores dentro do âmbito da sua organização. O Gestor não cria contas; recebe acesso operacional aos veículos atribuídos.
                   </InfoTip>
                 </span>
               </label>
@@ -7971,10 +9734,10 @@ export default function Dashboard() {
                     {organizations
                       .filter((organization) => !organization.archived_at)
                       .map((organization) => (
-                      <option key={organization.id} value={organization.id}>
-                        {organization.name}
-                      </option>
-                    ))}
+                        <option key={organization.id} value={organization.id}>
+                          {organization.name}
+                        </option>
+                      ))}
                   </select>
                 </label>
               )}
@@ -8014,6 +9777,14 @@ export default function Dashboard() {
                   autoComplete="new-password"
                 />
               </label>
+            </section>
+            <section
+              id="user-create-panel-permissions"
+              className="user-create-panel"
+              role="tabpanel"
+              aria-labelledby="user-create-tab-permissions"
+              hidden={userCreateTab !== "permissions"}
+            >
               <fieldset className="user-device-picker">
                 <legend>Preset e permissões</legend>
                 <label>
@@ -8032,7 +9803,7 @@ export default function Dashboard() {
                     <option value="">Personalizado</option>
                     <option value="consulta">Consulta</option>
                     <option value="operacional">Operacional</option>
-                    <option value="completo">Completo</option>
+                    {userCreateRole === "owner" && <option value="completo">Completo</option>}
                   </select>
                 </label>
                 <p className="section-note">
@@ -8114,6 +9885,7 @@ export default function Dashboard() {
                   </div>
                 )}
               </fieldset>
+            </section>
               <p className="user-password-notice">
                 A conta será ativada imediatamente e não será enviado convite por email. Entregue a senha inicial por um canal seguro.
               </p>
@@ -8149,6 +9921,114 @@ export default function Dashboard() {
                 </button>
               </div>
             </form>
+        </Drawer>
+      )}
+      {profileDrawerOpen && (
+        <Drawer
+          open
+          eyebrow="CONTA"
+          title="Editar perfil"
+          closeLabel="Fechar edição de perfil"
+          onClose={() => setProfileDrawerOpen(false)}
+        >
+          <form className="vehicle-form" onSubmit={saveOwnProfile}>
+            <label>
+              Nome
+              <input
+                required
+                minLength={2}
+                maxLength={100}
+                value={profileNameInput}
+                onChange={(event) => setProfileNameInput(event.target.value)}
+              />
+            </label>
+            <label>
+              Email
+              <input
+                type="email"
+                value={profileEmailInput}
+                onChange={(event) => setProfileEmailInput(event.target.value)}
+              />
+            </label>
+            <label>
+              Contacto
+              <input
+                value={profileContactInput}
+                maxLength={40}
+                onChange={(event) => setProfileContactInput(event.target.value)}
+              />
+            </label>
+            <label>
+              WhatsApp
+              <input
+                value={profileWhatsAppInput}
+                maxLength={40}
+                onChange={(event) => setProfileWhatsAppInput(event.target.value)}
+              />
+            </label>
+            <div className="vehicle-form-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setProfileDrawerOpen(false)}
+              >
+                Cancelar
+              </button>
+              <button type="submit" className="primary-button" disabled={profileSaving}>
+                {profileSaving ? "A guardar…" : "Guardar perfil"}
+              </button>
+            </div>
+          </form>
+        </Drawer>
+      )}
+      {accountDrawerOpen && (
+        <Drawer
+          open
+          eyebrow="CONTA"
+          title="Gerir conta"
+          closeLabel="Fechar gestão de conta"
+          onClose={() => setAccountDrawerOpen(false)}
+        >
+          <div className="vehicle-form">
+            <label>
+              Nova password
+              <input
+                type="password"
+                minLength={12}
+                value={accountPassword}
+                autoComplete="new-password"
+                onChange={(event) => setAccountPassword(event.target.value)}
+              />
+            </label>
+            <label>
+              Confirmar password
+              <input
+                type="password"
+                minLength={12}
+                value={accountPasswordConfirmation}
+                autoComplete="new-password"
+                onChange={(event) => setAccountPasswordConfirmation(event.target.value)}
+              />
+            </label>
+            <div className="vehicle-form-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={accountSaving}
+                onClick={() => void revokeOwnSessions()}
+              >
+                Terminar todas as sessões
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={accountSaving}
+                onClick={() => void changeOwnPassword()}
+              >
+                {accountSaving ? "A guardar…" : "Alterar password"}
+              </button>
+            </div>
+          </div>
         </Drawer>
       )}
       <ConfirmDialog
@@ -8191,7 +10071,7 @@ export default function Dashboard() {
                 disabled={accountLifecycleSaving}
                 onChange={(event) => setBlockIndefinite(event.target.checked)}
               />
-              Bloqueio por tempo indeterminado
+              Bloqueio por tempo indeterminado.
             </label>
             <p className="section-note">A duração máxima é 365 dias.</p>
           </>
