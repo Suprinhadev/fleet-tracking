@@ -93,15 +93,12 @@ No dashboard, a sidebar usa fundo vinho/carvão, com o logótipo sobre uma placa
 ### Mapa
 
 Mostra o estado do veículo seleccionado, marcador de curso/estado e geocercas no mapa. O cabeçalho identifica o mapa da frota e a lista assinala o veículo seleccionado, mesmo quando não há GPS disponível para o focar. A ficha rápida do marcador é compacta; avisos de posição antiga e de telemetria em falta ficam na expansão do veículo, sem duplicação no popup.
-<<<<<<< HEAD
 
 Os mapas da frota e de viagens permitem alternar entre ruas e imagens Esri World Imagery. Com `NEXT_PUBLIC_CARTO_API_KEY` definida, usam CartoDB Voyager para ruas e rótulos CARTO/OpenStreetMap sobre o satélite; sem chave, usam OpenStreetMap para ruas e satélite sem rótulos CARTO. A chave é pública no browser e incluída no bundle durante o build: use uma chave adequada para exposição pública e configure as restrições disponíveis no fornecedor. A disponibilidade e o detalhe dependem dos fornecedores de tiles; o mapa de geocercas mantém a camada anterior.
 
 Quando `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY` está configurada, os mapas da frota e das viagens usam Google Maps em português (região MZ), com opções Ruas, Satélite e Híbrido. Na ausência da chave, falha de carregamento ou `gm_authFailure`, regressam ao Leaflet descrito acima. A chave Google também é pública no browser e fixada no build; deve ser restringida por domínio e às APIs necessárias, com faturação e quotas adequadas. A utilização comunica dados de navegação ao fornecedor. O mapa de edição de geocercas continua em Leaflet.
 
 Com rato, a roda aplica zoom directamente sobre os mapas da frota e das viagens.
-=======
->>>>>>> origin/main
 
 As actualizações dos marcadores interpolam posição e rumo durante um segundo, sem ultrapassar o ponto recebido; uma nova posição cancela a animação anterior. A preferência de movimento reduzido desactiva a interpolação.
 
