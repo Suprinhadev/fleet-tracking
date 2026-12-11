@@ -1582,6 +1582,39 @@ button { cursor: pointer; }
 
 .tracker-map { height: calc(100% - 74px) !important; width: 100%; }
 
+.map-layer-selector {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid rgba(255,255,255,.7);
+  border-radius: 999px;
+  background: rgba(255,255,255,.88);
+  box-shadow: 0 3px 14px rgba(23,26,61,.18);
+  backdrop-filter: blur(8px);
+}
+
+.map-layer-selector button {
+  border: 0;
+  border-radius: 999px;
+  padding: 7px 11px;
+  background: transparent;
+  color: #3b4252;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.map-layer-selector button[aria-pressed="true"] {
+  background: #303b50;
+  color: white;
+}
+
+.google-tracker-map { position: relative; }
+.google-map-layer-selector { position: absolute; top: 10px; right: 10px; z-index: 1; }
+.google-vehicle-marker { position: relative; width: 112px; height: 62px; }
+
 .map-no-position {
   height: calc(100% - 74px);
   display: flex;
@@ -2470,7 +2503,7 @@ button { cursor: pointer; }
 .selected-trip-details {
   position: absolute;
   z-index: 600;
-  top: 12px;
+  top: 84px;
   left: 12px;
   width: min(500px, calc(100% - 24px));
   border: 1px solid rgba(231,231,234,.95);
@@ -3673,6 +3706,21 @@ button { cursor: pointer; }
   font-size: 13px;
   font-weight: 700;
 }
+
+.remote-command-telemetry {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 12px;
+  border-radius: 9px;
+  background: #f5f6f8;
+}
+.remote-command-telemetry div { display: flex; justify-content: space-between; gap: 12px; }
+.remote-command-telemetry dt { color: var(--muted); }
+.remote-command-telemetry dd { margin: 0; font-weight: 700; text-align: right; overflow-wrap: anywhere; }
+.remote-command-telemetry dt, .remote-command-telemetry dd { font-size: 13px; }
+.confirm-dialog:has(.remote-command-telemetry) .confirm-dialog-actions { flex-direction: row; }
+.confirm-dialog:has(.remote-command-telemetry) .confirm-dialog-actions button { width: auto; }
 
 .remote-command-reason textarea {
   width: 100%;
